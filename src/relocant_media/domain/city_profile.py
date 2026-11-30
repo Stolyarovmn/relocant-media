@@ -35,9 +35,10 @@ class EditorialAudience(ProfileModel):
 class EditorialGeography(ProfileModel):
     city_aliases: tuple[str, ...] = Field(min_length=1, max_length=30)
     country_aliases: tuple[str, ...] = Field(min_length=1, max_length=30)
+    local_sports_club_aliases: tuple[str, ...] = Field(default=(), max_length=50)
     allow_country_scope: bool = True
 
-    @field_validator("city_aliases", "country_aliases")
+    @field_validator("city_aliases", "country_aliases", "local_sports_club_aliases")
     @classmethod
     def meaningful_aliases(cls, values: tuple[str, ...]) -> tuple[str, ...]:
         if any(not value.strip() for value in values):

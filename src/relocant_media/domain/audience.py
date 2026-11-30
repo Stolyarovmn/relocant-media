@@ -51,15 +51,27 @@ def local_road_closure(title: str, body: str, locality: re.Pattern[str]) -> bool
     )
 
 
-def local_reader_interest(title: str, body: str, city_aliases: tuple[str, ...]) -> bool:
+_SPORT = re.compile(
+    r"\b(?:sport|vaterpol|košark|fudbal|lig[aeiou]|utakmic|džud|"
+    r"спорт|ватерпол|кошарк|фудбал|лиг[аеёиоу]|утакмиц|џуд|дзюд|баскетбол|футбол|матч)\w*\b",
+)
+
+
+def local_reader_interest(
+    title: str, body: str, city_aliases: tuple[str, ...], *,
+    local_sports_club_aliases: tuple[str, ...] = (),
+) -> bool:
     """Повод для повторного рассмотрения, не автоматическое одобрение новости."""
     text = normalize(title + "\n" + body[:1200])
     local = any(re.search(r"(?<!\w)" + re.escape(normalize(alias)) + r"\w*", text)
                 for alias in city_aliases)
+    if _SPORT.search(text):
+        padded = f" {text} "
+        return local or any(f" {alias} " in padded for name in local_sports_club_aliases
+                            if (alias := normalize(name)))
     return local and re.search(
         r"koncert|festival|izlož|muzej|kultur|pozori|istorij|истори|театр|культур|выстав|музе|"
-        r"sport|sports|vaterpol|košark|fudbal|liga|utakmic|klub|"
-        r"спорт|ватерпол|кошарк|фудбал|клуб|матч|лиг|жител|stanovnik|komšij|inicijativ|"
+        r"klub|клуб|жител|stanovnik|komšij|inicijativ|"
         r"фестивал|концерт|позориш|становник|комшиј|иницијатив",
         text, re.IGNORECASE,
     ) is not None

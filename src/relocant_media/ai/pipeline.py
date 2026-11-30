@@ -249,7 +249,10 @@ class EditorialPipeline:
                       if ranking.should_process else None)
             corrections = []
             if not ranking.should_process and any(
-                local_reader_interest(d.title, d.body, profile.geography.city_aliases)
+                local_reader_interest(
+                    d.title, d.body, profile.geography.city_aliases,
+                    local_sports_club_aliases=profile.geography.local_sports_club_aliases,
+                )
                 for d in documents
             ):
                 corrections.append(
@@ -257,6 +260,10 @@ class EditorialPipeline:
                     "understanding, experience и connection, а не только action. "
                     "Результат местного клуба и содержательная история не требуют бытовой "
                     "инструкции; для city_life проверь совместимые категории профиля. "
+                    "Событие с местной командой может быть интересно, даже если её город "
+                    "не повторён в статье или матч прошёл в гостях. Для этого сверяй "
+                    "совпадения с local_sports_club_aliases из редакционного профиля "
+                    "и проверяй, что команда действительно участвовала в событии. "
                     "Далёкая дата концерта не исключает актуальную продажу билетов. "
                     "Дубликат, истёкший повод и отсутствие существенного интереса по-прежнему "
                     "могут обосновывать отказ. Не выдумывай пользу и не меняй категорию риска."
