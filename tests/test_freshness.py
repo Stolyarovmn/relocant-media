@@ -104,6 +104,22 @@ def test_recent_expired_event_is_discarded_before_ai() -> None:
     assert decision.reason == "event_expired"
 
 
+@pytest.mark.parametrize(("title", "body", "expected"), [
+    ("Движение трамваев возобновится вечером", "", "within_news_window"),
+    ("Движение возобновят после ремонта", "", "within_news_window"),
+    ("Ремонт путей", "Движение пока не восстановлено.", "within_news_window"),
+    ("Движение будет восстановлено после ремонта", "", "within_news_window"),
+    ("Ograničenje saobraćaja", "Saobraćaj još nije uspostavljen.", "within_news_window"),
+    ("Saobraćaj će biti ponovo uspostavljen", "", "within_news_window"),
+    ("Трамваи возобновили движение", "", "disruption_already_resolved"),
+    ("Ремонт закончен", "Движение восстановлено.", "disruption_already_resolved"),
+    ("Saobraćaj ponovo uspostavljen", "", "disruption_already_resolved"),
+    ("Вода снова есть", "", "disruption_already_resolved"),
+])
+def test_resolution_requires_an_affirmative_completed_action(title, body, expected) -> None:
+    assert freshness_decision(title, body, NOW - timedelta(hours=3), NOW).reason == expected
+
+
 def test_public_channel_has_shorter_window() -> None:
     published = NOW - timedelta(hours=30)
     assert freshness_decision("Новость", "", published, NOW).action == "keep"
