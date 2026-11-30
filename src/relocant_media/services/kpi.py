@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from relocant_media.storage.models import ChannelSnapshot, Post
@@ -37,10 +37,10 @@ def _subscribers(session: Session, city: str, now: datetime) -> dict[str, Any] |
 def _published(session: Session, city: str, now: datetime) -> dict[str, Any]:
     times = [
         _aware(row) for row in session.scalars(
-            select(Post.published_at).where(
+            select(func.max(Post.published_at)).where(
                 Post.city == city, Post.telegram_message_id.is_not(None),
-                Post.published_at.is_not(None),
-            )
+                Post.published_at <= now,
+            ).group_by(Post.telegram_message_id)
         ) if row is not None and _aware(row) <= now
     ]
     last = max(times) if times else None

@@ -35,6 +35,7 @@ from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.draft_language import serbian_cyrillic_words
 from relocant_media.domain.flight_notices import flight_cancellation_key
 from relocant_media.domain.map_links import map_digest_url, map_event_url
+from relocant_media.domain.roundup_receipt import MAX_MEMBERS
 from relocant_media.domain.topic_tags import strip_draft_tags
 from relocant_media.ops.events_export import export_events
 from relocant_media.ops.map_export import (
@@ -575,14 +576,18 @@ def evening_entries(session: Session, now: datetime) -> list[Entry]:
         Post.city == _CITY, Post.telegram_message_id > 0, Post.published_at >= since,
         Post.published_at <= now, EditorialRun.delivery_status == "sent",
         ~Post.title.startswith("[тестовый запуск]"),
-    ).order_by(Post.published_at.desc(), Post.id.desc()).limit(30)).all()
+    ).order_by(Post.published_at.desc(), Post.id.desc()).limit(30 * MAX_MEMBERS)).all()
     covered_flights: dict[tuple[object, ...], set[tuple[str, str]]] = {}
-    used_messages: set[int] = set()
+    scanned_messages: set[int] = set()
     candidates = []
     for post, run, source_url in posts:
         message_id = post.telegram_message_id
-        if message_id is None or message_id in used_messages:
+        if message_id is None:
             continue
+        if message_id not in scanned_messages:
+            if len(scanned_messages) >= 30:
+                continue
+            scanned_messages.add(message_id)
         published = effective_published_text(post, run)
         if "_published_correction" in run.outcome and not published.corrected:
             continue
@@ -610,14 +615,15 @@ def evening_entries(session: Session, now: datetime) -> list[Entry]:
             lead = ""
         entry = Entry(title, lead, f"{_CHANNEL}/{post.telegram_message_id}", "Подробнее",
                       source_url=source_url)
-        used_messages.add(message_id)
-        candidates.append((_PRIORITY.get(post.category, 4), (title_key, flight), entry))
+        candidates.append((_PRIORITY.get(post.category, 4), (title_key, flight), message_id, entry))
     seen = set()
+    used_messages: set[int] = set()
     entries = []
-    for _, dedup_key, entry in sorted(candidates, key=lambda row: row[0]):
-        if dedup_key in seen:
+    for _, dedup_key, message_id, entry in sorted(candidates, key=lambda row: row[0]):
+        if dedup_key in seen or message_id in used_messages:
             continue
         seen.add(dedup_key)
+        used_messages.add(message_id)
         entries.append(entry)
     return entries[:4]
 

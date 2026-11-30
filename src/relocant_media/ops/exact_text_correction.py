@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.package import EditorialPackage, canonical_json, context_sha256, draft_sha256
 from relocant_media.bot.formatting import editorial_caption
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT
 from relocant_media.domain.source_locations import is_public_https_url
 from relocant_media.ops.actions_runtime import _busy_state, restored, validate_ready
 from relocant_media.ops.correction_delivery import (
@@ -40,7 +41,6 @@ from relocant_media.ops.correction_delivery import (
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.ops.ssh_state_client import SSHStateClient, _state_digest
 from relocant_media.services.channel_delivery import APPROVED_CHANNELS_BY_CITY
-from relocant_media.services.news_roundup import ROUNDUP_RECEIPT
 from relocant_media.services.published_text import effective_published_text, unique_object
 from relocant_media.storage.models import EditorialRun, Post, Source
 

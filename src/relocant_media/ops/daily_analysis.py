@@ -220,10 +220,10 @@ def _signed(value: int | None) -> str:
 
 def _kpi_lines(kpi: dict[str, Any] | None) -> list[str]:
     if kpi is None:
-        return ["Отдельные публикации и подписчики: нет данных."]
+        return ["Новостные сообщения и подписчики: нет данных."]
     observed = _time(kpi["observed_at"])
     stamp = observed.astimezone(ZONE).strftime("%d.%m %H:%M МСК") if observed else "неизвестно"
-    lines = [f"Отдельные публикации за скользящие 24 ч до {stamp}: "
+    lines = [f"Новостные сообщения за скользящие 24 ч до {stamp}: "
              f"{_shown(kpi['published_last_24h'])}; за 7 дней: "
              f"{_shown(kpi['published_last_7d'])}."]
     measured = _time(kpi["subscribers_observed_at"])

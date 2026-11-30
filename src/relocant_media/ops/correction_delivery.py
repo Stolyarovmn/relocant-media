@@ -21,10 +21,10 @@ from sqlalchemy.orm import Session
 from relocant_media.ai.package import EditorialPackage, canonical_json, context_sha256, draft_sha256
 from relocant_media.bot.api import map_reply_markup
 from relocant_media.bot.formatting import compact_source_link, formatted_text_units
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT
 from relocant_media.ops.actions_runtime import REPO, restored, validate_ready
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
 from relocant_media.services.channel_delivery import APPROVED_CHANNELS_BY_CITY
-from relocant_media.services.news_roundup import ROUNDUP_RECEIPT
 from relocant_media.storage.models import EditorialRun, Post
 
 MAX_PLAN_BYTES = 32 * 1024

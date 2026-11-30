@@ -192,7 +192,7 @@ def test_missing_or_invalid_kpi_is_no_data_not_zero(kpi):
 def test_unavailable_city_has_no_kpi():
     report = build_status(snapshot(), city="novi_sad", now=NOW)
     assert report["rolling_kpi"] is None
-    assert "Отдельные публикации и подписчики: нет данных." in markdown(report)
+    assert "Новостные сообщения и подписчики: нет данных." in markdown(report)
 
 
 @pytest.mark.parametrize(("age", "delta_24h", "delta_7d"), [

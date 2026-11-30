@@ -20,6 +20,7 @@ from relocant_media.ai.package import (
 from relocant_media.domain.channel_targets import APPROVED_CHANNELS_BY_CITY
 from relocant_media.domain.policy import requires_human_review
 from relocant_media.domain.presentation import TEST_PREFIX
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
 from relocant_media.storage.revision_control import SourceRevisionMaterialization
 
@@ -46,6 +47,7 @@ def published_post_reference(
             or type(post.telegram_message_id) is not int or post.telegram_message_id <= 0
             or post.published_at is None or post.city != city or source.city != city
             or run.evidence.get("city") != city or "_reader_submission_id" in run.outcome
+            or ROUNDUP_RECEIPT in run.outcome
             or source.high_risk or TEST_PREFIX in post.title):
         raise ValueError("Нет собственной подтверждённой публичной публикации")
     published = post.published_at.replace(tzinfo=UTC) if post.published_at.tzinfo is None else (

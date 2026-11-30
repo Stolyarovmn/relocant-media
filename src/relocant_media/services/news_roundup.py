@@ -5,30 +5,36 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from html import escape
 
 import httpx
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.package import EditorialPackage, package_facts_scope
 from relocant_media.bot.formatting import TELEGRAM_TEXT_LIMIT, formatted_text_units
-from relocant_media.domain.dedup import find_repeated_publication, normalize_text
+from relocant_media.domain.dedup import find_repeated_publication
+from relocant_media.domain.flight_notices import flight_cancellation_key
+from relocant_media.domain.pacing import MIN_GAP, pacing_hold
 from relocant_media.domain.presentation import presentation_title
 from relocant_media.domain.quiet_hours import QUIET_ZONE, is_quiet_time
+from relocant_media.domain.roundup_receipt import MAX_MEMBERS, ROUNDUP_RECEIPT, roundup_body
 from relocant_media.domain.source_locations import is_public_https_url
-from relocant_media.domain.topic_tags import strip_draft_tags
 from relocant_media.services.channel_delivery import preview_reviewed_package
 from relocant_media.services.editorial import DeliveryBlockedError
-from relocant_media.services.followup import revision_reply_target
-from relocant_media.services.material_lifecycle import after_result, before_delivery_attempt
+from relocant_media.services.flight_review import guard_flight_delivery
+from relocant_media.services.material_lifecycle import (
+    after_result,
+    before_delivery_attempt,
+    delivery_deadline,
+)
 from relocant_media.services.production_media import production_media_root
 from relocant_media.storage.locks import lock_editorial_city
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
+from relocant_media.storage.revision_control import SourceRevisionMaterialization
 
-ROUNDUP_RECEIPT = "_news_roundup"
 ROUNDUP_CATEGORIES = frozenset({"city", "culture", "sport"})
-MAX_MEMBERS = 4
 SCAN_LIMIT = 8
 WAIT_TIME = timedelta(minutes=90)
 DEADLINE_MARGIN = timedelta(minutes=30)
@@ -62,12 +68,15 @@ def roundup_candidate(session: Session, raw_id: int) -> RoundupCandidate | None:
     source = session.get(Source, raw.source_id, populate_existing=True) if raw else None
     if (post is None or post.telegram_message_id is not None or post.published_at is not None
             or post.city != _CITY
-            or post.category not in ROUNDUP_CATEGORIES or source is None or source.city != _CITY
+            or post.category not in ROUNDUP_CATEGORIES or raw is None
+            or source is None or source.city != _CITY
             or source.source_type != "news_media" or source.ownership != "media"
             or not source.enabled or not source.auto_publish or source.high_risk):
         return None
     package_sha256 = run.outcome.get("_package_sha256")
     if not isinstance(package_sha256, str) or not isinstance(run.outcome.get("_package"), dict):
+        return None
+    if flight_cancellation_key(post.title, post.body, published_at=raw.published_at, city=_CITY):
         return None
     try:
         package = EditorialPackage.model_validate_json(json.dumps(run.outcome["_package"]))
@@ -75,10 +84,13 @@ def roundup_candidate(session: Session, raw_id: int) -> RoundupCandidate | None:
                 or package_facts_scope(package) != "ordinary_local"
                 or package.outcome.ranking.category != post.category
                 or package.presentation and (package.presentation.event_place
-                    or package.presentation.source_map or package.presentation.native_map)
-                or revision_reply_target(session, raw_id, _CITY) is not None):
+                    or package.presentation.source_map or package.presentation.native_map)):
             return None
     except ValueError:
+        return None
+    if session.scalar(select(SourceRevisionMaterialization.raw_item_id).where(
+        SourceRevisionMaterialization.raw_item_id == raw_id,
+    )) is not None:
         return None
     media = production_media_root() / str(raw_id)
     if media.exists() or media.is_symlink():
@@ -87,13 +99,9 @@ def roundup_candidate(session: Session, raw_id: int) -> RoundupCandidate | None:
 
 
 def _entry(title: str, body: str, source_url: str) -> str:
-    lead = strip_draft_tags(body).strip().partition("\n\n")[0]
-    # Include an intact paragraph from the reviewed draft, without losing qualifiers.
-    lead_html = ""
-    if (len(lead) <= 220 and "\n" not in lead and "://" not in lead
-            and normalize_text(lead) != normalize_text(title) and lead):
-        lead_html = f"\n{escape(lead)}"
-    return f'<b>{escape(title)}</b>{lead_html} <a href="{escape(source_url)}">Источник</a>'
+    # Keep the entire reviewed story. A later paragraph can contain a condition.
+    link = f'<a href="{escape(source_url)}">Источник</a>'
+    return f"<b>{escape(title)}</b>\n{escape(roundup_body(body))}\n{link}"
 
 
 def _html(now: datetime, entries: Iterable[str]) -> str:
@@ -134,6 +142,20 @@ async def deliver_roundup(
     if is_quiet_time(observed):
         session.rollback()
         return None
+    recent_reservation = session.scalar(select(EditorialRun.raw_item_id).where(
+        EditorialRun.delivery_status.in_(("sending", "uncertain")),
+        EditorialRun.outcome[ROUNDUP_RECEIPT]["reserved_at"].as_string()
+        > (observed - MIN_GAP).astimezone(UTC).isoformat(),
+    ).limit(1))
+    if recent_reservation is not None:
+        session.rollback()
+        return None
+    last_sent_at = session.scalar(select(func.max(Post.published_at)).join(
+        EditorialRun, EditorialRun.post_id == Post.id,
+    ).where(Post.city == _CITY, Post.telegram_message_id > 0,
+            EditorialRun.delivery_status == "sent"))
+    if last_sent_at is not None and last_sent_at.tzinfo is None:
+        last_sent_at = last_sent_at.replace(tzinfo=UTC)
     for candidate, valid_live in zip(selected, live, strict=True):
         if not valid_live or roundup_candidate(session, candidate.raw_id) != candidate:
             continue
@@ -141,6 +163,11 @@ async def deliver_roundup(
         assert run is not None and run.post_id is not None
         post = session.get(Post, run.post_id)
         assert post is not None and candidate.package.event is not None
+        if pacing_hold(category=post.category, urgent=False, now=observed,
+                       last_sent_at=last_sent_at, deadline_at=delivery_deadline(
+                           session, candidate.raw_id,
+                       )):
+            continue
         event_key = candidate.package.event.event_key
         if event_key in seen_events or find_repeated_publication(
             post.title, post.body, [(p.id, p.title, p.body) for _, p in claimed],
@@ -148,6 +175,7 @@ async def deliver_roundup(
             continue
         try:
             _, package_sha, preview = await preview_reviewed_package(session, run, post, _CITY)
+            guard_flight_delivery(session, post, reply_to=None, now=observed)
         except (ValueError, DeliveryBlockedError):
             continue
         source_url = preview.text.rpartition("\n\nИсточник: ")[2]
@@ -171,6 +199,8 @@ async def deliver_roundup(
     html = _html(observed, entries)
     receipt = {
         "member_ids": [run.raw_item_id for run, _ in claimed],
+        "reserved_at": observed.astimezone(UTC).isoformat(),
+        "html": html,
         "html_sha256": hashlib.sha256(html.encode("utf-8")).hexdigest(),
     }
     for run, _ in claimed:

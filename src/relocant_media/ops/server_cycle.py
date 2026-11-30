@@ -1852,6 +1852,13 @@ async def publish_pending(
                             sent.append(message_id)
                             last_sent_at = quiet_hours.utc_now()
                             continue
+                        now = quiet_hours.utc_now()
+                        release = morning_release(category=category, urgent=urgent, now=now)
+                        if release is not None:
+                            hold_until_morning(session, raw_id, now=now, release_at=release,
+                                               deadline=morning_deadline(release))
+                            session.commit()
+                            continue
                     if candidate.may_wait_for_roundup(
                         now=now, deadline=delivery_deadline(session, raw_id),
                     ):
