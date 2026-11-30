@@ -504,11 +504,11 @@ def _water(
                 "street": local_street_name(segment_entry["street"], municipality, streets),
             })
             district_segments.append(segment)
-        for span in scope.mixed_segments:
-            street = local_street_name(span.street, municipality, streets)
-            segment = Segment.model_validate({**span.labels(municipality), "street": street})
-            location = index.address(street, span.number, municipality) if index else None
-            endpoints[segment] = (span.house_side, location.point) if location else None
+        for mixed in scope.mixed_segments:
+            street = local_street_name(mixed.street, municipality, streets)
+            segment = Segment.model_validate({**mixed.labels(municipality), "street": street})
+            location = index.address(street, mixed.number, municipality) if index else None
+            endpoints[segment] = (mixed.house_side, location.point) if location else None
             district_segments.append(segment)
         for segment in district_segments:
             segment_windows[(segment, window)] = None
@@ -549,10 +549,10 @@ def _water(
                                       number=street_location.number)
                     addresses.setdefault(address, street_location.point)
         elif house is not None and line_window is not None:
-            side, position = house
-            number = (segment.start if side == "start" else segment.end).split()[-1]
-            pins.append(Pin(lat=position[0], lon=position[1],
-                            label=f"{segment.street}, {number} · граница участка",
+            side, reference = house
+            house_label = segment.start if side == "start" else segment.end
+            pins.append(Pin(lat=reference[0], lon=reference[1],
+                            label=f"{segment.street}, {house_label.split()[-1]} · граница участка",
                             approximate=True, window=line_window))
     houses: list[Address] = []
     for address, segment_position in sorted(addresses.items(), key=lambda item: _key(item[0])):
