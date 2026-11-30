@@ -299,6 +299,12 @@ export function straightLineDistance(origin, destination) {
   return 12_742_000 * Math.asin(Math.min(1, Math.sqrt(chord)));
 }
 
+function readSegment(item) {
+  const street = textValue(item?.street);
+  return street ? { street, start: textValue(item.start), end: textValue(item.end),
+    municipality: textValue(item.municipality) } : null;
+}
+
 function readAddress(item) {
   const street = textValue(item?.street);
   const number = textValue(item?.number);
@@ -359,7 +365,8 @@ export function readIncidents(document, now = null) {
       windows,
       points: array(record.points).flatMap((point) => coords(point?.lat, point?.lon)
         ? [{ lat: point.lat, lon: point.lon, label: textValue(point.label),
-          address: readAddress(point.address), fromRegister: point.coordinate_source === "rgz",
+          address: readAddress(point.address), window: readWindow(point.window),
+          fromRegister: point.coordinate_source === "rgz",
           approximate: point.approximate === true }] : []),
       lines: array(record.lines).flatMap((line) => Array.isArray(line?.coordinates)
         && line.coordinates.length >= 2
@@ -376,17 +383,13 @@ export function readIncidents(document, now = null) {
         const window = readWindow(item);
         return municipality && window ? [{ municipality, window,
           boundary: array(item.boundary).map(textValue).filter(Boolean),
+          segments: array(item.segments).map(readSegment).filter(Boolean),
           wholeStreets: array(item.whole_streets).map(textValue).filter(Boolean) }] : [];
       }),
       settlements: array(record.settlements).flatMap((item) => textValue(item?.name)
         ? [{ name: textValue(item.name), municipality: textValue(item.municipality),
           parent: textValue(item.parent), window: readWindow(item) }] : []),
-      segments: array(record.segments).flatMap((item) => {
-        const street = textValue(item?.street);
-        if (!street) return [];
-        return [{ street, start: textValue(item.start), end: textValue(item.end),
-          municipality: textValue(item.municipality) }];
-      }),
+      segments: array(record.segments).map(readSegment).filter(Boolean),
     }];
   });
   const aliases = document.water_aliases;
@@ -452,7 +455,7 @@ export function incidentInPeriod(incident, now, hours = null) {
   return {
     ...incident,
     windows,
-    points: incident.points.filter(({ address }) => matches(address?.window)),
+    points: incident.points.filter(({ address, window }) => matches(window || address?.window)),
     lines: inPeriod(incident.lines),
     areas: incident.areas.filter(({ window, address }) => matches(window || address?.window)),
     addresses: inPeriod(incident.addresses),
@@ -682,7 +685,8 @@ export function addressHits(incident, selected) {
 }
 
 export function exactMapPoints(index, incident, now = -Infinity, archive = false) {
-  const points = incident.points.filter((point) => unexpired(point.address?.window, now, archive));
+  const points = incident.points.filter((point) =>
+    unexpired(point.window || point.address?.window, now, archive));
   if (!index || incident.kind !== "power") return points;
   const visibleAreas = incident.areas.filter((area) => unexpired(area.window, now, archive));
   const covered = new Set([...points, ...visibleAreas]

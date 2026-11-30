@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 from collections import deque
 from decimal import Decimal, InvalidOperation
@@ -400,9 +401,55 @@ def _connected_crossings(
     return pair
 
 
+def _house_endpoint(
+    point: tuple[float, float], graph: dict[int, set[int]],
+    coordinates: dict[int, tuple[str, str]], edges: dict[frozenset[int], set[int]],
+) -> int | None:
+    """Project an exact civic address to one unambiguous edge of the named street."""
+    latitude, longitude = point
+    horizontal = math.cos(math.radians(latitude)) * 111_320
+    candidates = []
+    for left, right in (tuple(sorted(edge)) for edge in edges):
+        lat1, lon1 = map(float, coordinates[left])
+        lat2, lon2 = map(float, coordinates[right])
+        x, y = (lon1 - longitude) * horizontal, (lat1 - latitude) * 111_320
+        dx, dy = (lon2 - lon1) * horizontal, (lat2 - lat1) * 111_320
+        length_squared = dx * dx + dy * dy
+        if not length_squared:
+            continue
+        portion = min(1., max(0., -(x * dx + y * dy) / length_squared))
+        distance = math.hypot(x + portion * dx, y + portion * dy)
+        if distance <= 40:
+            node = left if portion == 0 else right if portion == 1 else None
+            location = _location({"lat": round(lat1 + portion * (lat2 - lat1), 8),
+                                  "lon": round(lon1 + portion * (lon2 - lon1), 8)})
+            candidates.append((distance, left, right, node, location))
+    if not candidates:
+        return None
+    distance, left, right, node, location = min(candidates, key=lambda value: value[0])
+    # Two nearby parallel ways or two distinct projections provide no single endpoint.
+    if any(other < distance + 2 and (other_left, other_right) != (left, right)
+           and (node is None or node != other_node)
+           for other, other_left, other_right, other_node, _ in candidates):
+        return None
+    if node is not None:
+        return node
+    node = -1  # Only used internally, never published as an OSM node ID.
+    way = edges.pop(frozenset((left, right)))
+    graph[left].remove(right)
+    graph[right].remove(left)
+    for neighbor in (left, right):
+        graph[neighbor].add(node)
+        edges[frozenset((neighbor, node))] = way
+    graph[node] = {left, right}
+    coordinates[node] = location
+    return node
+
+
 def _segment_line(
     segment: dict[str, str], elements: list[dict[str, Any]], *,
     allow_disconnected_crossings: bool = False,
+    house: tuple[str, tuple[float, float]] | None = None,
 ) -> dict[str, Any] | None:
     available = {
         _name(_tags(element).get("name", ""))
@@ -411,13 +458,15 @@ def _segment_line(
     }
     names = {}
     for key in ("street", "start", "end"):
+        if house is not None and key == house[0]:
+            continue
         choices = (
             {_name(segment[key])} if key == "street" else _cross_street_names(segment[key])
         ) & available
         if len(choices) != 1:
             return None
         names[key] = next(iter(choices))
-    if len(set(names.values())) != 3:
+    if len(set(names.values())) != len(names):
         return None
     coordinates: dict[int, tuple[str, str]] = {}
     memberships: dict[str, set[int]] = {name: set() for name in names.values()}
@@ -459,12 +508,20 @@ def _segment_line(
                     edges.setdefault(frozenset((left, right)), set()).add(element["id"])
     except (ValueError, InvalidOperation):
         return None
-    start = memberships[names["street"]] & memberships[names["start"]]
-    end = memberships[names["street"]] & memberships[names["end"]]
+    local_nodes = {item["id"] for item in elements if item["type"] == "node"}
+    endpoints = {key: memberships[names["street"]] & memberships[names[key]]
+                 for key in ("start", "end") if key in names}
+    if house is not None:
+        if (house_node := _house_endpoint(house[1], graph, coordinates, edges)) is None:
+            return None
+        endpoints[house[0]] = {house_node}
+        if house_node == -1:
+            local_nodes.add(house_node)
+    start, end = endpoints["start"], endpoints["end"]
     pair: tuple[int, int] | None
     if len(start) == len(end) == 1:
         pair = next(iter(start)), next(iter(end))
-    elif allow_disconnected_crossings:
+    elif allow_disconnected_crossings or house is not None:
         pair = _connected_crossings(graph, start, end)
     else:
         return None
@@ -474,7 +531,6 @@ def _segment_line(
     path = _path(graph, start_node, end_node)
     if path is None or not 2 <= len(path) <= 1000:
         return None
-    local_nodes = {item["id"] for item in elements if item["type"] == "node"}
     if any(node not in local_nodes for node in path):
         return None
     used = set()

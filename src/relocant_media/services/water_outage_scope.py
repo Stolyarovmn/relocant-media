@@ -81,21 +81,32 @@ _STREET_LIST = re.compile(
 )
 _STREET_LIST_HEADING = re.compile(rf"{_STREET_LIST_INTRO}\s*:\s*$", re.I)
 _STREET_PART = re.compile(rf"(?P<street>{_NAME})(?:\s*\((?P<extent>[^()]+)\))?", re.I)
+_HOUSE_BOUNDARY = rf"(?:kućnog\s+broja|кућног\s+броја|broja|броја)\s+[1-9]\d{{0,4}}[{_LETTERS}]?"
+_BOUNDARY = rf"(?:{_HOUSE_BOUNDARY}|{_NAME})"
+_HOUSE_ENDPOINT = re.compile(_HOUSE_BOUNDARY, re.I)
+_EXTENT = re.compile(rf"(?:od|од)\s+({_BOUNDARY})\s+(?:do|до)\s+({_BOUNDARY})", re.I)
+_BARE_STREET_PART = re.compile(
+    rf"(?P<street>{_NAME}?),?\s+(?:(?:na delu|на делу)\s+)?"
+    rf"(?P<extent>{_EXTENT.pattern})", re.I,
+)
+_PART_HINT = re.compile(r"\b(?:od|од|na delu|на делу|deo ulice|део улице)\b", re.I)
 _HOUSE_RANGE = re.compile(
     r"(?:od broja|од броја)\s+([1-9]\d{0,4})\s+(?:do broja|до броја)\s+([1-9]\d{0,4})",
     re.I,
 )
-_JUNCTIONS = re.compile(rf"(?:od|од)\s+({_NAME})\s+(?:do|до)\s+({_NAME})", re.I)
+_SINGULAR_EXTENT = (
+    rf"(?:,?\s*(?P<paren>\()\s*|,?\s+)(?:(?:na delu|на делу)\s+)?"
+    rf"(?:od|од)\s+(?P<start>{_BOUNDARY})"
+    rf"\s+(?:do|до)\s+(?P<end>{_BOUNDARY})(?(paren)\s*\))(?=\s*[.;]|\s*$)"
+)
 _SEGMENTS = (
     re.compile(
         rf"{_OUTAGE}\s+(?:u|у)\s+(?:ulici|улици)\s+(?P<street>{_NAME})"
-        rf",?\s+(?:(?:na delu|на делу)\s+)?(?:od|од)\s+(?P<start>{_NAME})"
-        rf"\s+(?:do|до)\s+(?P<end>{_NAME})(?=\s*[.;]|\s*$)", re.I,
+        rf"{_SINGULAR_EXTENT}", re.I,
     ),
     re.compile(
         rf"{_OUTAGE}\s+(?:u|у)\s+(?P<street>{_NAME})\s+(?:ulici|улици)"
-        rf",?\s+(?:(?:na delu|на делу)\s+)?(?:od|од)\s+(?P<start>{_NAME})"
-        rf"\s+(?:do|до)\s+(?P<end>{_NAME})(?=\s*[.;]|\s*$)", re.I,
+        rf"{_SINGULAR_EXTENT}", re.I,
     ),
 )
 _MONTHS = {
@@ -177,6 +188,19 @@ class WaterHouseRange:
 
 
 @dataclass(frozen=True)
+class WaterMixedSegment:
+    street: str
+    crossing: str
+    number: str
+    house_side: str
+
+    def labels(self, municipality: str) -> dict[str, str]:
+        home = f"дома {self.number}"
+        start, end = (home, self.crossing) if self.house_side == "start" else (self.crossing, home)
+        return {"municipality": municipality, "street": self.street, "start": start, "end": end}
+
+
+@dataclass(frozen=True)
 class WaterRepairAddress:
     street: str
     number: str
@@ -240,6 +264,11 @@ class WaterScope:
     boundary: tuple[str, ...] = ()
     whole_streets: tuple[str, ...] = ()
     ranges: tuple[WaterHouseRange, ...] = ()
+    mixed_segments: tuple[WaterMixedSegment, ...] = ()
+
+    def has_geography(self) -> bool:
+        return bool(self.settlements or self.segments or self.addresses or self.boundary
+                    or self.whole_streets or self.ranges or self.mixed_segments)
 
 
 def _normalized(value: str) -> str:
@@ -395,7 +424,7 @@ def _street_list_rows(lines: list[str], headings: set[str]) -> tuple[str, ...]:
         if _AREA_EXCEPTION.search(line):
             return ()
         if (line.casefold() in headings or line.isupper() or not line[0].isupper()
-                or _STREET_PART.fullmatch(line) is None):
+                or _street_part(line) is None):
             break
         rows.append(line)
     return tuple(rows)
@@ -430,6 +459,7 @@ def _water_scope(
     names: tuple[str, ...], street_rows: tuple[str, ...] = (),
 ) -> WaterScope:
     segments = _segments(text, municipality)
+    mixed = _mixed_segments(text)
     boundary: tuple[str, ...] = ()
     whole_streets: list[str] = []
     ranges: list[WaterHouseRange] = []
@@ -444,7 +474,7 @@ def _water_scope(
             street_rows = tuple(re.split(r"\s*,(?![^()]*\))\s*|\s+(?:i|и)\s+(?![^()]*\))",
                                          street_list["streets"].strip()))
         for part in street_rows:
-            entry = _STREET_PART.fullmatch(part)
+            entry = _street_part(part)
             if entry is None or (street := _street_name(entry["street"])) is None:
                 continue
             extent = entry["extent"]
@@ -454,11 +484,14 @@ def _water_scope(
                 first, last = map(int, house_range.groups())
                 if first <= last:
                     ranges.append(WaterHouseRange(street, first, last))
-            elif (junctions := _JUNCTIONS.fullmatch(extent)) is not None:
-                start, end = (_street_name(value) for value in junctions.groups())
+            elif (span := _EXTENT.fullmatch(extent)) is not None:
+                left, right = span.groups()
+                start, end = _street_name(left), _street_name(right)
                 if start and end and start.casefold() != end.casefold():
                     segments.append({"municipality": municipality, "street": street,
                                      "start": start, "end": end})
+                elif mixed_span := _mixed_segment(street, left, right):
+                    mixed.append(mixed_span)
     if names:
         for pattern in _ENTIRE_AREAS:
             for match in pattern.finditer(text):
@@ -466,13 +499,15 @@ def _water_scope(
                     r"\s+(?:i|и)\s+((?:u|у)\s+(?:ulici|улици)\s+.+)", text[match.end():],
                 )
                 if match["name"] in names and tail:
-                    segments.extend(_segments(f"bez vode će ostati potrošači {tail[1]}",
-                                              municipality))
+                    section = f"bez vode će ostati potrošači {tail[1]}"
+                    segments.extend(_segments(section, municipality))
+                    mixed.extend(_mixed_segments(section))
     return WaterScope(*period, municipality,
                       tuple(SettlementScope(municipality, name) for name in names),
                       tuple(segments),
                       _house_addresses(text, municipality, alongside_area=bool(names)),
-                      boundary, tuple(dict.fromkeys(whole_streets)), tuple(dict.fromkeys(ranges)))
+                      boundary, tuple(dict.fromkeys(whole_streets)), tuple(dict.fromkeys(ranges)),
+                      tuple(dict.fromkeys(mixed)))
 
 
 def extract_water_outage_scopes(document: EvidenceDocument) -> tuple[WaterScope, ...]:
@@ -503,8 +538,7 @@ def extract_water_outage_scopes(document: EvidenceDocument) -> tuple[WaterScope,
         following = lines[index + 1] if index + 1 < len(lines) else ""
         names = () if _AREA_EXCEPTION.match(following) else _area_names(line, list_items)
         scope = _water_scope(municipality, period, line, names, street_rows)
-        if (scope.settlements or scope.segments or scope.addresses or scope.boundary
-                or scope.whole_streets or scope.ranges):
+        if scope.has_geography():
             scopes.append(scope)
     if scopes or any(_STREET_LIST_HEADING.search(line) for line in lines):
         return tuple(scopes)
@@ -514,8 +548,7 @@ def extract_water_outage_scopes(document: EvidenceDocument) -> tuple[WaterScope,
     if len(municipalities) != 1 or period is None:
         return ()
     scope = _water_scope(next(iter(municipalities)), period, text, _area_names(text, ()))
-    return (scope,) if (scope.settlements or scope.segments or scope.addresses or scope.boundary
-                        or scope.whole_streets or scope.ranges) else ()
+    return (scope,) if scope.has_geography() else ()
 
 
 def extract_water_settlements(document: EvidenceDocument) -> tuple[WaterSettlementScope, ...]:
@@ -557,6 +590,30 @@ def _segments(text: str, municipality: str) -> list[dict[str, str]]:
             if item not in result:
                 result.append(item)
     return result
+
+
+def _street_part(text: str) -> re.Match[str] | None:
+    if part := _BARE_STREET_PART.fullmatch(text):
+        return part
+    part = _STREET_PART.fullmatch(text)
+    if part is None or part["extent"] is None and _PART_HINT.search(text):
+        return None
+    return part
+
+
+def _mixed_segment(street: str, start: str, end: str) -> WaterMixedSegment | None:
+    for house_side, home, junction in (("start", start, end), ("end", end, start)):
+        if _HOUSE_ENDPOINT.fullmatch(home) and (crossing := _street_name(junction)):
+            return WaterMixedSegment(street, crossing, home.rsplit(" ", 1)[1], house_side)
+    return None
+
+
+def _mixed_segments(text: str) -> list[WaterMixedSegment]:
+    if _AREA_EXCEPTION.search(text):
+        return []
+    return [segment for pattern in _SEGMENTS for match in pattern.finditer(text)
+            if (street := _street_name(match["street"])) and
+            (segment := _mixed_segment(street, match["start"], match["end"]))]
 
 
 def _visible_article_link(link: Tag, article: Tag) -> bool:

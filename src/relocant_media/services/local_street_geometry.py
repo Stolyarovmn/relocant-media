@@ -37,13 +37,15 @@ def load_street_index(path: Path) -> StreetIndex:
 
 def local_street_line(
     segment: dict[str, str], index: StreetIndex, *, allow_disconnected_crossings: bool = False,
+    house: tuple[str, tuple[float, float]] | None = None,
 ) -> dict[str, Any] | None:
     if _valid_input(segment, segment=True) is None:
         return None
     roads = index.get(_municipality(segment), {})
-    names = {_name(segment["street"])} | _cross_street_names(segment["start"]) | (
-        _cross_street_names(segment["end"])
-    )
+    names = {_name(segment["street"])}
+    for bound in ("start", "end"):
+        if house is None or house[0] != bound:
+            names.update(_cross_street_names(segment[bound]))
     nodes: set[int] = set()
     elements: list[dict[str, Any]] = []
     for name in names:
@@ -57,7 +59,7 @@ def local_street_line(
             })
     elements.extend({"type": "node", "id": node} for node in nodes)
     return _segment_line(
-        segment, elements, allow_disconnected_crossings=allow_disconnected_crossings,
+        segment, elements, allow_disconnected_crossings=allow_disconnected_crossings, house=house,
     )
 
 

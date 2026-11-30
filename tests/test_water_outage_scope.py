@@ -150,6 +150,34 @@ def test_simple_water_section_keeps_original_segment() -> None:
     assert only.starts_at.hour == 8 and only.ends_at.hour == 18
 
 
+@pytest.mark.parametrize(("streets", "expected"), [
+    ("Vinogradskoj (od Surčinske do broja 24), Ritskoj",
+     ("Vinogradskoj", "Surčinske", "24", "end")),
+    ("Виноградској од кућног броја 24 до Сурчинске и Ритској",
+     ("Виноградској", "Сурчинске", "24", "start")),
+])
+def test_water_part_between_crossing_and_house_keeps_both_endpoints(streets, expected):
+    notice = document(body=_VOZDOVAC_STREET_LIST.replace(
+        "sledećim ulicama:", f"ulicama {streets}.",
+    ))
+    only, = scope.extract_water_outage_scopes(notice)
+    segment, = only.mixed_segments
+    assert (segment.street, segment.crossing, segment.number, segment.house_side) == expected
+    assert only.whole_streets in [("Ritskoj",), ("Ритској",)]
+    assert only.segments == ()
+
+
+def test_unparenthesized_street_stretch_is_not_treated_as_whole_street():
+    notice = document(body=_VOZDOVAC_STREET_LIST.replace(
+        "sledećim ulicama:", "ulicama Vinogradskoj od Surčinske do Ritske, Zvečanskoj.",
+    ))
+    only, = scope.extract_water_outage_scopes(notice)
+    assert only.whole_streets == ("Zvečanskoj",)
+    assert only.segments == ({
+        "municipality": "Voždovac", "street": "Vinogradskoj", "start": "Surčinske", "end": "Ritske",
+    },)
+
+
 def test_water_section_lists_independent_whole_settlements_and_houses() -> None:
     body = "\n\n".join([
         "BARAJEVO",

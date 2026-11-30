@@ -394,6 +394,7 @@ function eventCard(incident, now) {
 
   const times = incidentTimes(incident);
   const districts = incident.waterDistricts;
+  const tiedSegments = new Set();
   if (times.length === 1 && !districts.length) card.append(make("p", "event-when", times[0]));
   if (times.length > 1 && !districts.length) {
     const details = make("details", "event-when");
@@ -414,9 +415,15 @@ function eventCard(incident, now) {
         make("p", "", "На карте отмечены подтверждённые участки границы квартала."));
     }
     if (district.wholeStreets.length) group.append(make("p", "", district.wholeStreets.join(" · ")));
+    for (const segment of district.segments) {
+      tiedSegments.add(JSON.stringify(segment));
+      const extent = segment.start && segment.end ? ` от ${segment.start} до ${segment.end}` : "";
+      group.append(make("p", "", `${segment.street}${extent}`));
+    }
     card.append(group);
   }
   for (const segment of incident.segments) {
+    if (tiedSegments.has(JSON.stringify(segment))) continue;
     const extent = segment.start && segment.end ? ` от ${segment.start} до ${segment.end}` : "";
     const district = segment.municipality ? ` · ${segment.municipality}` : "";
     card.append(make("p", "event-scope", `${segment.street}${extent}${district}`));
