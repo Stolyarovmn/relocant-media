@@ -16,7 +16,7 @@ from typing import Any
 from relocant_media.domain.event_map_policy import event_map_review_reason
 from relocant_media.domain.map_links import is_map_event_url
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START, QUIET_ZONE
-from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, confirmed_roundup
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
 from relocant_media.ops.collection_timing import COLLECTION_GROUPS
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
 
@@ -92,9 +92,11 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         map_posts: dict[int, tuple[str, bool]] = {}
         standalone: set[int] = set()
         roundups: dict[int, int] = {}
-        changes: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        messages: dict[int, list[RoundupProof]] = {}
         for message_id, category, raw, title, body, raw_id in rows:
-            changes.setdefault(message_id, []).append((raw_id, json.loads(raw)))
+            messages.setdefault(message_id, []).append(
+                RoundupProof(raw_id, title, body, json.loads(raw)),
+            )
             if category in {"transport", "utilities"} or event_map_review_reason(
                 None, category, title, body, current_delivery=True, city="belgrade",
             ) is not None:
@@ -103,10 +105,10 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                     category, already_confirmed or _confirmed_map_button(raw, message_id),
                 )
         unconfirmed_roundups = []
-        for message_id, members in changes.items():
+        for message_id, members in messages.items():
             if confirmed_roundup(message_id, members):
                 roundups[message_id] = len(members)
-            elif len(members) == 1 and ROUNDUP_RECEIPT not in members[0][1]:
+            elif len(members) == 1 and ROUNDUP_RECEIPT not in members[0].outcome:
                 standalone.add(message_id)
             else:
                 unconfirmed_roundups.append(message_id)

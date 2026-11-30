@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +11,7 @@ from sqlalchemy.orm import Session
 from relocant_media.domain.draft_language import draft_language_reason
 from relocant_media.domain.freshness import draft_date_reason
 from relocant_media.domain.presentation import valid_title_presentation
-from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, confirmed_roundup, roundup_body
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
 from relocant_media.storage.models import EditorialRun, Post
 
 
@@ -48,14 +47,11 @@ def audit_cycle(session: Session, report: dict[str, Any]) -> dict[str, Any]:
             .where(Post.telegram_message_id == mid, Post.city == "belgrade")
         ).all()
         valid = bool(rows) and all(run.delivery_status == "sent" for _, run in rows)
-        members = [(run.raw_item_id, run.outcome) for _, run in rows]
-        grouped = any(ROUNDUP_RECEIPT in outcome for _, outcome in members)
+        members = [RoundupProof(run.raw_item_id, post.title, post.body, run.outcome)
+                   for post, run in rows]
+        grouped = any(ROUNDUP_RECEIPT in member.outcome for member in members)
         if grouped:
-            receipt = confirmed_roundup(mid, members)
-            valid &= receipt is not None and all(
-                f"<b>{escape(post.title)}</b>\n{escape(roundup_body(post.body))}\n"
-                in receipt["html"] for post, _ in rows
-            )
+            valid &= confirmed_roundup(mid, members) is not None
         else:
             valid &= len(rows) == 1 and ROUNDUP_RECEIPT not in rows[0][1].outcome
         checks["receipts_match_database"] &= valid
@@ -75,7 +71,7 @@ def audit_cycle(session: Session, report: dict[str, Any]) -> dict[str, Any]:
                 language_reason=draft_language_reason(post.title, post.body),
                 category=post.category,
                 editorial_rule_version=post.editorial_rule_version,
-                **({"roundup_member_ids": sorted(raw_id for raw_id, _ in members)}
+                **({"roundup_member_ids": sorted(member.raw_id for member in members)}
                    if grouped else {}),
             )
         )

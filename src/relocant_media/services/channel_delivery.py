@@ -18,6 +18,7 @@ from relocant_media.domain.channel_targets import (
     APPROVED_CHANNELS_BY_CITY as APPROVED_CHANNELS_BY_CITY,
 )
 from relocant_media.domain.event_map_policy import event_map_review_reason
+from relocant_media.domain.pacing import MIN_GAP
 from relocant_media.domain.presentation import valid_title_presentation
 from relocant_media.services.editorial import (
     DeliveryBlockedError,
@@ -45,6 +46,18 @@ from relocant_media.services.rich_delivery import (
 )
 from relocant_media.storage.locks import lock_editorial_city
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source, Submission
+
+CHANNEL_RESERVATION = "_channel_delivery_started_at"
+
+
+def recent_channel_reservation(session: Session, city: str, now: datetime) -> bool:
+    cutoff = (now - MIN_GAP).astimezone(UTC).isoformat()
+    return session.scalar(select(EditorialRun.raw_item_id).join(
+        RawItem, RawItem.id == EditorialRun.raw_item_id,
+    ).join(Source, Source.id == RawItem.source_id).where(
+        Source.city == city, EditorialRun.delivery_status.in_(("sending", "uncertain")),
+        EditorialRun.outcome[CHANNEL_RESERVATION].as_string() > cutoff,
+    ).limit(1)) is not None
 
 
 def _media_receipt(
@@ -221,6 +234,7 @@ async def deliver_reviewed(
                 **run.outcome,
                 "_media_delivery": _media_receipt(prepared_media, state="sending"),
             }
+        run.outcome = {**run.outcome, CHANNEL_RESERVATION: datetime.now(UTC).isoformat()}
         claimed = cast(CursorResult[object], session.execute(update(EditorialRun).where(
             EditorialRun.raw_item_id == raw_item_id,
             EditorialRun.delivery_status == "pending",

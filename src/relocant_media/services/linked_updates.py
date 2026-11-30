@@ -21,6 +21,7 @@ from relocant_media.domain.channel_targets import APPROVED_CHANNELS_BY_CITY
 from relocant_media.domain.policy import requires_human_review
 from relocant_media.domain.presentation import TEST_PREFIX
 from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT
+from relocant_media.services.published_text import shared_channel_message
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
 from relocant_media.storage.revision_control import SourceRevisionMaterialization
 
@@ -50,6 +51,8 @@ def published_post_reference(
             or ROUNDUP_RECEIPT in run.outcome
             or source.high_risk or TEST_PREFIX in post.title):
         raise ValueError("Нет собственной подтверждённой публичной публикации")
+    if shared_channel_message(session, city, post.telegram_message_id):
+        raise ValueError("Ссылка ведёт на общую подборку")
     published = post.published_at.replace(tzinfo=UTC) if post.published_at.tzinfo is None else (
         post.published_at.astimezone(UTC))
     if not timedelta() <= now.astimezone(UTC) - published <= REFERENCE_WINDOW:

@@ -1,3 +1,4 @@
+import hashlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +17,9 @@ from relocant_media.ops import server_cycle
 from relocant_media.ops.cycle_audit import audit_cycle
 from relocant_media.ops.editorial_cycle_observation import observe_day
 from relocant_media.services import news_roundup
+from relocant_media.services.channel_delivery import CHANNEL_RESERVATION
 from relocant_media.services.kpi import compute_kpi
+from relocant_media.services.linked_updates import published_post_reference
 from relocant_media.services.news_roundup import WAIT_TIME, deliver_roundup, roundup_candidate
 from relocant_media.services.package_import import import_package
 from relocant_media.sources.registry import load_source_file
@@ -144,10 +147,30 @@ async def test_bad_roundup_receipt_is_flagged_in_both_reports(queue, monkeypatch
         run.outcome = {key: value for key, value in run.outcome.items() if key != ROUNDUP_RECEIPT}
         session.commit()
         assert not audit_cycle(session, report([327]))["checks"]["receipts_match_database"]
+        assert compute_kpi(session, "belgrade", now=local_now)["published"]["last_24h"] == 0
+        with pytest.raises(ValueError, match="подборку"):
+            published_post_reference(session, raw_ids[-1], city="belgrade", now=local_now)
     day = observe_day(path, local_now + timedelta(seconds=1))
     assert day["unconfirmed_roundups"] == [327]
     assert day["standalone_published_count"] == 0
     assert day["news_roundups"] == []
+
+
+@pytest.mark.asyncio
+async def test_unreviewed_text_with_matching_hash_is_rejected(queue, monkeypatch):
+    engine, path, raw_ids, local_now = queue
+    fake_bot(monkeypatch, engine, raw_ids)
+    assert await server_cycle.publish_pending(engine, enabled=True) == [327]
+    with Session(engine) as session:
+        for raw_id in raw_ids:
+            run = session.get(EditorialRun, raw_id)
+            receipt = dict(run.outcome[ROUNDUP_RECEIPT])
+            html = receipt["html"].replace("#Сводка", "Лишний абзац.\n\n#Сводка")
+            receipt.update(html=html, html_sha256=hashlib.sha256(html.encode()).hexdigest())
+            run.outcome = {**run.outcome, ROUNDUP_RECEIPT: receipt}
+        session.commit()
+        assert not audit_cycle(session, report([327]))["checks"]["receipts_match_database"]
+    assert observe_day(path, local_now)["unconfirmed_roundups"] == [327]
 
 
 @pytest.mark.asyncio
@@ -239,3 +262,23 @@ async def test_roundup_requires_pacing_for_each_member(queue, monkeypatch):
         assert observed_deadlines == [soon, later]
         for raw_id in raw_ids:
             assert session.get(EditorialRun, raw_id).delivery_status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_recent_unknown_send_preserves_single_post_wait(queue, monkeypatch):
+    engine, _, raw_ids, local_now = queue
+    later = local_now + WAIT_TIME
+    monkeypatch.setattr(server_cycle.quiet_hours, "utc_now", lambda: later)
+    calls = fake_bot(monkeypatch, engine, raw_ids)
+    with Session(engine) as session:
+        anchor = session.get(RawItem, raw_ids[0])
+        raw = RawItem(source_id=anchor.source_id, external_id="uncertain",
+                      title="Неопределённая отправка", body="Повод для сверки.",
+                      url="https://www.danas.rs/sport/uncertain/")
+        session.add(raw)
+        session.flush()
+        session.add(EditorialRun(raw_item_id=raw.id, delivery_status="uncertain", evidence={},
+                                 outcome={CHANNEL_RESERVATION: later.astimezone(UTC).isoformat()}))
+        session.commit()
+    assert await server_cycle.publish_pending(engine, enabled=True) == []
+    assert calls == []

@@ -94,6 +94,7 @@ from relocant_media.domain.freshness import (
     freshness_decision,
 )
 from relocant_media.domain.pacing import (
+    URGENT_CATEGORIES,
     PendingDelivery,
     delivery_order,
     morning_deadline,
@@ -121,7 +122,11 @@ from relocant_media.ops.primary_cycle import run_cycle
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.audience_observation import observe_audience
-from relocant_media.services.channel_delivery import APPROVED_CHANNEL_ID, deliver_reviewed
+from relocant_media.services.channel_delivery import (
+    APPROVED_CHANNEL_ID,
+    deliver_reviewed,
+    recent_channel_reservation,
+)
 from relocant_media.services.channel_presentation import ensure_map_pin_on_top
 from relocant_media.services.editorial import (
     DeliveryBlockedError,
@@ -1840,6 +1845,10 @@ async def publish_pending(
                 ):
                     # Not a failure: the next cycle sends it, before its deadline.
                     continue
+                if not urgent and category not in URGENT_CATEGORIES and recent_channel_reservation(
+                    session, "belgrade", now,
+                ):
+                    continue
                 if candidate := roundup_members.get(raw_id):
                     if not tried_roundup:
                         tried_roundup = True
@@ -1858,6 +1867,8 @@ async def publish_pending(
                             hold_until_morning(session, raw_id, now=now, release_at=release,
                                                deadline=morning_deadline(release))
                             session.commit()
+                            continue
+                        if recent_channel_reservation(session, "belgrade", now):
                             continue
                     if candidate.may_wait_for_roundup(
                         now=now, deadline=delivery_deadline(session, raw_id),

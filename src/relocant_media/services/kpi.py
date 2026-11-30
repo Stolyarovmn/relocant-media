@@ -3,10 +3,11 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from relocant_media.storage.models import ChannelSnapshot, Post
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
+from relocant_media.storage.models import ChannelSnapshot, EditorialRun, Post
 
 
 def _aware(value: datetime) -> datetime:
@@ -35,14 +36,24 @@ def _subscribers(session: Session, city: str, now: datetime) -> dict[str, Any] |
 
 
 def _published(session: Session, city: str, now: datetime) -> dict[str, Any]:
-    times = [
-        _aware(row) for row in session.scalars(
-            select(func.max(Post.published_at)).where(
-                Post.city == city, Post.telegram_message_id.is_not(None),
-                Post.published_at <= now,
-            ).group_by(Post.telegram_message_id)
-        ) if row is not None and _aware(row) <= now
-    ]
+    messages: dict[int, list[tuple[datetime, RoundupProof | None]]] = {}
+    rows = session.execute(select(Post, EditorialRun).outerjoin(
+        EditorialRun, EditorialRun.post_id == Post.id,
+    ).where(
+        Post.city == city, Post.telegram_message_id > 0, Post.published_at <= now,
+    ))
+    for post, run in rows:
+        message_id, stamp = post.telegram_message_id, post.published_at
+        assert message_id is not None and stamp is not None
+        proof = RoundupProof(run.raw_item_id, post.title, post.body, run.outcome) if run else None
+        messages.setdefault(message_id, []).append((_aware(stamp), proof))
+    times = []
+    for message_id, entries in messages.items():
+        proofs = [proof for _, proof in entries if proof is not None]
+        if len(entries) == 1 and (not proofs or ROUNDUP_RECEIPT not in proofs[0].outcome):
+            times.append(entries[0][0])
+        elif len(proofs) == len(entries) and confirmed_roundup(message_id, proofs):
+            times.append(max(stamp for stamp, _ in entries))
     last = max(times) if times else None
     return {
         "last_24h": sum(1 for value in times if value > now - timedelta(hours=24)),

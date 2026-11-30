@@ -16,12 +16,16 @@ from relocant_media.ai.package import EditorialPackage, package_facts_scope
 from relocant_media.bot.formatting import TELEGRAM_TEXT_LIMIT, formatted_text_units
 from relocant_media.domain.dedup import find_repeated_publication
 from relocant_media.domain.flight_notices import flight_cancellation_key
-from relocant_media.domain.pacing import MIN_GAP, pacing_hold
+from relocant_media.domain.pacing import pacing_hold
 from relocant_media.domain.presentation import presentation_title
 from relocant_media.domain.quiet_hours import QUIET_ZONE, is_quiet_time
-from relocant_media.domain.roundup_receipt import MAX_MEMBERS, ROUNDUP_RECEIPT, roundup_body
+from relocant_media.domain.roundup_receipt import MAX_MEMBERS, ROUNDUP_RECEIPT, roundup_entry
 from relocant_media.domain.source_locations import is_public_https_url
-from relocant_media.services.channel_delivery import preview_reviewed_package
+from relocant_media.services.channel_delivery import (
+    CHANNEL_RESERVATION,
+    preview_reviewed_package,
+    recent_channel_reservation,
+)
 from relocant_media.services.editorial import DeliveryBlockedError
 from relocant_media.services.flight_review import guard_flight_delivery
 from relocant_media.services.material_lifecycle import (
@@ -98,12 +102,6 @@ def roundup_candidate(session: Session, raw_id: int) -> RoundupCandidate | None:
     return RoundupCandidate(raw_id, package, package_sha256)
 
 
-def _entry(title: str, body: str, source_url: str) -> str:
-    # Keep the entire reviewed story. A later paragraph can contain a condition.
-    link = f'<a href="{escape(source_url)}">Источник</a>'
-    return f"<b>{escape(title)}</b>\n{escape(roundup_body(body))}\n{link}"
-
-
 def _html(now: datetime, entries: Iterable[str]) -> str:
     date = now.astimezone(QUIET_ZONE).date()
     title = presentation_title(f"Новости Белграда · {date.day} {_MONTHS[date.month - 1]}")
@@ -137,17 +135,12 @@ async def deliver_roundup(
     claimed: list[tuple[EditorialRun, Post]] = []
     entries: list[str] = []
     seen_events: set[str] = set()
-    sources: set[str] = set()
+    sources: list[str] = []
     observed = now()
     if is_quiet_time(observed):
         session.rollback()
         return None
-    recent_reservation = session.scalar(select(EditorialRun.raw_item_id).where(
-        EditorialRun.delivery_status.in_(("sending", "uncertain")),
-        EditorialRun.outcome[ROUNDUP_RECEIPT]["reserved_at"].as_string()
-        > (observed - MIN_GAP).astimezone(UTC).isoformat(),
-    ).limit(1))
-    if recent_reservation is not None:
+    if recent_channel_reservation(session, _CITY, observed):
         session.rollback()
         return None
     last_sent_at = session.scalar(select(func.max(Post.published_at)).join(
@@ -182,13 +175,13 @@ async def deliver_roundup(
         if (not is_public_https_url(source_url) or source_url in sources
                 or package_sha != candidate.package_sha256):
             continue
-        entry = _entry(post.title, post.body, source_url)
+        entry = roundup_entry(post.title, post.body, source_url)
         if formatted_text_units(_html(observed, [*entries, entry])) > TELEGRAM_TEXT_LIMIT:
             continue
         if not before_delivery_attempt(session, candidate.raw_id, now=observed):
             continue
         entries.append(entry)
-        sources.add(source_url)
+        sources.append(source_url)
         seen_events.add(event_key)
         claimed.append((run, post))
         if len(claimed) == MAX_MEMBERS:
@@ -199,12 +192,16 @@ async def deliver_roundup(
     html = _html(observed, entries)
     receipt = {
         "member_ids": [run.raw_item_id for run, _ in claimed],
-        "reserved_at": observed.astimezone(UTC).isoformat(),
+        "source_urls": sources,
         "html": html,
         "html_sha256": hashlib.sha256(html.encode("utf-8")).hexdigest(),
     }
     for run, _ in claimed:
-        run.outcome = {**run.outcome, ROUNDUP_RECEIPT: {**receipt, "state": "sending"}}
+        run.outcome = {
+            **run.outcome,
+            CHANNEL_RESERVATION: observed.astimezone(UTC).isoformat(),
+            ROUNDUP_RECEIPT: {**receipt, "state": "sending"},
+        }
         run.delivery_status = "sending"
     session.commit()
     try:

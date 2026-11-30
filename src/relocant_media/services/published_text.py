@@ -11,8 +11,17 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
 from relocant_media.domain.channel_targets import APPROVED_CHANNELS_BY_CITY
 from relocant_media.storage.models import EditorialRun, Post
+
+
+def shared_channel_message(session: Session, city: str, message_id: int) -> bool:
+    return session.scalar(select(Post.id).where(
+        Post.city == city, Post.telegram_message_id == message_id,
+    ).order_by(Post.id).offset(1).limit(1)) is not None
 
 
 def _sha(value: str) -> str:
