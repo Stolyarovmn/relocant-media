@@ -271,15 +271,25 @@ _RESOLVED = re.compile(
     r"|uspostavljen|успостављен|normalizovan|нормализован"
     r"|(?:otklonjen|отклоњен)\w*\s+(?:kvar|квар)"
     r"|vraćen\w*\s+(?:u\s+)?redovn|враћен\w*\s+(?:у\s+)?редовн"
-    r"|возобнов|восстановлен|снова\s+(?:ходят|ходит|идут|работает|есть|дали)"
+    r"|возобнов(?:ил[аои]?(?:сь|ся)?|л[её]н[аоы]?)\b"
+    r"|восстановл[её]н[аоы]?\b|снова\s+(?:ходят|ходит|идут|работает|есть|дали)"
     r")",
+    re.IGNORECASE,
+)
+_RESTORATION_QUALIFIER = re.compile(
+    r"\b(?:не|nije|није|nisu|нису|будет|будут|bi[ćc]e|биће|[ćc]e\s+biti|ће\s+бити)"
+    r"(?:\s+(?:вновь|снова|ponovo|поново))?\s*$",
     re.IGNORECASE,
 )
 
 
 def resolved_disruption(title: str, body: str) -> bool:
     lead = re.split(r"(?<=[.!?])\s", body.strip(), maxsplit=1)[0][:300]
-    return bool(_RESOLVED.search(title) or _RESOLVED.search(lead))
+    return any(
+        not _RESTORATION_QUALIFIER.search(section, 0, match.start())
+        for section in (title, lead)
+        for match in _RESOLVED.finditer(section)
+    )
 
 
 def freshness_decision(
