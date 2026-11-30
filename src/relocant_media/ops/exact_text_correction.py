@@ -40,6 +40,7 @@ from relocant_media.ops.correction_delivery import (
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.ops.ssh_state_client import SSHStateClient, _state_digest
 from relocant_media.services.channel_delivery import APPROVED_CHANNELS_BY_CITY
+from relocant_media.services.news_roundup import ROUNDUP_RECEIPT
 from relocant_media.services.published_text import effective_published_text, unique_object
 from relocant_media.storage.models import EditorialRun, Post, Source
 
@@ -154,7 +155,9 @@ def prepared_exact_edit(session: Session, plan: ExactTextCorrectionPlan) -> dict
     if (post.city != plan.city or post.telegram_message_id != plan.message_id
             or post.published_at is None or post.status != "ready"
             or run.delivery_status != "sent" or run.staging_message_id is not None
-            or any(key in run.outcome for key in ("_media_delivery", "_rich_delivery"))
+            or any(key in run.outcome for key in (
+                "_media_delivery", "_rich_delivery", ROUNDUP_RECEIPT,
+            ))
             or text_sha256(post.title) != plan.old_title_sha256
             or text_sha256(post.body) != plan.old_body_sha256):
         raise ValueError("Квитанция, исходный текст или тип сообщения изменились")

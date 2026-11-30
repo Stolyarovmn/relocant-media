@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from relocant_media.domain.draft_language import draft_language_reason
 from relocant_media.domain.freshness import draft_date_reason
 from relocant_media.domain.presentation import valid_title_presentation
+from relocant_media.services.news_roundup import MAX_MEMBERS, ROUNDUP_RECEIPT
 from relocant_media.storage.models import EditorialRun, Post
 
 
@@ -45,24 +46,38 @@ def audit_cycle(session: Session, report: dict[str, Any]) -> dict[str, Any]:
             .join(EditorialRun, EditorialRun.post_id == Post.id)
             .where(Post.telegram_message_id == mid, Post.city == "belgrade")
         ).all()
-        valid = len(rows) == 1 and rows[0][1].delivery_status == "sent"
+        valid = bool(rows) and all(run.delivery_status == "sent" for _, run in rows)
+        members = sorted(run.raw_item_id for _, run in rows)
+        receipt = rows[0][1].outcome.get(ROUNDUP_RECEIPT) if rows else None
+        grouped = isinstance(receipt, dict)
+        if grouped:
+            assert isinstance(receipt, dict)
+            receipt_ids = receipt.get("member_ids")
+            valid &= (2 <= len(rows) <= MAX_MEMBERS and isinstance(receipt_ids, list)
+                      and all(type(raw_id) is int for raw_id in receipt_ids)
+                      and sorted(receipt_ids) == members and receipt.get("message_id") == mid
+                      and receipt.get("state") == "sent"
+                      and all(run.outcome.get(ROUNDUP_RECEIPT) == receipt for _, run in rows))
+        else:
+            valid &= len(rows) == 1 and ROUNDUP_RECEIPT not in rows[0][1].outcome
         checks["receipts_match_database"] &= valid
         if not valid:
             continue
+        for post, _ in rows:
+            checks["russian_copy"] &= draft_language_reason(post.title, post.body) is None
+            checks["title_prefix"] &= valid_title_presentation(post.title)
+            checks["absolute_dates"] &= draft_date_reason(post.title, post.body) is None
         post, run = rows[0]
-        language_reason = draft_language_reason(post.title, post.body)
-        checks["russian_copy"] &= language_reason is None
-        checks["title_prefix"] &= valid_title_presentation(post.title)
-        checks["absolute_dates"] &= draft_date_reason(post.title,post.body) is None
         messages.append(
             dict(
                 message_id=mid,
                 post_id=post.id,
                 raw_item_id=run.raw_item_id,
                 title=post.title,
-                language_reason=language_reason,
+                language_reason=draft_language_reason(post.title, post.body),
                 category=post.category,
                 editorial_rule_version=post.editorial_rule_version,
+                **({"roundup_member_ids": members} if grouped else {}),
             )
         )
     passed = all(checks.values())

@@ -144,6 +144,13 @@ from relocant_media.services.event_eligibility import event_content_reason
 from relocant_media.services.event_lifecycle import source_revision_lifecycle_context
 from relocant_media.services.gpt_fallback import pending_gpt_ids
 from relocant_media.services.kpi import record_subscriber_observation
+from relocant_media.services.news_roundup import (
+    ROUNDUP_CATEGORIES,
+    SCAN_LIMIT,
+    RoundupCandidate,
+    deliver_roundup,
+    roundup_candidate,
+)
 from relocant_media.services.package_import import import_package
 from relocant_media.services.pin_policy import maintain_pins
 from relocant_media.services.policy_reassessment import (
@@ -1724,6 +1731,26 @@ def _attach_flight_review(session: Session, cycle_id: int, raw_id: int) -> None:
                      "fallback_required": True, "flight_review_ids": list(ids)[:5]}
 
 
+def _require_current_live_sources(package: EditorialPackage) -> None:
+    assert package.event is not None
+    live = fetch_documents(package)
+    if any(a.model_dump() != b.model_dump(include=set(EvidenceDocument.model_fields))
+           for a, b in zip(live, package.event.documents, strict=True)):
+        raise ValueError("live source changed before delivery")
+
+
+def _check_roundup_live(candidate: RoundupCandidate) -> None:
+    package = candidate.package
+    item = package.evidence
+    fresh = freshness_decision(title=item.title, body=item.body,
+        published_at=item.published_at, now=datetime.now(UTC),
+        published_at_precision=item.published_at_precision,
+        timezone_name=load_city_profile(package.city).timezone)
+    if fresh.action != "keep":
+        raise ValueError("roundup source expired before delivery")
+    _require_current_live_sources(package)
+
+
 async def publish_pending(
     engine: Engine, *, enabled: bool, limit: int = 2,
     blocked: list[dict[str, Any]] | None = None,
@@ -1750,19 +1777,29 @@ async def publish_pending(
             outcome["ranking"]["category"].as_string().label("category"),
             package_fields["urgent"].as_json().label("urgent"),
             package_fields["presentation"]["event_place"].as_json().label("event_place"),
+            Source.source_type,
         ).join(RawItem, RawItem.id == EditorialRun.raw_item_id).where(
             EditorialRun.delivery_status == "pending",
-        )
+        ).join(Source, Source.id == RawItem.source_id)
         if only_raw_ids is not None:
             query = query.where(EditorialRun.raw_item_id.in_(only_raw_ids))
+        rows = session.execute(query).all()
         ids = delivery_order(
             (PendingDelivery(
                 raw_id=row.raw_item_id, published_at=row.published_at,
                 category=str(row.category or ""), urgent=row.urgent is True,
                 event_place=row.event_place,
-            ) for row in session.execute(query)),
+            ) for row in rows),
             now=quiet_hours.utc_now(),
         )
+        news_ids = {row.raw_item_id for row in rows if row.source_type == "news_media"
+                    and row.category in ROUNDUP_CATEGORIES and row.urgent is not True}
+        roundup_members = {}
+        for raw_id in ids:
+            if raw_id in news_ids and (candidate := roundup_candidate(session, raw_id)):
+                roundup_members[raw_id] = candidate
+            if len(roundup_members) >= SCAN_LIMIT:
+                break
         last_sent_at = session.scalar(select(func.max(Post.published_at)).join(
             EditorialRun, EditorialRun.post_id == Post.id).where(
                 EditorialRun.delivery_status == "sent",
@@ -1770,6 +1807,7 @@ async def publish_pending(
     if last_sent_at is not None and last_sent_at.tzinfo is None:
         last_sent_at = last_sent_at.replace(tzinfo=UTC)
     sent: list[int] = []
+    tried_roundup = False
     async with httpx.AsyncClient(timeout=30, trust_env=False,
                                   transport=httpx.AsyncHTTPTransport(retries=0)) as client:
         publisher = ChannelPublisher(TelegramBotAPI(os.environ["TELEGRAM_BOT_TOKEN"], client))
@@ -1779,7 +1817,8 @@ async def publish_pending(
             with Session(engine) as session:
                 run = session.get(EditorialRun, raw_id)
                 assert run is not None
-                if run.outcome.get("status") != "ready" or "_package" not in run.outcome:
+                if (run.delivery_status != "pending" or run.outcome.get("status") != "ready"
+                        or "_package" not in run.outcome):
                     continue
                 ranking = run.outcome.get("ranking")
                 stored = run.outcome["_package"]
@@ -1801,6 +1840,22 @@ async def publish_pending(
                 ):
                     # Not a failure: the next cycle sends it, before its deadline.
                     continue
+                if candidate := roundup_members.get(raw_id):
+                    if not tried_roundup:
+                        tried_roundup = True
+                        message_id = await deliver_roundup(
+                            session, list(roundup_members.values()), now=quiet_hours.utc_now,
+                            check_live=_check_roundup_live, send=lambda html:
+                            publisher.bot.send_digest_message(APPROVED_CHANNEL_ID, html),
+                        )
+                        if message_id is not None:
+                            sent.append(message_id)
+                            last_sent_at = quiet_hours.utc_now()
+                            continue
+                    if candidate.may_wait_for_roundup(
+                        now=now, deadline=delivery_deadline(session, raw_id),
+                    ):
+                        continue
                 allowed = before_delivery_attempt(session, raw_id, now=datetime.now(UTC))
                 session.commit()
                 if not allowed:
@@ -1836,11 +1891,7 @@ async def publish_pending(
                 # Independent reviews and one final exact live-source comparison
                 # must all remain valid before the durable send claim.
                 try:
-                    live = await asyncio.to_thread(fetch_documents, package)
-                    if any(a.model_dump() != b.model_dump(
-                            include=set(EvidenceDocument.model_fields))
-                           for a, b in zip(live, package.event.documents, strict=True)):
-                        raise ValueError("live source changed before delivery")
+                    await asyncio.to_thread(_require_current_live_sources, package)
                 except (ValueError, httpx.HTTPError) as error:
                     failed(type(error).__name__)
                     if blocked is not None:

@@ -18,6 +18,7 @@ from relocant_media.domain.map_links import is_map_event_url
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START, QUIET_ZONE
 from relocant_media.ops.collection_timing import COLLECTION_GROUPS
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
+from relocant_media.services.news_roundup import ROUNDUP_RECEIPT
 
 _TOKEN = re.compile(r"[a-zA-Z0-9_.:-]{1,80}")
 _PRIMARY_STAGES = ("collection", "candidate_selection", "batch_preselection", "material_review",
@@ -89,7 +90,13 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                ORDER BY post.published_at, post.id""", bounds,
         ).fetchall()
         map_posts: dict[int, tuple[str, bool]] = {}
+        standalone: set[int] = set()
+        roundups: Counter[int] = Counter()
         for message_id, category, raw, title, body in rows:
+            if ROUNDUP_RECEIPT in json.loads(raw):
+                roundups[message_id] += 1
+            else:
+                standalone.add(message_id)
             if category in {"transport", "utilities"} or event_map_review_reason(
                 None, category, title, body, current_delivery=True, city="belgrade",
             ) is not None:
@@ -169,8 +176,12 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         counts["confirmed_at_send"] += int(confirmed)
     return {
         "local_date": local.date().isoformat(), "timezone": QUIET_ZONE.key,
-        "standalone_published_count": len(rows),
-        "published_message_ids": [row[0] for row in rows],
+        "standalone_published_count": len(standalone),
+        "published_message_ids": list(dict.fromkeys(row[0] for row in rows)),
+        "published_material_count": len(rows),
+        "news_roundups": [
+            {"message_id": mid, "materials": count} for mid, count in roundups.items()
+        ],
         "map_button_delivery_unconfirmed": unconfirmed,
         "map_button_coverage": {
             "posts": len(map_posts),

@@ -63,6 +63,33 @@ def _media_receipt(
     }
 
 
+async def preview_reviewed_package(
+    session: Session, run: EditorialRun, post: Post, city: str,
+) -> tuple[EditorialPackage, str, DeliveryResult]:
+    """Check the exact reviewed package and current evidence before any send claim."""
+    if "_package" not in run.outcome:
+        raise DeliveryBlockedError("reviewed event package is required")
+    package = EditorialPackage.model_validate_json(json.dumps(run.outcome["_package"]))
+    if package.raw_item_id != run.raw_item_id or package.city != city:
+        raise DeliveryBlockedError("reviewed package identity does not match")
+    if package.version != 2 or any(review.verdict != "approve" for review in package.reviews):
+        raise DeliveryBlockedError("two event bundle approvals are required")
+    if not valid_title_presentation(post.title):
+        raise DeliveryBlockedError("title presentation does not match channel mode")
+    if reason := event_map_review_reason(
+        package.presentation, package.outcome.ranking.category, post.title, post.body,
+        current_delivery=True, city=city,
+    ):
+        raise DeliveryBlockedError(reason)
+    package_sha256 = hashlib.sha256(
+        canonical_json(package.model_dump(mode="json")).encode()
+    ).hexdigest()
+    if run.outcome.get("_package_sha256") != package_sha256:
+        raise DeliveryBlockedError("reviewed package fingerprint does not match")
+    service = EditorialService(session, cast(EditorialPipeline, None))
+    return package, package_sha256, await service.deliver(run.raw_item_id, dry_run=True)
+
+
 async def deliver_reviewed(
     session: Session, raw_item_id: int, publisher: Publisher, *,
     target_channel_id: int, enabled: bool = False,
@@ -137,28 +164,10 @@ async def deliver_reviewed(
                 r.get("available_username") and r["available_username"] in post.body
             ):
                 raise DeliveryBlockedError("anonymous reader profile must not appear in the post")
-        if "_package" not in run.outcome:
-            raise DeliveryBlockedError("reviewed event package is required")
-        package = EditorialPackage.model_validate_json(json.dumps(run.outcome["_package"]))
-        if package.raw_item_id != raw_item_id or package.city != city:
-            raise DeliveryBlockedError("reviewed package identity does not match")
-        if package.version != 2 or any(review.verdict != "approve" for review in package.reviews):
-            raise DeliveryBlockedError("two event bundle approvals are required")
-        if not valid_title_presentation(post.title):
-            raise DeliveryBlockedError("title presentation does not match channel mode")
-        if reason := event_map_review_reason(
-            package.presentation, package.outcome.ranking.category, post.title, post.body,
-            current_delivery=True, city=city,
-        ):
-            raise DeliveryBlockedError(reason)
-        package_sha256 = hashlib.sha256(
-            canonical_json(package.model_dump(mode="json")).encode()
-        ).hexdigest()
-        if run.outcome.get("_package_sha256") != package_sha256:
-            raise DeliveryBlockedError("reviewed package fingerprint does not match")
-        service = EditorialService(session, cast(EditorialPipeline, None))
         try:
-            preview = await service.deliver(raw_item_id, dry_run=True)
+            package, package_sha256, preview = await preview_reviewed_package(
+                session, run, post, city,
+            )
         except PublishedTransportDuplicate as error:
             if not confirm_transport_duplicate(
                 session, raw_item_id, error.post_id, now=datetime.now(UTC),

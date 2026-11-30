@@ -1,0 +1,193 @@
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from facts_check_helpers import bind_facts_check, reviewed_package_for
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from test_cycle_audit import report
+from test_editorial_package import bind_context, parse
+
+from relocant_media.ai.models import EvidenceDocument
+from relocant_media.domain.quiet_hours import QUIET_ZONE
+from relocant_media.ingestion.persistence import sync_source
+from relocant_media.ops import server_cycle
+from relocant_media.ops.cycle_audit import audit_cycle
+from relocant_media.ops.editorial_cycle_observation import observe_day
+from relocant_media.services import news_roundup
+from relocant_media.services.news_roundup import ROUNDUP_RECEIPT, WAIT_TIME
+from relocant_media.services.package_import import import_package
+from relocant_media.sources.registry import load_source_file
+from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
+from relocant_media.storage.sqlite_schema import initialize_sqlite
+
+_NEWS = (
+    ("FK Partizan je u Beogradu pobedio Vojvodinu sa 2:1.",
+     "«Партизан» победил «Войводину» со счётом 2:1",
+     "Футбольный матч прошёл в Белграде."),
+    ("Crvena zvezda je osvojila evropsku titulu u mačevanju.",
+     "Рапиристы «Црвены звезды» выиграли клубный титул",
+     "Белградская команда стала победителем европейского турнира."),
+)
+
+
+@pytest.fixture
+def queue(tmp_path, monkeypatch):
+    monkeypatch.setenv("EDITORIAL_CHANNEL_MODE", "public")
+    monkeypatch.setenv("EDITORIAL_MEDIA_RELEASE_DIR", str(tmp_path / "no-media"))
+    path = tmp_path / "news.sqlite"
+    initialize_sqlite(path)
+    engine = create_engine(f"sqlite:///{path}")
+    real_now = datetime.now(UTC)
+    local_now = real_now.astimezone(QUIET_ZONE)
+    monkeypatch.setattr(server_cycle.quiet_hours, "utc_now", lambda: local_now)
+    monkeypatch.setattr(server_cycle, "morning_release", lambda **_kwargs: None)
+    monkeypatch.setattr(news_roundup, "is_quiet_time", lambda _now: False)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "unused-test-token")
+    with Session(engine) as session:
+        config = load_source_file(Path("cities/belgrade/sources/media_danas.yaml"))
+        sync_source(session, "belgrade", config)
+        source = session.get(Source, config.id)
+        assert source is not None
+        raw_ids = []
+        for index, (original, title, body) in enumerate(_NEWS, start=1):
+            raw = RawItem(source_id=config.id, external_id=str(index),
+                          url=f"https://www.danas.rs/sport/belgrade-{index}/",
+                          title=original, body=original, published_at=real_now-timedelta(hours=18),
+                          published_at_precision="instant")
+            session.add(raw)
+            session.commit()
+            payload = reviewed_package_for(raw, source, title=title, body=body, now=real_now)
+            payload["outcome"]["ranking"]["category"] = "sport"
+            bind_facts_check(payload)
+            bind_context(payload)
+            run = import_package(session, parse(payload))
+            assert run.outcome["status"] == "ready", run.outcome.get("reason")
+            raw_ids.append(raw.id)
+
+    def live(package):
+        return tuple(EvidenceDocument.model_validate(
+            doc.model_dump(include=set(EvidenceDocument.model_fields)),
+        ) for doc in package.event.documents)
+
+    monkeypatch.setattr(server_cycle, "fetch_documents", live)
+    yield engine, path, raw_ids, local_now
+    engine.dispose()
+
+
+def fake_bot(monkeypatch, engine, raw_ids, *, error=None):
+    calls = []
+
+    class Bot:
+        def __init__(self, token, client):
+            pass
+
+        async def send_digest_message(self, chat, html):
+            assert chat == server_cycle.APPROVED_CHANNEL_ID
+            with Session(engine) as session:
+                for raw_id in raw_ids:
+                    run = session.get(EditorialRun, raw_id)
+                    assert run.delivery_status == "sending"
+                    assert run.outcome[ROUNDUP_RECEIPT]["member_ids"] == raw_ids
+            calls.append(html)
+            if error:
+                raise error
+            return 327
+
+        async def send_message(self, *_args):
+            pytest.fail("unexpected standalone publish")
+
+        async def send_notice_message(self, *_args, **_kwargs):
+            pytest.fail("unexpected standalone publish")
+
+    monkeypatch.setattr(server_cycle, "TelegramBotAPI", Bot)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_pending_cycle_sends_one_news_roundup_and_never_resends_members(queue, monkeypatch):
+    engine, path, raw_ids, local_now = queue
+    calls = fake_bot(monkeypatch, engine, raw_ids)
+    # The fallback-scoped entry point must not pull an unrelated pending member.
+    assert await server_cycle.publish_pending(engine, enabled=True, only_raw_ids={raw_ids[0]}) == []
+    assert await server_cycle.publish_pending(engine, enabled=True) == [327]
+    assert await server_cycle.publish_pending(engine, enabled=True) == []
+    assert len(calls) == 1 and "Новости Белграда" in calls[0]
+    for index, (_, title, body) in enumerate(_NEWS, start=1):
+        assert f"<b>{title}</b>" in calls[0] and body in calls[0]
+        assert f"https://www.danas.rs/sport/belgrade-{index}/" in calls[0]
+    with Session(engine) as session:
+        for raw_id in raw_ids:
+            run = session.get(EditorialRun, raw_id)
+            assert run.delivery_status == "sent"
+            assert session.get(Post, run.post_id).telegram_message_id == 327
+        audit = audit_cycle(session, report([327]))
+        assert audit["checks"]["receipts_match_database"]
+        assert audit["messages"][0]["roundup_member_ids"] == raw_ids
+    day = observe_day(path, local_now + timedelta(seconds=1))
+    assert day["published_message_ids"] == [327]
+    assert day["standalone_published_count"] == 0
+    assert day["published_material_count"] == 2
+    assert day["news_roundups"] == [{"message_id": 327, "materials": 2}]
+
+
+@pytest.mark.asyncio
+async def test_roundup_timeout_holds_all_members_from_retry(queue, monkeypatch):
+    engine, _, raw_ids, _ = queue
+    calls = fake_bot(monkeypatch, engine, raw_ids, error=TimeoutError())
+    with pytest.raises(TimeoutError):
+        await server_cycle.publish_pending(engine, enabled=True)
+    with Session(engine) as session:
+        for raw_id in raw_ids:
+            run = session.get(EditorialRun, raw_id)
+            assert run.delivery_status == "uncertain"
+            assert run.outcome[ROUNDUP_RECEIPT]["state"] == "uncertain"
+            assert session.get(Post, run.post_id).telegram_message_id is None
+    assert await server_cycle.publish_pending(engine, enabled=True) == []
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_changed_live_article_does_not_enter_roundup(queue, monkeypatch):
+    engine, _, raw_ids, _ = queue
+    calls = fake_bot(monkeypatch, engine, raw_ids)
+    fetch = server_cycle.fetch_documents
+
+    def live(package):
+        documents = fetch(package)
+        return (documents[0].model_copy(update={"title": "Изменённый заголовок"}),) if (
+            package.raw_item_id == raw_ids[1]
+        ) else documents
+
+    monkeypatch.setattr(server_cycle, "fetch_documents", live)
+    assert await server_cycle.publish_pending(engine, enabled=True) == []
+    assert calls == []
+    with Session(engine) as session:
+        for raw_id in raw_ids:
+            assert session.get(EditorialRun, raw_id).delivery_status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_lonely_member_uses_normal_delivery_after_wait(queue, monkeypatch):
+    engine, _, raw_ids, local_now = queue
+    calls = []
+
+    class Bot:
+        def __init__(self, token, client):
+            pass
+
+        async def send_notice_message(self, chat, html, *, source_url):
+            assert chat == server_cycle.APPROVED_CHANNEL_ID
+            calls.append((html, source_url))
+            return 328
+
+    monkeypatch.setattr(server_cycle, "TelegramBotAPI", Bot)
+    monkeypatch.setattr(server_cycle.quiet_hours, "utc_now", lambda: local_now + WAIT_TIME)
+    assert await server_cycle.publish_pending(engine, enabled=True, only_raw_ids={raw_ids[0]}) == [
+        328,
+    ]
+    assert len(calls) == 1 and _NEWS[0][1] in calls[0][0]
+    with Session(engine) as session:
+        run = session.get(EditorialRun, raw_ids[0])
+        assert run.delivery_status == "sent" and ROUNDUP_RECEIPT not in run.outcome
+        assert session.get(EditorialRun, raw_ids[1]).delivery_status == "pending"

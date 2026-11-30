@@ -577,8 +577,12 @@ def evening_entries(session: Session, now: datetime) -> list[Entry]:
         ~Post.title.startswith("[тестовый запуск]"),
     ).order_by(Post.published_at.desc(), Post.id.desc()).limit(30)).all()
     covered_flights: dict[tuple[object, ...], set[tuple[str, str]]] = {}
+    used_messages: set[int] = set()
     candidates = []
     for post, run, source_url in posts:
+        message_id = post.telegram_message_id
+        if message_id is None or message_id in used_messages:
+            continue
         published = effective_published_text(post, run)
         if "_published_correction" in run.outcome and not published.corrected:
             continue
@@ -606,6 +610,7 @@ def evening_entries(session: Session, now: datetime) -> list[Entry]:
             lead = ""
         entry = Entry(title, lead, f"{_CHANNEL}/{post.telegram_message_id}", "Подробнее",
                       source_url=source_url)
+        used_messages.add(message_id)
         candidates.append((_PRIORITY.get(post.category, 4), (title_key, flight), entry))
     seen = set()
     entries = []
