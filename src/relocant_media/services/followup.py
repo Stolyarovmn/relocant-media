@@ -35,6 +35,7 @@ def revision_reply_target(
         EditorialRun, EditorialRun.post_id == Post.id,
     ).where(EditorialRun.raw_item_id == parent, EditorialRun.delivery_status == "sent",
             Post.city == city, Post.telegram_message_id > 0)).one_or_none()
-    if receipt is None or ROUNDUP_RECEIPT in receipt.outcome:
+    if receipt is None:
         return None
-    return receipt.telegram_message_id
+    message_id, outcome = receipt._tuple()
+    return message_id if ROUNDUP_RECEIPT not in outcome else None
