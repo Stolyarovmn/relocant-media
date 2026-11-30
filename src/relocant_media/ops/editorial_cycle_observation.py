@@ -16,6 +16,7 @@ from typing import Any
 from relocant_media.domain.event_map_policy import event_map_review_reason
 from relocant_media.domain.map_links import is_map_event_url
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START, QUIET_ZONE
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
 from relocant_media.ops.collection_timing import COLLECTION_GROUPS
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
 
@@ -80,7 +81,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
     with closing(sqlite3.connect(uri, uri=True)) as db:
         rows = db.execute(
             """SELECT post.telegram_message_id, post.category, editorial_run.outcome,
-                      post.title, post.body
+                      post.title, post.body, editorial_run.raw_item_id
                FROM post JOIN editorial_run ON editorial_run.post_id = post.id
                WHERE post.city = 'belgrade' AND editorial_run.delivery_status = 'sent'
                  AND post.telegram_message_id IS NOT NULL
@@ -89,7 +90,13 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                ORDER BY post.published_at, post.id""", bounds,
         ).fetchall()
         map_posts: dict[int, tuple[str, bool]] = {}
-        for message_id, category, raw, title, body in rows:
+        standalone: set[int] = set()
+        roundups: dict[int, int] = {}
+        messages: dict[int, list[RoundupProof]] = {}
+        for message_id, category, raw, title, body, raw_id in rows:
+            messages.setdefault(message_id, []).append(
+                RoundupProof(raw_id, title, body, json.loads(raw)),
+            )
             if category in {"transport", "utilities"} or event_map_review_reason(
                 None, category, title, body, current_delivery=True, city="belgrade",
             ) is not None:
@@ -97,6 +104,14 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                 map_posts[message_id] = (
                     category, already_confirmed or _confirmed_map_button(raw, message_id),
                 )
+        unconfirmed_roundups = []
+        for message_id, members in messages.items():
+            if confirmed_roundup(message_id, members):
+                roundups[message_id] = len(members)
+            elif len(members) == 1 and ROUNDUP_RECEIPT not in members[0].outcome:
+                standalone.add(message_id)
+            else:
+                unconfirmed_roundups.append(message_id)
         decisions = db.execute(
             """SELECT json_extract(editorial_run.outcome, '$.status'),
                       json_extract(editorial_run.outcome, '$.reason'),
@@ -169,8 +184,13 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         counts["confirmed_at_send"] += int(confirmed)
     return {
         "local_date": local.date().isoformat(), "timezone": QUIET_ZONE.key,
-        "standalone_published_count": len(rows),
-        "published_message_ids": [row[0] for row in rows],
+        "standalone_published_count": len(standalone),
+        "published_message_ids": list(dict.fromkeys(row[0] for row in rows)),
+        "published_material_count": len(rows),
+        "news_roundups": [
+            {"message_id": mid, "materials": count} for mid, count in roundups.items()
+        ],
+        "unconfirmed_roundups": unconfirmed_roundups,
         "map_button_delivery_unconfirmed": unconfirmed,
         "map_button_coverage": {
             "posts": len(map_posts),

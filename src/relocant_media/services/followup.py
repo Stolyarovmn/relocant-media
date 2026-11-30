@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT
+from relocant_media.services.published_text import shared_channel_message
 from relocant_media.storage.models import EditorialRun, Post
 from relocant_media.storage.revision_control import SourceRevisionMaterialization
 
@@ -30,7 +32,14 @@ def revision_reply_target(
     ))
     if parent is None:
         return None
-    return session.scalar(select(Post.telegram_message_id).join(
+    receipt = session.execute(select(Post.telegram_message_id, EditorialRun.outcome).join(
         EditorialRun, EditorialRun.post_id == Post.id,
     ).where(EditorialRun.raw_item_id == parent, EditorialRun.delivery_status == "sent",
-            Post.city == city, Post.telegram_message_id > 0))
+            Post.city == city, Post.telegram_message_id > 0)).one_or_none()
+    if receipt is None:
+        return None
+    message_id, outcome = receipt
+    if (type(message_id) is not int or not isinstance(outcome, dict) or ROUNDUP_RECEIPT in outcome
+            or shared_channel_message(session, city, message_id)):
+        return None
+    return message_id

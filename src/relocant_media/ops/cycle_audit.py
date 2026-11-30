@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from relocant_media.domain.draft_language import draft_language_reason
 from relocant_media.domain.freshness import draft_date_reason
 from relocant_media.domain.presentation import valid_title_presentation
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
 from relocant_media.storage.models import EditorialRun, Post
 
 
@@ -45,24 +46,33 @@ def audit_cycle(session: Session, report: dict[str, Any]) -> dict[str, Any]:
             .join(EditorialRun, EditorialRun.post_id == Post.id)
             .where(Post.telegram_message_id == mid, Post.city == "belgrade")
         ).all()
-        valid = len(rows) == 1 and rows[0][1].delivery_status == "sent"
+        valid = bool(rows) and all(run.delivery_status == "sent" for _, run in rows)
+        members = [RoundupProof(run.raw_item_id, post.title, post.body, run.outcome)
+                   for post, run in rows]
+        grouped = any(ROUNDUP_RECEIPT in member.outcome for member in members)
+        if grouped:
+            valid &= confirmed_roundup(mid, members) is not None
+        else:
+            valid &= len(rows) == 1 and ROUNDUP_RECEIPT not in rows[0][1].outcome
         checks["receipts_match_database"] &= valid
         if not valid:
             continue
+        for post, _ in rows:
+            checks["russian_copy"] &= draft_language_reason(post.title, post.body) is None
+            checks["title_prefix"] &= valid_title_presentation(post.title)
+            checks["absolute_dates"] &= draft_date_reason(post.title, post.body) is None
         post, run = rows[0]
-        language_reason = draft_language_reason(post.title, post.body)
-        checks["russian_copy"] &= language_reason is None
-        checks["title_prefix"] &= valid_title_presentation(post.title)
-        checks["absolute_dates"] &= draft_date_reason(post.title,post.body) is None
         messages.append(
             dict(
                 message_id=mid,
                 post_id=post.id,
                 raw_item_id=run.raw_item_id,
                 title=post.title,
-                language_reason=language_reason,
+                language_reason=draft_language_reason(post.title, post.body),
                 category=post.category,
                 editorial_rule_version=post.editorial_rule_version,
+                **({"roundup_member_ids": sorted(member.raw_id for member in members)}
+                   if grouped else {}),
             )
         )
     passed = all(checks.values())

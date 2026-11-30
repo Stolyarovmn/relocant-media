@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.package import EditorialPackage, canonical_json, context_sha256, draft_sha256
 from relocant_media.bot.formatting import editorial_caption
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT
 from relocant_media.domain.source_locations import is_public_https_url
 from relocant_media.ops.actions_runtime import _busy_state, restored, validate_ready
 from relocant_media.ops.correction_delivery import (
@@ -154,7 +155,9 @@ def prepared_exact_edit(session: Session, plan: ExactTextCorrectionPlan) -> dict
     if (post.city != plan.city or post.telegram_message_id != plan.message_id
             or post.published_at is None or post.status != "ready"
             or run.delivery_status != "sent" or run.staging_message_id is not None
-            or any(key in run.outcome for key in ("_media_delivery", "_rich_delivery"))
+            or any(key in run.outcome for key in (
+                "_media_delivery", "_rich_delivery", ROUNDUP_RECEIPT,
+            ))
             or text_sha256(post.title) != plan.old_title_sha256
             or text_sha256(post.body) != plan.old_body_sha256):
         raise ValueError("Квитанция, исходный текст или тип сообщения изменились")

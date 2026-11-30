@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from relocant_media.ai.package import EditorialPackage, canonical_json, context_sha256, draft_sha256
 from relocant_media.bot.api import map_reply_markup
 from relocant_media.bot.formatting import compact_source_link, formatted_text_units
+from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT
 from relocant_media.ops.actions_runtime import REPO, restored, validate_ready
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
 from relocant_media.services.channel_delivery import APPROVED_CHANNELS_BY_CITY
@@ -141,7 +142,7 @@ def prepared_edit(session: Session, plan: CorrectionPlan) -> dict[str, Any]:
     if (post.city != plan.city or post.telegram_message_id != plan.message_id
             or run.delivery_status != "sent" or run.staging_message_id is not None
             or post.published_at is None or post.status != "ready"
-            or "_media_delivery" in run.outcome):
+            or any(key in run.outcome for key in ("_media_delivery", ROUNDUP_RECEIPT))):
         raise ValueError("Квитанция или тип опубликованного сообщения не соответствует плану")
     package = EditorialPackage.model_validate_json(canonical_json(run.outcome.get("_package")))
     if (package.version != 2 or package.city != plan.city or package.raw_item_id != plan.raw_item_id
