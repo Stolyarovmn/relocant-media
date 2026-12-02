@@ -448,6 +448,9 @@ def _incident_content(
         for street in scope.whole_streets:
             whole_streets.add((scope.municipality, street, scope.starts_at, scope.ends_at))
             grouped[(scope.municipality, street, scope.starts_at, scope.ends_at)] = []
+        if scope.neighborhoods:
+            places = ", ".join(scope.neighborhoods)
+            grouped[(scope.municipality, places, scope.starts_at, scope.ends_at)] = []
         for segment in scope.segments:
             place = f"{segment.street}, от {segment.start} до {segment.end}"
             grouped[(scope.municipality, place, scope.starts_at, scope.ends_at)] = []

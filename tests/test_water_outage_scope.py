@@ -178,6 +178,28 @@ def test_unparenthesized_street_stretch_is_not_treated_as_whole_street():
     },)
 
 
+def test_timed_section_accepts_separate_neighborhood_and_street_lists():
+    notice = document(body=(
+        "U opštini Zemun, 13. novembra 2026. godine, od 8 do 15 sati, "
+        "bez vode će ostati potrošači u naseljima Altina i Plavi horizonti.\n\n"
+        "RAKOVICA\n\nU opštini Rakovica, 13. novembra 2026. godine, od 9 do 16 sati, "
+        "bez vode će ostati potrošači u:\n\n"
+        "NASELJIMA:\n\nVidikovac\n\nLabudovo brdo\n\n"
+        "ULICAMA:\n\n17. oktobra\n\nPrvoboraca (od 17. oktobra do Susedgradske)\n\n"
+        "Raspored auto cisterni:\n\nTreća Ulica"
+    ))
+    first, second = scope.extract_water_outage_scopes(notice)
+    assert first.neighborhoods == ("Altina", "Plavi horizonti")
+    assert second.neighborhoods == ("Vidikovac", "Labudovo brdo")
+    assert first.settlements == second.settlements == ()
+    assert (first.ends_at.hour, second.ends_at.hour) == (15, 16)
+    assert second.whole_streets == ("17. oktobra",)
+    assert second.segments == ({
+        "municipality": "Rakovica", "street": "Prvoboraca",
+        "start": "17. oktobra", "end": "Susedgradske",
+    },)
+
+
 def test_water_section_lists_independent_whole_settlements_and_houses() -> None:
     body = "\n\n".join([
         "BARAJEVO",

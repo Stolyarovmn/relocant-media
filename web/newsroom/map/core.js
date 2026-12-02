@@ -384,6 +384,7 @@ export function readIncidents(document, now = null) {
         return municipality && window ? [{ municipality, window,
           boundary: array(item.boundary).map(textValue).filter(Boolean),
           segments: array(item.segments).map(readSegment).filter(Boolean),
+          neighborhoods: array(item.neighborhoods).map(textValue).filter(Boolean),
           wholeStreets: array(item.whole_streets).map(textValue).filter(Boolean) }] : [];
       }),
       settlements: array(record.settlements).flatMap((item) => textValue(item?.name)

@@ -25,6 +25,7 @@ _CITY_NEWS_PATH = re.compile(r"/(?:lat|cir)/beoinfo-vesti/a[1-9][0-9]*/[^/]+\.ht
 _POST_PATH = re.compile(r"/[a-z0-9]+(?:-[a-z0-9]+)+/\Z")
 _LETTERS = "A-Za-zČĆŽŠĐčćžšđА-Яа-яЈјЉљЊњЂђЋћЏџ"
 _NAME = rf"[{_LETTERS}][{_LETTERS} '\u2019-]{{0,98}}[{_LETTERS}]"
+_STREET_NAME = rf"(?:[1-9]\d?\.\s+)?{_NAME}"
 _AREA_NAME_FOR_DISTRICT = rf"[{_LETTERS}][{_LETTERS} '\u2019-]{{0,98}}?[{_LETTERS}]"
 _MUNICIPALITY = re.compile(
     rf"\b(?:u|na|у|на)\s+(?:opštini|општини)\s+({_AREA_NAME_FOR_DISTRICT})(?=\s*[,.;]|\s+"
@@ -62,6 +63,12 @@ _ENTIRE_AREAS = (
 _AREA_LIST = re.compile(
     rf"{_OUTAGE}\s+(?:u sledećim naseljima|у следећим насељима)\s*:\s*$", re.I,
 )
+_LISTS_INTRO = re.compile(rf"{_OUTAGE}\s+(?:u|у)\s*:\s*$", re.I)
+_LISTS_HEADING = re.compile(r"(naseljima|насељима|ulicama|улицама)\s*:\s*$", re.I)
+_REPORTED_NEIGHBORHOODS = re.compile(
+    rf"{_OUTAGE}\s+(?:u naseljima|у насељима)\s+"
+    rf"(?P<places>[{_LETTERS}, '\u2019-]{{3,500}})(?=\s*[.;]|\s*$)", re.I,
+)
 _AREA_EXCEPTION = re.compile(r"\b(?:osim|izuzev|осим|изузев)\b", re.I)
 _HOUSE_SUFFIX = (
     rf"\s+(?:u|у)\s+(?:ulici|улици)\s+(?P<street>{_NAME})\s*"
@@ -80,13 +87,13 @@ _STREET_LIST = re.compile(
     rf"{_STREET_LIST_INTRO}(?:\s*:\s*|\s+)(?P<streets>[^.;:]{{5,800}})", re.I,
 )
 _STREET_LIST_HEADING = re.compile(rf"{_STREET_LIST_INTRO}\s*:\s*$", re.I)
-_STREET_PART = re.compile(rf"(?P<street>{_NAME})(?:\s*\((?P<extent>[^()]+)\))?", re.I)
+_STREET_PART = re.compile(rf"(?P<street>{_STREET_NAME})(?:\s*\((?P<extent>[^()]+)\))?", re.I)
 _HOUSE_BOUNDARY = rf"(?:kućnog\s+broja|кућног\s+броја|broja|броја)\s+[1-9]\d{{0,4}}[{_LETTERS}]?"
-_BOUNDARY = rf"(?:{_HOUSE_BOUNDARY}|{_NAME})"
+_BOUNDARY = rf"(?:{_HOUSE_BOUNDARY}|{_STREET_NAME})"
 _HOUSE_ENDPOINT = re.compile(_HOUSE_BOUNDARY, re.I)
 _EXTENT = re.compile(rf"(?:od|од)\s+({_BOUNDARY})\s+(?:do|до)\s+({_BOUNDARY})", re.I)
 _BARE_STREET_PART = re.compile(
-    rf"(?P<street>{_NAME}?),?\s+(?:(?:na delu|на делу)\s+)?"
+    rf"(?P<street>{_STREET_NAME}?),?\s+(?:(?:na delu|на делу)\s+)?"
     rf"(?P<extent>{_EXTENT.pattern})", re.I,
 )
 _PART_HINT = re.compile(r"\b(?:od|од|na delu|на делу|deo ulice|део улице)\b", re.I)
@@ -265,10 +272,12 @@ class WaterScope:
     whole_streets: tuple[str, ...] = ()
     ranges: tuple[WaterHouseRange, ...] = ()
     mixed_segments: tuple[WaterMixedSegment, ...] = ()
+    neighborhoods: tuple[str, ...] = ()
 
     def has_geography(self) -> bool:
         return bool(self.settlements or self.segments or self.addresses or self.boundary
-                    or self.whole_streets or self.ranges or self.mixed_segments)
+                    or self.whole_streets or self.ranges or self.mixed_segments
+                    or self.neighborhoods)
 
 
 def _normalized(value: str) -> str:
@@ -380,7 +389,7 @@ def _window(day: date | None, text: str) -> tuple[datetime, datetime] | None:
 
 def _street_name(value: str) -> str | None:
     value = re.sub(r"^(?:ulice|улице)\s+|\s+(?:ulice|улице)$", "", value, flags=re.I).strip()
-    if not re.fullmatch(_NAME, value):
+    if not re.fullmatch(_STREET_NAME, value):
         return None
     # Номер дома или неопределённое окончание нельзя превращать в пересечение.
     if re.search(r"\b(?:broj\w*|број\w*|okoln\w*|околн\w*|bb|бб)\b", value, re.I):
@@ -423,11 +432,42 @@ def _street_list_rows(lines: list[str], headings: set[str]) -> tuple[str, ...]:
     for line in lines:
         if _AREA_EXCEPTION.search(line):
             return ()
-        if (line.casefold() in headings or line.isupper() or not line[0].isupper()
+        if (line.casefold() in headings or line.isupper()
+                or not (line[0].isupper() or line[0].isdigit())
                 or _street_part(line) is None):
             break
         rows.append(line)
     return tuple(rows)
+
+
+def _section_lists(
+    lines: list[str], headings: set[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Keep contiguous, explicitly labelled lists in the preceding outage section."""
+    neighborhoods: tuple[str, ...] = ()
+    streets: tuple[str, ...] = ()
+    seen = set()
+    cursor = 0
+    while cursor < len(lines) and (heading := _LISTS_HEADING.fullmatch(lines[cursor])):
+        is_street = heading[1].casefold() in {"ulicama", "улицама"}
+        if is_street in seen:
+            return (), ()
+        seen.add(is_street)
+        remaining = lines[cursor + 1:]
+        next_heading = next((i for i, line in enumerate(remaining)
+                             if _LISTS_HEADING.fullmatch(line)
+                             or line.casefold() in headings), len(remaining))
+        content = remaining[:next_heading]
+        rows = (_street_list_rows(content, headings) if is_street
+                else _list_names(content, headings))
+        if not rows:
+            return (), ()
+        if is_street:
+            streets = rows
+        else:
+            neighborhoods = rows
+        cursor += next_heading + 1
+    return neighborhoods, streets
 
 
 def _area_names(text: str, list_items: tuple[str, ...]) -> tuple[str, ...]:
@@ -457,6 +497,7 @@ def _house_addresses(
 def _water_scope(
     municipality: str, period: tuple[datetime, datetime], text: str,
     names: tuple[str, ...], street_rows: tuple[str, ...] = (),
+    neighborhoods: tuple[str, ...] = (),
 ) -> WaterScope:
     segments = _segments(text, municipality)
     mixed = _mixed_segments(text)
@@ -464,6 +505,12 @@ def _water_scope(
     whole_streets: list[str] = []
     ranges: list[WaterHouseRange] = []
     if not _AREA_EXCEPTION.search(text):
+        if (not neighborhoods and not _REPORTED_SCOPE.search(text)
+                and (reported := _REPORTED_NEIGHBORHOODS.search(text))):
+            listed = re.split(r"\s*,\s*|\s+(?:i|и)\s+", reported["places"].strip())
+            if (1 <= len(listed) <= 20
+                    and all(re.fullmatch(_NAME, name) and name[0].isupper() for name in listed)):
+                neighborhoods = tuple(name for name in listed if name not in names)
         block = _BOUNDED_BLOCK.search(text)
         if block is not None:
             names_in_block = re.split(r"\s*,\s*|\s+(?:i|и)\s+", block["streets"])
@@ -507,7 +554,7 @@ def _water_scope(
                       tuple(segments),
                       _house_addresses(text, municipality, alongside_area=bool(names)),
                       boundary, tuple(dict.fromkeys(whole_streets)), tuple(dict.fromkeys(ranges)),
-                      tuple(dict.fromkeys(mixed)))
+                      tuple(dict.fromkeys(mixed)), tuple(dict.fromkeys(neighborhoods)))
 
 
 def extract_water_outage_scopes(document: EvidenceDocument) -> tuple[WaterScope, ...]:
@@ -535,12 +582,18 @@ def extract_water_outage_scopes(document: EvidenceDocument) -> tuple[WaterScope,
         list_items = _list_names(lines[index + 1:], headings) if _AREA_LIST.search(line) else ()
         street_rows = (_street_list_rows(lines[index + 1:], headings)
                        if _STREET_LIST_HEADING.search(line) else ())
+        neighborhoods: tuple[str, ...] = ()
+        if _LISTS_INTRO.search(line):
+            neighborhoods, street_rows = _section_lists(lines[index + 1:], headings)
         following = lines[index + 1] if index + 1 < len(lines) else ""
-        names = () if _AREA_EXCEPTION.match(following) else _area_names(line, list_items)
-        scope = _water_scope(municipality, period, line, names, street_rows)
+        if _AREA_EXCEPTION.match(following):
+            continue
+        names = _area_names(line, list_items)
+        scope = _water_scope(municipality, period, line, names, street_rows, neighborhoods)
         if scope.has_geography():
             scopes.append(scope)
-    if scopes or any(_STREET_LIST_HEADING.search(line) for line in lines):
+    if scopes or any(_STREET_LIST_HEADING.search(line) or _LISTS_INTRO.search(line)
+                     for line in lines):
         return tuple(scopes)
     text = _normalized(document.body)
     municipalities = {_normalized(match[1]) for match in _MUNICIPALITY.finditer(text)}
