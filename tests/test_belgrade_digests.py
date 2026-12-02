@@ -192,6 +192,21 @@ def test_forecast_uses_dated_belgrade_column_and_skips_stale_html():
     )
 
 
+@pytest.mark.parametrize("event", [
+    "Snow/ice yellow", "Snow and Ice yellow", " Snow  and Ice yellow ",
+])
+def test_snow_and_ice_alert_variants_cover_the_same_local_day(event):
+    alert = f"""<feed xmlns="http://www.w3.org/2005/Atom"
+    xmlns:cap="urn:oasis:names:tc:emergency:cap:1.2"><entry>
+    <cap:areaDesc>Belgrade</cap:areaDesc><cap:event>{event}</cap:event>
+    <cap:effective>2026-12-01T23:00:00+00:00</cap:effective>
+    <cap:expires>2026-12-02T22:59:59+00:00</cap:expires></entry></feed>"""
+    now = datetime(2026, 12, 2, 7, 30, tzinfo=_ZONE)
+    assert parse_warning(alert.encode(), now) == (
+        "Снег или гололёд. Предупреждение РХМЗ действует весь день. Уровень — жёлтый."
+    )
+
+
 def test_weather_warning_has_to_overlap_the_belgrade_day():
     alert = """<feed xmlns="http://www.w3.org/2005/Atom"
     xmlns:cap="urn:oasis:names:tc:emergency:cap:1.2"><entry>
