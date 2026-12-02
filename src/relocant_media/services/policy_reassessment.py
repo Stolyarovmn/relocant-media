@@ -157,7 +157,10 @@ def eligible_empty_policy_hold(
         profile = load_city_profile(source.city)
         interest = (outcome.get("ranking", {}).get("category") in {
             "city", "events", "culture", "sport",
-        } and local_reader_interest(item.title, item.body, profile.geography.city_aliases))
+        } and local_reader_interest(
+            item.title, item.body, profile.geography.city_aliases,
+            local_sports_club_aliases=profile.geography.local_sports_club_aliases,
+        ))
         if not interest and not local_flight_change(
             item.title, item.body, profile.geography.city_aliases,
         ):

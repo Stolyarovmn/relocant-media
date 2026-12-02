@@ -16,6 +16,23 @@ audience:
 geography:
   city_aliases: [Белград, Београд, Beograd, Belgrade]
   country_aliases: [Сербия, Србија, Srbija, Serbia]
+  local_sports_club_aliases:
+    - Partizan
+    - Partizana
+    - Partizanu
+    - Partizanom
+    - Партизан
+    - Партизана
+    - Партизану
+    - Партизаном
+    - Crvena zvezda
+    - Crvene zvezde
+    - Crvenoj zvezdi
+    - Crvenom zvezdom
+    - Црвена звезда
+    - Црвене звезде
+    - Црвеной звезды
+    - Црвеном звездом
   allow_country_scope: true
 utility_min_local_relevance: 3
 utility_min_practical_value: 3

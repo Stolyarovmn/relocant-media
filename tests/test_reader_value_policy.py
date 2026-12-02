@@ -25,16 +25,27 @@ from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
 state = _state
 
 
-def test_second_sport_ranking_can_still_reject_without_forced_approval():
+@pytest.mark.parametrize(("title", "body", "passes"), [
+    ("Нови Београд сыграл в водное поло",
+     "Beograd: vaterpolisti završili utakmicu. Rezultat je već objavljen.", 2),
+    ("Fudbaleri Partizana završili utakmicu u gostima",
+     "Protivnik je pobedio u završnici utakmice. Rezultat je već objavljen.", 2),
+    ("Кошаркаши Црвене звезде победили",
+     "Утакмица је завршена. Резултат је већ објављен.", 2),
+    ("Fudbaleri drugog kluba završili utakmicu u Madridu",
+     "Protivnik je pobedio u završnici utakmice.", 1),
+    ("Dnevnik govori o odredu partizana",
+     "Tekst je posvećen istoriji drugog grada.", 1),
+])
+def test_second_sport_ranking_can_still_reject_without_forced_approval(title, body, passes):
     provider = FakeProvider({"rank": _ranking("sport").model_copy(update={
         "should_process": False, "relevance": 0.1,
         "rationale": "Повтор результата без новых существенных сведений."})})
     document = EvidenceDocument(source_id="sport_news", url="https://example.test/sport",
-        title="Нови Београд сыграл в водное поло",
-        body="Beograd: vaterpolisti završili utakmicu. Rezultat je već objavljen.")
+        title=title, body=body)
     outcome = EditorialPipeline(provider, city_profile=load_city_profile("belgrade")).run(
         city="belgrade", documents=(document,), now=NOW)
-    assert provider.calls == ["rank", "rank"]
+    assert provider.calls == ["rank"] * passes
     assert outcome.status == "skipped"
     assert outcome.reason == "ranking_rejected"
     assert outcome.ranking.should_process is False
