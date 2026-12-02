@@ -21,6 +21,7 @@ from relocant_media.domain.presentation import presentation_title
 from relocant_media.domain.quiet_hours import QUIET_ZONE, is_quiet_time
 from relocant_media.domain.roundup_receipt import MAX_MEMBERS, ROUNDUP_RECEIPT, roundup_entry
 from relocant_media.domain.source_locations import is_public_https_url
+from relocant_media.domain.story_fingerprint import facility_evacuation
 from relocant_media.services.channel_delivery import (
     CHANNEL_RESERVATION,
     preview_reviewed_package,
@@ -80,7 +81,9 @@ def roundup_candidate(session: Session, raw_id: int) -> RoundupCandidate | None:
     package_sha256 = run.outcome.get("_package_sha256")
     if not isinstance(package_sha256, str) or not isinstance(run.outcome.get("_package"), dict):
         return None
-    if flight_cancellation_key(post.title, post.body, published_at=raw.published_at, city=_CITY):
+    if (facility_evacuation(post.title)
+            or flight_cancellation_key(post.title, post.body, published_at=raw.published_at,
+                                       city=_CITY)):
         return None
     try:
         package = EditorialPackage.model_validate_json(json.dumps(run.outcome["_package"]))

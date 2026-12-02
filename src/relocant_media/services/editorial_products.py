@@ -11,7 +11,7 @@ from relocant_media.ai.models import EvidenceDocument, RussianDraft
 from relocant_media.domain.city_profile import CityEditorialProfile, load_city_profile
 from relocant_media.domain.editorial_products import EditorialPresentation
 from relocant_media.domain.source_locations import extract_source_maps
-from relocant_media.domain.story_fingerprint import find_same_story
+from relocant_media.domain.story_fingerprint import StoryKind, find_same_story
 from relocant_media.domain.topic_tags import (
     is_draft_tag_line,
     is_topic_footer,
@@ -62,12 +62,18 @@ def recent_publications(
 def published_transport_duplicate(
     history: list[dict[str, Any]], draft: RussianDraft, *, now: datetime,
 ) -> int | None:
+    return published_story_duplicate(history, draft, now=now, kind="transport")
+
+
+def published_story_duplicate(
+    history: list[dict[str, Any]], draft: RussianDraft, *, now: datetime, kind: StoryKind,
+) -> int | None:
     published = [
         (row["id"], row["title"], row["body"], _publication_time(row["published_at"]))
         for row in history
         if row["status"] == "published" and (row.get("telegram_message_id") or 0) > 0
     ]
-    return find_same_story(draft.title, draft.body, published, now=now, kind="transport")
+    return find_same_story(draft.title, draft.body, published, now=now, kind=kind)
 
 
 def _publication_time(value: str) -> datetime:

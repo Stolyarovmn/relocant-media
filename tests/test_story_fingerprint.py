@@ -70,3 +70,25 @@ def test_window_limits_matches_to_recent_posts():
     assert find_same_story(*second, recent, now=NOW) == 7
     old = [(7, *first, NOW - timedelta(hours=80))]
     assert find_same_story(*second, old, now=NOW) is None
+
+
+@pytest.mark.parametrize(("title", "body", "expected"), [
+    ("Роддом на Тихой улице эвакуируют из-за трещин",
+     "Перевод пациентов начался 1 декабря 2026 года. Появилась видеозапись.",
+     "facility_evacuation"),
+    ("Другой роддом на Садовой улице эвакуируют из-за трещин",
+     "Перевод пациентов начался 1 декабря.", None),
+    ("Школу на Тихой улице эвакуируют из-за трещин",
+     "Здание освобождают после осмотра.", None),
+    ("Роддом на Тихой улице эвакуируют из-за пожара",
+     "Переводят пациентов.", None),
+    ("Роддом на Тихой улице эвакуируют из-за трещин",
+     "Перевод 53 пациентов завершён. Открыли новое отделение.", None),
+    ("Роддом на Тихой улице эвакуируют из-за трещин",
+     "Пациентов принимают в больнице Станислава.", None),
+])
+def test_facility_evacuation_duplicate_preserves_new_locations_and_phases(title, body, expected):
+    assert same_story(
+        title, body, "Клинику на Тихой улице эвакуируют из-за трещин",
+        "Пациентов переводят в больницу Юрия.", year=2026,
+    ) == expected

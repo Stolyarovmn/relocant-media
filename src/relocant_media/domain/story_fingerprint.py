@@ -1,19 +1,23 @@
 """Deterministic "same story" check between a new Russian draft and recent posts (#333).
 
-Different sources (N1, RTS, the transit operator, the city) retell one change in
-different words, so the near-verbatim repeat check does not catch them. Two narrow,
-explainable fingerprints do: the same transit lines, dates and reported scope,
-and the same match score with a shared team name. Anything less certain is not a
-duplicate here; the editorial review still judges novelty.
+Разные источники могут пересказать одно событие разными словами. Здесь сравниваем
+только явные признаки сообщения о транспорте, результате матча и эвакуации
+учреждения. Новые факты остаются на редакционном разборе.
 """
 import re
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from typing import Literal
 
-from relocant_media.domain.event_facts import conflicting_facts, event_dates, location_anchors
+from relocant_media.domain.event_facts import (
+    conflicting_facts,
+    event_dates,
+    location_anchors,
+    numeric_facts,
+)
 
 STORY_WINDOW = timedelta(hours=72)
+StoryKind = Literal["transport", "sport", "facility_evacuation"]
 
 _DATE_DOT = re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,2})(?:\.(\d{4}|\d{2}))?(?![\d.])")
 _DAY_RANGE = re.compile(r"\b(\d{1,2})\s+по\s+(?=\d{1,2}\s+[а-я])", re.IGNORECASE)
@@ -42,6 +46,65 @@ _SCOPE_CHANGE = re.compile(
     r"возобнов\w*|восстанов\w*|обратн\w*\s+направлен\w*)\b",
     re.IGNORECASE,
 )
+_EVACUATION = re.compile(r"\bэваку\w*\b", re.I)
+_FACILITY = {
+    "hospital": re.compile(r"\b(?:роддом|больниц|клиник|госпитал)\w*\b", re.I),
+    "school": re.compile(r"\b(?:школ|гимнази|лице[йеяю])\w*\b", re.I),
+    "kindergarten": re.compile(r"\bдетск\w*\s+сад\w*\b", re.I),
+}
+_NAMED_STREET = re.compile(
+    rf"\b(?:(?i:улиц[еауы])\s+{_PLACE_NAME}|{_PLACE_NAME}\s+(?i:улиц[еауы]))\b",
+)
+_EVACUATION_CAUSE = {
+    "building_damage": re.compile(r"\b(?:трещин|обрушен|разрушен)\w*\b", re.I),
+    "fire": re.compile(r"\b(?:пожар|возгоран|задымлен)\w*\b", re.I),
+    "flood": re.compile(r"\b(?:подтоплен|затоплен|наводнен)\w*\b", re.I),
+    "gas": re.compile(r"\bутечк\w*\s+газ\w*\b", re.I),
+}
+_EVACUATION_CHANGE = re.compile(
+    r"\b(?:заверш\w*|возобнов\w*|возвра\w*|отмен\w*|опроверг\w*|"
+    r"учебн\w*|учени[еяй]|снова|повторно|нов\w*\s+(?:адрес|маршрут)\w*)\b", re.I,
+)
+_RECEIVING_FACILITY = re.compile(
+    rf"\b(?i:в|на)\s+(?i:больниц\w*|клиник\w*|госпитал\w*|школ\w*)\s+{_PLACE_NAME}",
+)
+
+
+def facility_evacuation(title: str) -> bool:
+    return bool(_EVACUATION.search(title)
+                and any(rule.search(title) for rule in _FACILITY.values()))
+
+
+def _evacuation_identity(title: str) -> tuple[str, str, str] | None:
+    if not facility_evacuation(title):
+        return None
+    places = {(before or after).casefold() for before, after in _NAMED_STREET.findall(title)}
+    facilities = [key for key, rule in _FACILITY.items() if rule.search(title)]
+    causes = [key for key, rule in _EVACUATION_CAUSE.items() if rule.search(title)]
+    if len(places) == len(facilities) == len(causes) == 1:
+        return facilities[0], next(iter(places)), causes[0]
+    return None
+
+
+def _same_evacuation(
+    new_title: str, new: str, old_title: str, old: str, year: int | None,
+) -> bool:
+    identity = _evacuation_identity(new_title)
+    if identity is None or identity != _evacuation_identity(old_title):
+        return False
+    if _EVACUATION_CHANGE.search(new) or _EVACUATION_CHANGE.search(old):
+        return False
+    reference_year = year or date.today().year
+    new_dates, old_dates = event_dates(new, reference_year), event_dates(old, reference_year)
+    if new_dates and old_dates and new_dates != old_dates:
+        return False
+    # Уточнение даты того же распоряжения и ссылка на видео не создают новую эвакуацию.
+    # Новый адрес назначения, число пациентов или другой период оставляют тему на разборе.
+    return (not location_anchors(new).difference(location_anchors(old))
+            and not set(_RECEIVING_FACILITY.findall(new)).difference(
+                _RECEIVING_FACILITY.findall(old))
+            and not (numeric_facts(new, reference_year) - new_dates).difference(
+                numeric_facts(old, reference_year) - old_dates))
 
 
 def _transport_facts_text(text: str, year: int) -> str:
@@ -94,9 +157,11 @@ def _names(text: str) -> frozenset[str]:
 
 def same_story(
     new_title: str, new_body: str, old_title: str, old_body: str, *, year: int | None = None,
-) -> Literal["transport", "sport"] | None:
+) -> StoryKind | None:
     """Return the fingerprint kind when both texts describe one story, else ``None``."""
     new, old = f"{new_title}\n{new_body}", f"{old_title}\n{old_body}"
+    if _same_evacuation(new_title, new, old_title, old, year):
+        return "facility_evacuation"
     routes = _routes(new)
     if (routes and routes == _routes(old)
             and not (_SCOPE_CHANGE.search(new) or _SCOPE_CHANGE.search(old))):
@@ -118,7 +183,7 @@ def find_same_story(
     title: str, body: str,
     publications: Sequence[tuple[int, str, str, datetime | None]],
     *, now: datetime, window: timedelta = STORY_WINDOW,
-    kind: Literal["transport", "sport"] | None = None,
+    kind: StoryKind | None = None,
 ) -> int | None:
     """Earliest-matching recent publication id that tells the same story."""
     for publication_id, old_title, old_body, published_at in publications:
