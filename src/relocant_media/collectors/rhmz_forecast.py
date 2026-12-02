@@ -19,7 +19,8 @@ WEATHER_TIMEOUT = 12
 _CAP = {"atom": "http://www.w3.org/2005/Atom", "cap": "urn:oasis:names:tc:emergency:cap:1.2"}
 _BELGRADE = {"belgrade", "beograd", "београд", "city of belgrade"}
 _HAZARDS = {"rain": "сильный дождь", "thunderstorm": "гроза", "wind": "сильный ветер",
-            "snow/ice": "снег или гололёд", "fog": "туман", "high temperature": "жара",
+            "snow/ice": "снег или гололёд", "snow and ice": "снег или гололёд",
+            "fog": "туман", "high temperature": "жара",
             "low temperature": "сильный холод", "snow": "снег", "ice": "гололёд"}
 _LEVELS = {"yellow": "жёлтый", "orange": "оранжевый", "red": "красный"}
 _CONDITIONS = (
@@ -96,7 +97,8 @@ def _warning_reading(content: bytes, now: datetime) -> tuple[str | None, Weather
             continue
         if start >= tomorrow or now >= end:
             continue
-        event, _, level = item.findtext("cap:event", "", _CAP).casefold().rpartition(" ")
+        event_label = " ".join(item.findtext("cap:event", "", _CAP).casefold().split())
+        event, _, level = event_label.rpartition(" ")
         if event not in _HAZARDS or level not in _LEVELS:
             unreadable = True
             continue
