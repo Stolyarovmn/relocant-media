@@ -124,13 +124,27 @@ class Storage:
         except (OSError, ValueError, KeyError, TypeError, StorageError):
             return None
 
-    def ensure_space(self, required: int, extra: set[str] | None = None) -> None:
+    def ensure_space(
+        self, required: int, extra: set[str] | None = None, *, reclaim_early: bool = False,
+    ) -> None:
         """Called under state.lock. Never edits current or interprets SQLite."""
-        if shutil.disk_usage(self.root).free >= required:
+        needs_space = shutil.disk_usage(self.root).free < required
+        if not needs_space and not (reclaim_early and self.capacity_low()):
             return
         approved = self.verified_retention()
         if approved is None:
-            raise StorageError("storage_capacity")
+            require(not needs_space, "storage_capacity")
+            return
+        try:
+            self.prune_verified_snapshots(approved, extra)
+        except (StorageError, OSError):
+            if needs_space:
+                raise
+        require(shutil.disk_usage(self.root).free >= required, "storage_capacity")
+
+    def prune_verified_snapshots(
+        self, approved: dict[str, int], extra: set[str] | None,
+    ) -> None:
         recorded = self.read_state()
         self.validate_state(recorded["state"])
         protected = set(approved) | (extra or set())
@@ -179,7 +193,6 @@ class Storage:
                 removed = True
         if removed:
             sync_directory(self.blobs)
-        require(shutil.disk_usage(self.root).free >= required, "storage_capacity")
 
     @contextlib.contextmanager
     def locked(self) -> Iterator[None]:
@@ -304,7 +317,7 @@ class Storage:
                 require(state["status"] == "busy" and state.get("snapshot") == old.get("snapshot")
                         and state["generation"] == old.get("generation")
                         and isinstance(state.get("attempt"), str) and bool(state["attempt"]))
-                self.ensure_space(CLAIM_HEADROOM)
+                self.ensure_space(CLAIM_HEADROOM, reclaim_early=True)
             else:
                 require(old.get("status") == "busy" and state["status"] == "ready"
                         and state.get("attempt") == old.get("attempt")

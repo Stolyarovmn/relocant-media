@@ -664,6 +664,28 @@ def retention_fixture(backend):
     return snapshots, proof
 
 
+@pytest.mark.parametrize("with_proof", [True, False])
+def test_early_cleanup_before_busy_requires_current_verified_backups(
+    context, monkeypatch, with_proof,
+):
+    backend, state, _ = context
+    before = initialize(context)
+    snapshots, proof = retention_fixture(backend)
+    if not with_proof:
+        proof["verified_at"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+        (backend.root / "verified-retention.json").write_text(json.dumps(proof))
+    obsolete = snapshots[3]
+    monkeypatch.setattr(storage.shutil, "disk_usage", lambda _: SimpleNamespace(
+        total=12 * storage.CLAIM_HEADROOM,
+        free=2 * storage.CLAIM_HEADROOM if obsolete.exists() else 5 * storage.CLAIM_HEADROOM,
+    ))
+    claimed = busy(state)
+    backend.write_state(before, claimed)
+    assert backend.read_state()["state"] == claimed
+    assert obsolete.exists() is not with_proof
+    assert all(path.exists() for path in (*snapshots[:3], *snapshots[5:]))
+
+
 def test_gc_preserves_backups_checkpoint_recent_and_eight_newest_while_busy(context, monkeypatch):
     backend, state, _ = context
     original = initialize(context)
