@@ -415,6 +415,9 @@ function eventCard(incident, now) {
         make("p", "", "На карте отмечены подтверждённые участки границы квартала."));
     }
     if (district.wholeStreets.length) group.append(make("p", "", district.wholeStreets.join(" · ")));
+    if (district.neighborhoods.length) {
+      group.append(make("p", "", `Районы по сообщению источника · ${district.neighborhoods.join(" · ")}`));
+    }
     for (const segment of district.segments) {
       tiedSegments.add(JSON.stringify(segment));
       const extent = segment.start && segment.end ? ` от ${segment.start} до ${segment.end}` : "";

@@ -144,6 +144,7 @@ class WaterDistrict(Window):
     boundary: Annotated[tuple[Label, ...], Field(max_length=8)] = ()
     whole_streets: Annotated[tuple[Label, ...], Field(max_length=120)] = ()
     segments: Annotated[tuple[Segment, ...], Field(max_length=120)] = ()
+    neighborhoods: Annotated[tuple[Label, ...], Field(max_length=120)] = ()
 
 
 class Pin(PublicModel):
@@ -464,6 +465,7 @@ def _water(
     endpoints: dict[Segment, tuple[str, Coordinate] | None] = {}
     addresses: dict[Address, Coordinate | None] = {}
     areas: list[Area] = []
+    pins: list[Pin] = []
     settlements: list[Settlement] = []
     lines: list[Line] = []
     ranges: list[PrintedRange] = []
@@ -514,7 +516,13 @@ def _water(
             segment_windows[(segment, window)] = None
         districts.append(WaterDistrict(**window.model_dump(), municipality=municipality,
             boundary=boundary, whole_streets=whole,
-            segments=tuple(dict.fromkeys(district_segments))[:120]))
+            segments=tuple(dict.fromkeys(district_segments))[:120],
+            neighborhoods=scope.neighborhoods[:120]))
+        if index is not None:
+            for name in scope.neighborhoods:
+                if reference := index.settlement_reference(name, municipality):
+                    pins.append(Pin(lat=reference[0], lon=reference[1], label=name,
+                                    approximate=True, window=window))
         for address_entry in scope.addresses:
             address = Address(
                 starts_at=window.starts_at, ends_at=window.ends_at,
@@ -528,7 +536,6 @@ def _water(
                                 for entry in point["segments"]})
     segments = tuple(dict.fromkeys(segment for segment, _ in segment_windows))[:3]
     segment_lines = 0
-    pins: list[Pin] = []
     for segment, line_window in segment_windows:
         house = endpoints.get(segment)
         if segment in endpoints:
@@ -585,7 +592,7 @@ def _water(
     places = tuple(dict.fromkeys(scope.municipality for scope in scopes))
     broader_scope = any(
         scope.boundary or scope.whole_streets or scope.addresses or scope.ranges
-        or scope.settlements
+        or scope.settlements or scope.neighborhoods
         for scope in scopes
     )
     display_title = None
