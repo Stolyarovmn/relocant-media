@@ -448,6 +448,9 @@ def _incident_content(
         for street in scope.whole_streets:
             whole_streets.add((scope.municipality, street, scope.starts_at, scope.ends_at))
             grouped[(scope.municipality, street, scope.starts_at, scope.ends_at)] = []
+        for segment in scope.segments:
+            place = f"{segment.street}, от {segment.start} до {segment.end}"
+            grouped[(scope.municipality, place, scope.starts_at, scope.ends_at)] = []
     for row in active:
         if isinstance(row, Settlement):
             place = f"{row.name} ({row.parent})" if row.parent else f"{row.name} целиком"
@@ -462,7 +465,10 @@ def _incident_content(
             continue
         grouped.setdefault(key, []).append(number)
     if notice.kind == "water":
+        timed_segments = {segment for scope in notice.water_districts for segment in scope.segments}
         for segment in notice.segments:
+            if segment in timed_segments:
+                continue
             periods = {(scope.starts_at, scope.ends_at) for scope in notice.water_districts
                        if scope.municipality == segment.municipality}
             if not periods and len(notice.windows) == 1:

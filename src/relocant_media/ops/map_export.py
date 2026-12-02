@@ -143,6 +143,7 @@ class WaterDistrict(Window):
     municipality: Label
     boundary: Annotated[tuple[Label, ...], Field(max_length=8)] = ()
     whole_streets: Annotated[tuple[Label, ...], Field(max_length=120)] = ()
+    segments: Annotated[tuple[Segment, ...], Field(max_length=120)] = ()
 
 
 class Pin(PublicModel):
@@ -150,6 +151,7 @@ class Pin(PublicModel):
     lon: Longitude
     label: Label
     address: Address | None = None
+    window: Window | None = None
     coordinate_source: Literal["rgz"] | None = None
     approximate: bool = False
 
@@ -459,6 +461,7 @@ def _water(
     geography = {Segment.model_validate(value["segment"]): value
                  for value in (point["geography"]["lines"] if point else ())}
     segment_windows: dict[tuple[Segment, Window | None], None] = {}
+    endpoints: dict[Segment, tuple[str, Coordinate] | None] = {}
     addresses: dict[Address, Coordinate | None] = {}
     areas: list[Area] = []
     settlements: list[Settlement] = []
@@ -471,8 +474,7 @@ def _water(
         boundary = tuple(local_street_name(name, municipality, streets) for name in scope.boundary)
         whole = tuple(local_street_name(name, municipality, streets)
                       for name in scope.whole_streets)
-        districts.append(WaterDistrict(**window.model_dump(), municipality=municipality,
-                                       boundary=boundary, whole_streets=whole))
+        district_segments = []
         for edge in local_block_edges(boundary, municipality, streets):
             if (line := _line(edge["coordinates"], edge["street"], window, boundary=True)):
                 lines.append(line)
@@ -501,7 +503,18 @@ def _water(
                 **segment_entry,
                 "street": local_street_name(segment_entry["street"], municipality, streets),
             })
+            district_segments.append(segment)
+        for mixed in scope.mixed_segments:
+            street = local_street_name(mixed.street, municipality, streets)
+            segment = Segment.model_validate({**mixed.labels(municipality), "street": street})
+            location = index.address(street, mixed.number, municipality) if index else None
+            endpoints[segment] = (mixed.house_side, location.point) if location else None
+            district_segments.append(segment)
+        for segment in district_segments:
             segment_windows[(segment, window)] = None
+        districts.append(WaterDistrict(**window.model_dump(), municipality=municipality,
+            boundary=boundary, whole_streets=whole,
+            segments=tuple(dict.fromkeys(district_segments))[:120]))
         for address_entry in scope.addresses:
             address = Address(
                 starts_at=window.starts_at, ends_at=window.ends_at,
@@ -515,8 +528,13 @@ def _water(
                                 for entry in point["segments"]})
     segments = tuple(dict.fromkeys(segment for segment, _ in segment_windows))[:3]
     segment_lines = 0
+    pins: list[Pin] = []
     for segment, line_window in segment_windows:
-        found = geography.get(segment) or local_street_line(segment.model_dump(), streets)
+        house = endpoints.get(segment)
+        if segment in endpoints:
+            found = local_street_line(segment.model_dump(), streets, house=house) if house else None
+        else:
+            found = geography.get(segment) or local_street_line(segment.model_dump(), streets)
         if found is not None and segment_lines < 3 and (
             line := _line(found["coordinates"], segment.street, line_window)
         ) is not None:
@@ -530,7 +548,12 @@ def _water(
                                       municipality=segment.municipality, street=segment.street,
                                       number=street_location.number)
                     addresses.setdefault(address, street_location.point)
-    pins: list[Pin] = []
+        elif house is not None and line_window is not None:
+            side, reference = house
+            house_label = segment.start if side == "start" else segment.end
+            pins.append(Pin(lat=reference[0], lon=reference[1],
+                            label=f"{segment.street}, {house_label.split()[-1]} · граница участка",
+                            approximate=True, window=line_window))
     houses: list[Address] = []
     for address, segment_position in sorted(addresses.items(), key=lambda item: _key(item[0])):
         if len(houses) >= _MAX_HOUSES:

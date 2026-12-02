@@ -399,6 +399,36 @@ def test_water_notice_keeps_each_district_with_its_own_hours():
     )
 
 
+def test_water_segments_in_one_district_keep_independent_schedules():
+    now = datetime(2026, 11, 24, 7, 30, tzinfo=_ZONE)
+    tomorrow = now + timedelta(days=1)
+    district = "Voždovac"
+    morning = Window(starts_at=now.replace(hour=8, minute=0),
+                     ends_at=now.replace(hour=10, minute=0))
+    afternoon = Window(starts_at=now.replace(hour=12, minute=0),
+                       ends_at=now.replace(hour=16, minute=0))
+    first = Segment(municipality=district, street="Vinogradska",
+                    start="Surčinske", end="дома 24")
+    second = Segment(municipality=district, street="Ritska", start="Avalske", end="Borske")
+    source = "https://www.beograd.rs/example"
+    notice = Incident(
+        id=map_event_id(source), kind="water", title="Плановое отключение воды", source_url=source,
+        windows=(morning, afternoon), segments=(first, second),
+        water_districts=(
+            WaterDistrict(**morning.model_dump(), municipality=district, segments=(first,)),
+            WaterDistrict(**afternoon.model_dump(), municipality=district, segments=(second,)),
+        ),
+    )
+    policy = belgrade_digests._policy()
+    assert _incident_content(notice, now, tomorrow, policy)[1] == (
+        "Вождовац, Vinogradska, от Surčinske до дома 24 — 08:00–10:00",
+        "Вождовац, Ritska, от Avalske до Borske — 12:00–16:00",
+    )
+    assert _incident_content(notice, now.replace(hour=11), tomorrow, policy)[1] == (
+        "Вождовац, Ritska, от Avalske до Borske — 12:00–16:00",
+    )
+
+
 def test_long_address_quote_is_bounded_by_telegram_text_limit():
     slot = due_slot(datetime(2026, 11, 14, 6, 30, tzinfo=UTC))
     assert slot is not None

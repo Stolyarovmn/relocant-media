@@ -69,6 +69,7 @@ from relocant_media.services.road_scope import (
     secretariat_weekly_schedule,
 )
 from relocant_media.services.transport_map import build_transport_map
+from relocant_media.services.utility_geography import _municipality, _name
 from relocant_media.services.utility_map import build_utility_point
 from relocant_media.services.utility_scope import extract_power_scopes
 from relocant_media.services.water_outage_scope import extract_water_outage_scopes
@@ -1041,3 +1042,46 @@ def test_water_map_title_covers_both_parsed_districts_and_keeps_published_title(
     assert published.display_title is None
     assert fallback.id == published.id == map_event_id(notice.url)
     assert [window.ends_at.hour for window in fallback.windows] == [15, 16]
+
+
+@pytest.mark.parametrize("address_position", [(44.7801, 20.4905), None, (44.781, 20.4905)])
+def test_water_stretch_is_clipped_to_a_verified_house_and_keeps_its_time(address_position):
+    notice = water_document(body=(
+        "U opštini Voždovac, 13. novembra 2026. godine, od 8 do 15 sati, "
+        "bez vode će ostati potrošači u ulici Vinogradskoj (od Surčinske do broja 24).\n\n"
+        "U opštini Voždovac, 13. novembra 2026. godine, od 12 do 18 sati, "
+        "bez vode će ostati potrošači u ulici Vinogradskoj (od Surčinske do Ritske)."
+    ))
+    municipality = "Voždovac"
+    roads = [
+        [11, "Vinogradska", [[1, 44.78, 20.49], [2, 44.78, 20.491], [3, 44.78, 20.492]]],
+        [22, "Surčinska", [[4, 44.781, 20.49], [1, 44.78, 20.49]]],
+        [33, "Ritska", [[5, 44.781, 20.492], [3, 44.78, 20.492]]],
+    ]
+    streets = {_municipality({"municipality": municipality}): {
+        _name(road[1]): [road] for road in roads
+    }}
+    key = address_key("Vinogradska", "24", municipality)
+    addresses = {}
+    if address_position:
+        addresses[key] = AddressLocation(
+            "Vinogradska", "24", municipality, address_position, (), None,
+        )
+    incident = _water(
+        notice, None, None, streets, AreaIndex(addresses=addresses, settlements={}),
+        extract_water_outage_scopes(notice),
+    )
+    first, second = incident.water_districts
+    assert (first.segments[0].start, first.segments[0].end) == ("Surčinske", "дома 24")
+    assert second.segments[0].end == "Ritske"
+    projected = address_position == (44.7801, 20.4905)
+    assert [line.ends_at.hour for line in incident.lines] == ([15, 18] if projected else [18])
+    if projected:
+        assert incident.lines[0].coordinates == ((44.78, 20.49), (44.78, 20.4905))
+    elif address_position:
+        reference, = incident.points
+        assert reference.approximate and reference.address is None
+        assert reference.label == "Vinogradska, 24 · граница участка"
+        assert reference.window == incident.windows[0]
+    else:
+        assert not incident.points

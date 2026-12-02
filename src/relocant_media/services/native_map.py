@@ -120,9 +120,12 @@ def _notice_layout(
             for water_scope in scopes:
                 period = (water_scope.starts_at, water_scope.ends_at)
                 items = windows.setdefault(period, [])
+                segments = (*water_scope.segments, *(
+                    span.labels(water_scope.municipality) for span in water_scope.mixed_segments
+                ))
                 items.extend(
                     f'{segment["street"]} от {segment["start"]} до {segment["end"]} · '
-                    f'{segment["municipality"]}' for segment in water_scope.segments
+                    f'{segment["municipality"]}' for segment in segments
                 )
                 items.extend(
                     f'{item["street"]}, {item["number"]} · {item["municipality"]}'

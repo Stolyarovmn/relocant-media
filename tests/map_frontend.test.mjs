@@ -1024,6 +1024,8 @@ test("водный участок с собственным окном исче�
   const geometry = { coordinates: [[44.81, 20.4], [44.81, 20.41]] };
   const event = incident({
     starts_at: "2026-11-13T08:00:00+01:00", ends_at: "2026-11-13T15:00:00+01:00",
+    points: [{ lat: 44.81, lon: 20.4, label: "Граница участка", approximate: true,
+      window: { starts_at: "2026-11-13T08:00:00+01:00", ends_at: "2026-11-13T11:00:00+01:00" } }],
     lines: [
       { ...geometry, label: "Ранний участок", starts_at: "2026-11-13T08:00:00+01:00",
         ends_at: "2026-11-13T11:00:00+01:00" },
@@ -1035,6 +1037,9 @@ test("водный участок с собственным окном исче�
   assert.match(addressWindowText(event.lines[0].window), /08:00–11:00/);
   assert.deepEqual(visibleMapLines(event, end - 1), event.lines);
   assert.deepEqual(visibleMapLines(event, end), event.lines.slice(1));
+  assert.deepEqual(exactMapPoints(null, event, end - 1), event.points);
+  assert.deepEqual(exactMapPoints(null, event, end), []);
+  assert.deepEqual(exactMapPoints(null, event, end, true), event.points);
   assert.deepEqual(visibleMapLines(event, event.end), []);
   assert.deepEqual(visibleMapLines(event, event.end, true), event.lines);
 });
