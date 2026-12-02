@@ -109,6 +109,26 @@ def fake_bot(monkeypatch, engine, raw_ids, *, error=None):
     return calls
 
 
+def test_evacuation_is_not_queued_for_a_news_roundup_even_with_low_urgency(queue, monkeypatch):
+    engine, _, raw_ids, _ = queue
+    with Session(engine) as session:
+        ordinary, urgent = raw_ids
+        assert roundup_candidate(session, ordinary) is not None
+        run = session.get(EditorialRun, urgent)
+        post = session.get(Post, run.post_id)
+        post.title = "Школу на Садовой улице эвакуируют из-за пожара"
+        post.category = "city"
+        package = dict(run.outcome["_package"])
+        package["outcome"] = {**package["outcome"], "ranking": {
+            **package["outcome"]["ranking"], "category": "city",
+        }}
+        run.outcome = {**run.outcome, "_package": package}
+        session.commit()
+        assert roundup_candidate(session, urgent) is None
+        monkeypatch.setattr(news_roundup, "facility_evacuation", lambda _title: False)
+        assert roundup_candidate(session, urgent) is not None
+
+
 @pytest.mark.asyncio
 async def test_pending_cycle_sends_one_news_roundup_and_never_resends_members(queue, monkeypatch):
     engine, path, raw_ids, local_now = queue

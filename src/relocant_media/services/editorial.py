@@ -691,11 +691,14 @@ class EditorialService:
         members = self._validate_evidence_bundle(run, anchor_item=item, anchor_source=source)
         if "_package" in run.outcome and package.presentation is not None:
             from relocant_media.domain.dedup import find_repeated_publication
+            from relocant_media.domain.story_fingerprint import facility_evacuation
             from relocant_media.services.editorial_products import (
+                published_story_duplicate,
                 published_transport_duplicate,
                 recent_publications,
                 verify_stored_presentation,
             )
+            from relocant_media.services.event_lifecycle import source_revision_lifecycle_context
 
             assert package.event is not None
             try:
@@ -707,11 +710,14 @@ class EditorialService:
                 raise DeliveryBlockedError(str(error)) from error
             now = datetime.now(UTC)
             recent = recent_publications(self.session, package.city, now=now)
+            if facility_evacuation(outcome.draft.title) and package.linked_update is None:
+                if source_revision_lifecycle_context(self.session, raw_item_id) is None:
+                    previous = published_story_duplicate(
+                        recent, outcome.draft, now=now, kind="facility_evacuation",
+                    )
+                    if previous is not None:
+                        raise DeliveryBlockedError(f"draft repeats recent story {previous}")
             if outcome.ranking.category == "transport" and package.linked_update is None:
-                from relocant_media.services.event_lifecycle import (
-                    source_revision_lifecycle_context,
-                )
-
                 if source_revision_lifecycle_context(self.session, raw_item_id) is None:
                     duplicate = published_transport_duplicate(recent, outcome.draft, now=now)
                     if duplicate is not None:

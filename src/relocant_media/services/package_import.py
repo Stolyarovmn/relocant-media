@@ -151,6 +151,28 @@ def import_package(
                     "status": PublicationStatus.HUMAN_REVIEW, "reason": reason,
                 })
         duplicate = None
+        from relocant_media.domain.story_fingerprint import facility_evacuation
+
+        if (outcome.status == PublicationStatus.READY and package.linked_update is None
+                and facility_evacuation(package.outcome.draft.title)):
+            from relocant_media.services.editorial_products import (
+                published_story_duplicate,
+                recent_publications,
+            )
+            from relocant_media.services.event_lifecycle import source_revision_lifecycle_context
+
+            if source_revision_lifecycle_context(session, item.id) is None:
+                checked_at = now or datetime.now(UTC)
+                previous = published_story_duplicate(
+                    recent_publications(session, package.city, now=checked_at),
+                    package.outcome.draft, now=checked_at, kind="facility_evacuation",
+                )
+                if previous is not None:
+                    outcome = outcome.model_copy(update={
+                        "status": PublicationStatus.SKIPPED,
+                        "reason": f"draft_repeats_recent_story:{previous}",
+                        "draft": None,
+                    })
         if (outcome.status == PublicationStatus.READY and outcome.ranking.category == "transport"
                 and package.linked_update is None):
             from relocant_media.services.editorial_products import (
