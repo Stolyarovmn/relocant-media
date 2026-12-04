@@ -13,7 +13,6 @@ import shutil
 import stat
 import sys
 import tempfile
-import time
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +28,7 @@ CAPACITY_RESERVE = 16 * 1024 * 1024
 CLAIM_HEADROOM = 2 * MAX_BLOB + CAPACITY_RESERVE
 RETENTION_TTL = timedelta(hours=24)
 RETENTION_RENEWAL_LEAD = timedelta(hours=8)
+SNAPSHOT_RETENTION_DAYS = 7
 
 
 class StorageError(Exception):
@@ -84,9 +84,10 @@ class Storage:
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
                 and stat.S_IMODE(info.st_mode) & 0o077 == 0, "storage_error")
         self.pointer = root / "current.json"
+        self.retired = root / "retired-snapshots"
 
-    def verified_retention(self, now: datetime) -> tuple[dict[str, int], datetime] | None:
-        """Only an administrator's fresh Drive-readback attestation permits deletion."""
+    def retention_proof(self, now: datetime) -> tuple[dict[str, int], datetime] | None:
+        """Return the administrator's protected copies and the end of full pruning authority."""
         try:
             descriptor = os.open(self.root / "verified-retention.json",
                                  os.O_RDONLY | os.O_NOFOLLOW)
@@ -98,8 +99,7 @@ class Storage:
             require(len(raw) <= MAX_STATE)
             value = json.loads(raw)
             checked = datetime.fromisoformat(value["verified_at"])
-            require(checked.tzinfo is not None and timedelta(0) <= now - checked
-                    <= RETENTION_TTL)
+            require(checked.tzinfo is not None and checked <= now)
             entries = value["snapshots"]
             require(type(value["version"]) is int and value["version"] == 1
                     and isinstance(entries, list) and len(entries) == 3)
@@ -110,7 +110,7 @@ class Storage:
             for entry in entries:
                 day = datetime.fromisoformat(entry["day"]).date()
                 require(day.isoformat() == entry["day"] and day not in days
-                        and 0 <= (today - day).days < 7)
+                        and day <= today)
                 sha, size = entry["sha256"], entry["bytes"]
                 require(hex_digest(sha) and sha not in protected
                         and type(size) is int and 0 < size <= MAX_BLOB
@@ -124,11 +124,16 @@ class Storage:
                 protected[sha] = size
             expires = min(
                 checked + RETENTION_TTL,
-                datetime.combine(min(days) + timedelta(days=7), datetime.min.time(), moscow),
+                datetime.combine(min(days) + timedelta(days=SNAPSHOT_RETENTION_DAYS),
+                                 datetime.min.time(), moscow),
             )
             return protected, expires
         except (OSError, ValueError, KeyError, TypeError, StorageError):
             return None
+
+    def verified_retention(self, now: datetime) -> tuple[dict[str, int], datetime] | None:
+        proof = self.retention_proof(now)
+        return proof if proof is not None and now < proof[1] else None
 
     def retention_needs_renewal(self, now: datetime) -> bool:
         approved = self.verified_retention(now)
@@ -141,19 +146,22 @@ class Storage:
         needs_space = shutil.disk_usage(self.root).free < required
         if not needs_space and not (reclaim_early and self.capacity_low()):
             return
-        approved = self.verified_retention(datetime.now(UTC))
+        now = datetime.now(UTC)
+        approved = self.retention_proof(now)
         if approved is None:
             require(not needs_space, "storage_capacity")
             return
         try:
-            self.prune_verified_snapshots(approved[0], extra)
+            self.prune_verified_snapshots(approved[0], extra, now=now,
+                                          only_retired=now >= approved[1])
         except (StorageError, OSError):
             if needs_space:
                 raise
         require(shutil.disk_usage(self.root).free >= required, "storage_capacity")
 
     def prune_verified_snapshots(
-        self, approved: dict[str, int], extra: set[str] | None,
+        self, approved: dict[str, int], extra: set[str] | None, *,
+        now: datetime, only_retired: bool,
     ) -> None:
         recorded = self.read_state()
         self.validate_state(recorded["state"])
@@ -195,14 +203,86 @@ class Storage:
                 raise StorageError("storage_capacity") from error
         snapshots.sort(key=lambda row: (row[0], row[1].name), reverse=True)
         protected.update(path.name for _, path in snapshots[:8])
-        cutoff = time.time() - 7200
+        retired = self.retired_snapshots()
+        if only_retired:
+            current = recorded["state"]["snapshot"]["sha256"]
+            if not any(path.name == current for _, path in snapshots):
+                return
+            previous = next((path.name for _, path in snapshots
+                             if path.name != current and path.name in retired), None)
+            if previous is None:
+                return
+            stream, _ = self.blob(previous)
+            stream.close()
+            protected.add(previous)
+            self.protect_daily_snapshots(snapshots, protected, now)
+        cutoff = now.timestamp() - 7200
         removed = False
         for modified, path in snapshots:
-            if path.name not in protected and modified < cutoff:
+            if (path.name not in protected and modified < cutoff
+                    and (not only_retired or path.name in retired)):
                 path.unlink()
+                if path.name in retired:
+                    (self.retired / path.name).unlink()
                 removed = True
         if removed:
             sync_directory(self.blobs)
+            if retired:
+                sync_directory(self.retired)
+
+    @staticmethod
+    def protect_daily_snapshots(
+        snapshots: list[tuple[float, Path]], protected: set[str], now: datetime,
+    ) -> None:
+        moscow = timezone(timedelta(hours=3))
+        today = now.astimezone(moscow).date()
+        seen: set[date] = set()
+        for modified, path in snapshots:
+            day = datetime.fromtimestamp(modified, moscow).date()
+            if day not in seen and 0 <= (today - day).days < SNAPSHOT_RETENTION_DAYS:
+                seen.add(day)
+                protected.add(path.name)
+
+    def validate_retired_directory(self) -> None:
+        info = self.retired.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                and stat.S_IMODE(info.st_mode) == 0o700, "storage_error")
+
+    def retired_snapshots(self) -> set[str]:
+        try:
+            self.validate_retired_directory()
+        except FileNotFoundError:
+            return set()
+        retired = set()
+        for path in self.retired.iterdir():
+            if hex_digest(path.name):
+                with private_file(path) as marker:
+                    require(os.fstat(marker.fileno()).st_size == 0, "storage_error")
+                retired.add(path.name)
+        return retired
+
+    def record_retired_snapshot(self, snapshot: str) -> None:
+        """Record a previously canonical generation under the state lock.
+
+        A crash before publishing the replacement leaves the old pointer protected.
+        """
+        require(hex_digest(snapshot))
+        self.retired.mkdir(mode=0o700, exist_ok=True)
+        self.validate_retired_directory()
+        marker = self.retired / snapshot
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+        try:
+            descriptor = os.open(marker, flags, 0o600)
+        except FileExistsError:
+            with private_file(marker) as stream:
+                require(os.fstat(stream.fileno()).st_size == 0, "storage_error")
+        else:
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            sync_directory(self.retired)
+            sync_directory(self.root)
 
     @contextlib.contextmanager
     def locked(self) -> Iterator[None]:
@@ -317,10 +397,10 @@ class Storage:
 
     def write_state(self, expected_sha: Any, state: Any) -> dict[str, str]:
         require(hex_digest(expected_sha))
-        content = self.validate_state(state)
         with self.locked():
             recorded = self.read_state()
             require(recorded["sha"] == expected_sha, "conflict")
+            content = self.validate_state(state)
             old = recorded["state"]
             require(state["cutover"] == old.get("cutover"))
             if old.get("status") == "ready":
@@ -332,6 +412,9 @@ class Storage:
                 require(old.get("status") == "busy" and state["status"] == "ready"
                         and state.get("attempt") == old.get("attempt")
                         and state["generation"] == old.get("attempt"))
+                previous = old["snapshot"]["sha256"]
+                if previous != state["snapshot"]["sha256"]:
+                    self.record_retired_snapshot(previous)
             return {"sha": self.install_state(content)}
 
     def create_state(self, state: Any) -> dict[str, str]:

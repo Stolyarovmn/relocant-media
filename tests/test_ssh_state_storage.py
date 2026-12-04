@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -643,6 +644,23 @@ def test_capacity_guard_never_prevents_matching_busy_commit(context, monkeypatch
     assert backend.read_state()['state'] == ready
 
 
+def test_replacing_a_canonical_snapshot_marks_only_the_previous_generation(context):
+    backend, state, _ = context
+    before = initialize(context)
+    claimed = busy(state)
+    claim = backend.write_state(before, claimed)['sha']
+    assert backend.retired_snapshots() == set()
+    content = b'SQLite format 3\0replacement'
+    sha = hashlib.sha256(content).hexdigest()
+    backend.put_blob(sha, len(content), io.BytesIO(content))
+    backend.write_state(claim, {
+        **claimed, 'status': 'ready', 'generation': claimed['attempt'],
+        'snapshot': {'sha256': sha, 'drive_file_id': sha, 'bytes': len(content)},
+    })
+    assert backend.retired_snapshots() == {state['snapshot']['sha256']}
+    assert backend.read_state()['state']['snapshot']['sha256'] == sha
+
+
 def retention_fixture(backend):
     snapshots = []
     for number in range(13):
@@ -651,7 +669,7 @@ def retention_fixture(backend):
         path = backend.blobs / sha
         path.write_bytes(content)
         path.chmod(0o600)
-        stamp = storage.time.time() - 20000 + number
+        stamp = time.time() - 20000 + number
         os.utime(path, (stamp, stamp))
         snapshots.append(path)
     today = datetime.now(UTC).date()
@@ -734,6 +752,47 @@ def test_gc_preserves_backups_checkpoint_recent_and_eight_newest_while_busy(cont
     assert all(path.exists() for path in snapshots if path != obsolete)
     assert (backend.blobs / checkpoint_sha).exists()
     assert backend.pointer.read_bytes() == before
+
+
+@pytest.mark.parametrize("valid_previous", [True, False])
+def test_expired_proof_reclaims_only_retired_snapshots_with_verified_local_history(
+    context, monkeypatch, valid_previous,
+):
+    backend, state, _ = context
+    initialize(context)
+    snapshots, proof = retention_fixture(backend)
+    proof['verified_at'] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    (backend.root / 'verified-retention.json').write_text(json.dumps(proof))
+    current = snapshots[9]
+    state['snapshot'] = {
+        'sha256': current.name, 'drive_file_id': current.name, 'bytes': current.stat().st_size,
+    }
+    original = backend.install_state(storage.encode(state))
+    oldest_archive, obsolete, unclassified, daily, previous = (
+        snapshots[0], snapshots[3], snapshots[4], snapshots[5], snapshots[12],
+    )
+    latest = b'SQLite format 3\0another retained snapshot'
+    backend.put_blob(hashlib.sha256(latest).hexdigest(), len(latest), io.BytesIO(latest))
+    yesterday = obsolete.stat().st_mtime - 86400
+    os.utime(daily, (yesterday, yesterday))
+    with backend.locked():
+        for path in (oldest_archive, obsolete, daily, previous):
+            backend.record_retired_snapshot(path.name)
+    if not valid_previous:
+        previous.write_bytes(b'SQLite format 3\0corrupted')
+    monkeypatch.setattr(storage.shutil, 'disk_usage', lambda _: SimpleNamespace(
+        free=0 if obsolete.exists() else storage.CLAIM_HEADROOM,
+    ))
+    if valid_previous:
+        backend.write_state(original, busy(state))
+        assert not obsolete.exists()
+        assert obsolete.name not in backend.retired_snapshots()
+    else:
+        with pytest.raises(storage.StorageError):
+            backend.write_state(original, busy(state))
+        assert obsolete.exists()
+        assert backend.read_state()['sha'] == original
+    assert all(path.exists() for path in (oldest_archive, unclassified, daily, current, previous))
 
 
 @pytest.mark.parametrize('invalid', [
