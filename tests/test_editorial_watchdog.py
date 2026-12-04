@@ -143,7 +143,7 @@ def test_morning_alert_keeps_legacy_queue_state_and_is_deduplicated_by_day(
     send = AsyncMock()
     monkeypatch.setattr(watchdog, "notify_owner", send)
     assert watchdog.update_alerts(check, file)
-    send.assert_awaited_once_with(None, check.morning, None, None)
+    send.assert_awaited_once_with(None, check.morning, None, None, renew_retention=False)
     assert not watchdog.update_alerts(check, file)
     send.assert_awaited_once()
     assert watchdog.AlertState.read(file).queue == status.key
@@ -169,6 +169,31 @@ def test_confirmed_morning_does_not_notify_owner(tmp_path, monkeypatch):
     monkeypatch.setattr(watchdog, "notify_owner", send)
     assert watchdog.update_alerts(check, tmp_path / "watchdog")
     send.assert_not_awaited()
+
+
+def test_retention_renewal_is_reported_once_and_rearms_after_a_valid_proof(tmp_path, monkeypatch):
+    client = Mock()
+    client.read_status.return_value = ({"status": "ready", "last_editorial_at": NOW.isoformat()},
+                                       "sha", False)
+    sender = AsyncMock()
+    monkeypatch.setattr(watchdog, "notify_owner", sender)
+    path = tmp_path / "watchdog"
+    client.retention_needs_renewal = True
+    warning = watchdog.inspect(client, NOW, tmp_path, allow_recovery=False)
+    assert warning.status == "healthy"
+    assert watchdog.update_alerts(warning, path)
+    assert not watchdog.update_alerts(warning, path)
+    sender.assert_awaited_once_with(None, None, None, None, renew_retention=True)
+
+    client.retention_needs_renewal = None
+    legacy = watchdog.inspect(client, NOW, tmp_path, allow_recovery=False)
+    assert not watchdog.update_alerts(legacy, path)
+    client.retention_needs_renewal = False
+    renewed = watchdog.inspect(client, NOW, tmp_path, allow_recovery=False)
+    assert watchdog.update_alerts(renewed, path)
+    assert watchdog.update_alerts(warning, path)
+    assert sender.await_count == 2
+    client.write.assert_not_called()
 
 
 def test_redundant_check_targets_the_named_morning_and_does_not_recover_queue(
@@ -211,7 +236,7 @@ def test_evening_check_is_read_only_and_deduplicates_the_missed_slot(tmp_path, m
     file = tmp_path / "watchdog"
     assert watchdog.update_alerts(check, file)
     assert not watchdog.update_alerts(check, file)
-    send.assert_awaited_once_with(None, None, None, check.evening)
+    send.assert_awaited_once_with(None, None, None, check.evening, renew_retention=False)
     assert watchdog.AlertState.read(file).queue == ""
     earlier = watchdog.inspect(client, now - timedelta(seconds=1), tmp_path,
                                 allow_recovery=False, check_digests=True, evening_date=now.date())
