@@ -65,6 +65,7 @@ def test_bootstrap_private_atomic_state_and_exact_readback(context):
     sha = initialize(context)
     result, body = request(backend, {'op': 'read_state'})
     assert type(result.pop('capacity_low')) is bool
+    assert result.pop('retention_needs_renewal') is True
     assert result == {'state': state, 'sha': sha, 'blob_readback': 'sha256-v1'}
     assert body == b''
     assert sha == hashlib.sha256(backend.pointer.read_bytes()).hexdigest()
@@ -92,6 +93,7 @@ def test_capacity_warning_is_early_and_does_not_touch_pointer(context, monkeypat
     result, body = request(backend, {'op': 'read_state'})
     assert result == {
         'state': state, 'sha': sha, 'capacity_low': warning, 'blob_readback': 'sha256-v1',
+        'retention_needs_renewal': True,
     }
     assert body == b''
     assert backend.read_state() == {'state': state, 'sha': sha}
@@ -684,6 +686,30 @@ def test_early_cleanup_before_busy_requires_current_verified_backups(
     assert backend.read_state()["state"] == claimed
     assert obsolete.exists() is not with_proof
     assert all(path.exists() for path in (*snapshots[:3], *snapshots[5:]))
+
+
+def test_retention_renewal_warns_before_proof_or_oldest_copy_expires(context):
+    backend, _, _ = context
+    now = datetime(2026, 12, 4, 8, tzinfo=UTC)
+    _, proof = retention_fixture(backend)
+    proof['verified_at'] = now.isoformat()
+    path = backend.root / 'verified-retention.json'
+    for entry, day in zip(proof['snapshots'], ['2026-11-30', '2026-12-01', '2026-12-02'],
+                          strict=True):
+        entry['day'] = day
+    path.write_text(json.dumps(proof))
+    assert not backend.retention_needs_renewal(now)
+    assert not backend.retention_needs_renewal(now + timedelta(hours=15))
+    assert backend.retention_needs_renewal(now + timedelta(hours=16))
+    assert backend.verified_retention(now + timedelta(hours=16)) is not None
+    assert backend.verified_retention(now + timedelta(hours=25)) is None
+
+    before_midnight = datetime(2026, 12, 6, 18, tzinfo=UTC)
+    proof['verified_at'] = before_midnight.isoformat()
+    path.write_text(json.dumps(proof))
+    assert backend.retention_needs_renewal(before_midnight)
+    assert backend.verified_retention(before_midnight) is not None
+    assert backend.verified_retention(before_midnight + timedelta(hours=3)) is None
 
 
 def test_gc_preserves_backups_checkpoint_recent_and_eight_newest_while_busy(context, monkeypatch):

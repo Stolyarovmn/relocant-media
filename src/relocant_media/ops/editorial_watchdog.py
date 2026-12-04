@@ -66,6 +66,7 @@ DIGEST_ALERT_REASONS = {
                           "Проверьте последние запуски.",
 }
 _DIGEST_ONLY = {"morning_only", "evening_only"}
+RETENTION_ALERT_KEY = hashlib.sha256(b"storage-retention-renewal").hexdigest()
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class Check:
     morning: DigestDelivery | None = None
     digest_end: datetime | None = None
     evening: DigestDelivery | None = None
+    retention_needs_renewal: bool | None = None
 
     @property
     def key(self) -> str:
@@ -90,6 +92,7 @@ class AlertState:
     morning: str = ""
     digest_end: str = ""
     evening: str = ""
+    retention: str = ""
 
     @classmethod
     def read(cls, path: Path) -> AlertState:
@@ -104,7 +107,8 @@ class AlertState:
             return cls()
         if not isinstance(value, dict):
             return cls()
-        return cls(**{key: stamp for key in ("queue", "morning", "digest_end", "evening")
+        keys = ("queue", "morning", "digest_end", "evening", "retention")
+        return cls(**{key: stamp for key in keys
                       if isinstance(stamp := value.get(key), str)
                       and re.fullmatch(r"[a-f0-9]{64}", stamp)})
 
@@ -149,7 +153,11 @@ def inspect(
         if kind == "morning":
             return Check("morning_only", morning=delivery)
         return Check("evening_only", evening=delivery)
-    result = _inspect_queue(client, state, capacity_low, now, work, allow_recovery=allow_recovery)
+    retention = client.retention_needs_renewal
+    result = replace(
+        _inspect_queue(client, state, capacity_low, now, work, allow_recovery=allow_recovery),
+        retention_needs_renewal=retention if type(retention) is bool else None,
+    )
     if check_digests and result.status != "restored":
         return replace(result, morning=morning_delivery(state, now), digest_end=end,
                        evening=digest_delivery(state, now, "evening"))
@@ -239,6 +247,7 @@ def notification(check: Check) -> str:
 async def notify_owner(
     check: Check | None, morning: DigestDelivery | None = None,
     digest_end: datetime | None = None, evening: DigestDelivery | None = None,
+    *, renew_retention: bool = False,
 ) -> None:
     chat_id = int(os.environ["EDITORIAL_OWNER_CHAT_ID"])
     if chat_id <= 0 or chat_id != int(os.environ["EDITORIAL_OWNER_USER_ID"]):
@@ -247,6 +256,12 @@ async def notify_owner(
         f"https://github.com/{REPO}/actions/workflows/editorial-actions.yml"
     )
     messages = [notification(check)] if check else []
+    if renew_retention:
+        messages.append(
+            "Редакция Белграда: пора перепроверить три резервные копии. "
+            "Подтверждение уже недействительно или истекает в ближайшие 8 часов. "
+            "Без него хранилище не сможет очищать старые снимки."
+        )
     for heading, delivery in (("Утренняя", morning), ("Вечерняя", evening)):
         if delivery is None:
             continue
@@ -285,12 +300,18 @@ def update_alerts(check: Check, path: Path) -> bool:
         end_key = hashlib.sha256(digest_end.isoformat().encode()).hexdigest()
         if end_key == previous.digest_end:
             digest_end = None
-    if queue is not None or morning is not None or evening is not None or digest_end is not None:
-        asyncio.run(notify_owner(queue, morning, digest_end, evening))
+    retention = previous.retention
+    if check.retention_needs_renewal is not None:
+        retention = RETENTION_ALERT_KEY if check.retention_needs_renewal else ""
+    renew_retention = bool(retention and retention != previous.retention)
+    if any((queue, morning, evening, digest_end, renew_retention)):
+        asyncio.run(notify_owner(queue, morning, digest_end, evening,
+                                 renew_retention=renew_retention))
     queue_key = (previous.queue if check.status == "running" or check.status in _DIGEST_ONLY
                  else Check("healthy").key if check.status == "restored" else check.key)
     saved = AlertState(
         queue=queue_key, morning=morning_key, digest_end=end_key, evening=evening_key,
+        retention=retention,
     )
     if saved == previous:
         return False
@@ -335,6 +356,7 @@ def main() -> None:
         }
         print(json.dumps({"watchdog": check.status, "run_id": check.run_id,
                           **slots,
+                          "retention_needs_renewal": check.retention_needs_renewal,
                           "digest_end": check.digest_end.isoformat() if check.digest_end else None,
                           "dry_run": args.dry_run}))
         if args.dry_run:

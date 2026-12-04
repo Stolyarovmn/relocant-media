@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -27,6 +27,8 @@ HELPER_COMMAND = "/usr/local/libexec/relocant-media/ssh-state-storage"
 TRUSTED_MARKER_UID = 0
 CAPACITY_RESERVE = 16 * 1024 * 1024
 CLAIM_HEADROOM = 2 * MAX_BLOB + CAPACITY_RESERVE
+RETENTION_TTL = timedelta(hours=24)
+RETENTION_RENEWAL_LEAD = timedelta(hours=8)
 
 
 class StorageError(Exception):
@@ -83,7 +85,7 @@ class Storage:
                 and stat.S_IMODE(info.st_mode) & 0o077 == 0, "storage_error")
         self.pointer = root / "current.json"
 
-    def verified_retention(self) -> dict[str, int] | None:
+    def verified_retention(self, now: datetime) -> tuple[dict[str, int], datetime] | None:
         """Only an administrator's fresh Drive-readback attestation permits deletion."""
         try:
             descriptor = os.open(self.root / "verified-retention.json",
@@ -95,19 +97,19 @@ class Storage:
                 raw = stream.read(MAX_STATE + 1)
             require(len(raw) <= MAX_STATE)
             value = json.loads(raw)
-            now = datetime.now(UTC)
             checked = datetime.fromisoformat(value["verified_at"])
             require(checked.tzinfo is not None and timedelta(0) <= now - checked
-                    <= timedelta(hours=24))
+                    <= RETENTION_TTL)
             entries = value["snapshots"]
             require(type(value["version"]) is int and value["version"] == 1
                     and isinstance(entries, list) and len(entries) == 3)
-            today = now.astimezone(timezone(timedelta(hours=3))).date()
-            days: set[str] = set()
+            moscow = timezone(timedelta(hours=3))
+            today = now.astimezone(moscow).date()
+            days: set[date] = set()
             protected: dict[str, int] = {}
             for entry in entries:
                 day = datetime.fromisoformat(entry["day"]).date()
-                require(day.isoformat() == entry["day"] and entry["day"] not in days
+                require(day.isoformat() == entry["day"] and day not in days
                         and 0 <= (today - day).days < 7)
                 sha, size = entry["sha256"], entry["bytes"]
                 require(hex_digest(sha) and sha not in protected
@@ -118,11 +120,19 @@ class Storage:
                 with private_file(self.blobs / sha) as stream:
                     require(os.fstat(stream.fileno()).st_size == size
                             and stream.read(16) == b"SQLite format 3\0")
-                days.add(entry["day"])
+                days.add(day)
                 protected[sha] = size
-            return protected
+            expires = min(
+                checked + RETENTION_TTL,
+                datetime.combine(min(days) + timedelta(days=7), datetime.min.time(), moscow),
+            )
+            return protected, expires
         except (OSError, ValueError, KeyError, TypeError, StorageError):
             return None
+
+    def retention_needs_renewal(self, now: datetime) -> bool:
+        approved = self.verified_retention(now)
+        return approved is None or approved[1] - now <= RETENTION_RENEWAL_LEAD
 
     def ensure_space(
         self, required: int, extra: set[str] | None = None, *, reclaim_early: bool = False,
@@ -131,12 +141,12 @@ class Storage:
         needs_space = shutil.disk_usage(self.root).free < required
         if not needs_space and not (reclaim_early and self.capacity_low()):
             return
-        approved = self.verified_retention()
+        approved = self.verified_retention(datetime.now(UTC))
         if approved is None:
             require(not needs_space, "storage_capacity")
             return
         try:
-            self.prune_verified_snapshots(approved, extra)
+            self.prune_verified_snapshots(approved[0], extra)
         except (StorageError, OSError):
             if needs_space:
                 raise
@@ -378,6 +388,7 @@ def serve(storage: Storage, incoming: BinaryIO, outgoing: BinaryIO) -> None:
         require(set(request) == {"op"})
         result = storage.read_state()
         result["capacity_low"] = storage.capacity_low()
+        result["retention_needs_renewal"] = storage.retention_needs_renewal(datetime.now(UTC))
         result["blob_readback"] = "sha256-v1"
     elif operation == "health":
         require(set(request) == {"op"})
