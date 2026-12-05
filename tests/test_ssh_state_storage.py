@@ -67,6 +67,7 @@ def test_bootstrap_private_atomic_state_and_exact_readback(context):
     result, body = request(backend, {'op': 'read_state'})
     assert type(result.pop('capacity_low')) is bool
     assert result.pop('retention_needs_renewal') is True
+    assert result.pop('snapshot_codec') == 'gzip-v1'
     assert result == {'state': state, 'sha': sha, 'blob_readback': 'sha256-v1'}
     assert body == b''
     assert sha == hashlib.sha256(backend.pointer.read_bytes()).hexdigest()
@@ -95,6 +96,7 @@ def test_capacity_warning_is_early_and_does_not_touch_pointer(context, monkeypat
     assert result == {
         'state': state, 'sha': sha, 'capacity_low': warning, 'blob_readback': 'sha256-v1',
         'retention_needs_renewal': True,
+        'snapshot_codec': 'gzip-v1',
     }
     assert body == b''
     assert backend.read_state() == {'state': state, 'sha': sha}
@@ -660,6 +662,25 @@ def test_replacing_a_canonical_snapshot_marks_only_the_previous_generation(conte
     assert backend.retired_snapshots() == {state['snapshot']['sha256']}
     assert backend.read_state()['state']['snapshot']['sha256'] == sha
 
+
+def test_packed_snapshot_stays_addressable_and_is_recognized_by_retention(context):
+    from relocant_media.ops.sqlite_snapshot_codec import PACKED_MAGIC
+
+    backend, state, _ = context
+    assert PACKED_MAGIC == storage.PACKED_SNAPSHOT_MAGIC
+    content = PACKED_MAGIC + b'compressed payload'
+    sha = hashlib.sha256(content).hexdigest()
+    backend.put_blob(sha, len(content), io.BytesIO(content))
+    candidate = {
+        **state, 'snapshot': {'sha256': sha, 'drive_file_id': sha, 'bytes': len(content),
+                             'storage_encoding': 'gzip-v1', 'sqlite_bytes': 2000,
+                             'sqlite_sha256': 'a' * 64},
+    }
+    assert backend.validate_state(candidate) == storage.encode(candidate)
+    assert storage.is_snapshot(io.BytesIO(content))
+    candidate['snapshot']['sqlite_bytes'] = storage.MAX_SQLITE_BYTES + 1
+    with pytest.raises(storage.StorageError):
+        backend.validate_state(candidate)
 
 def retention_fixture(backend):
     snapshots = []

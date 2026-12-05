@@ -314,7 +314,8 @@ def main() -> None:
             state, _ = client.read()
             if state.get("status") != "ready" or state.get("run_id") != run_id:
                 raise ValueError("snapshot has not been committed by this workflow")
-            snapshot_sha256 = state["snapshot"]["sha256"]
+            snapshot = state["snapshot"]
+            snapshot_sha256 = snapshot.get("sqlite_sha256", snapshot["sha256"])
             started_at = state["started_at"]
         with args.snapshot.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != snapshot_sha256:

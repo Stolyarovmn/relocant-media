@@ -328,12 +328,17 @@ to the previously received server response, not a fresh request.
 
 ### Snapshot capacity preflight
 
-Drive and SSH snapshot transfers have a finite 256 MiB bound. Deploy the matching
-SSH helper before enabling writers with this bound. Before claiming `busy`, the
-runtime requires 16 MiB free within that bound; insufficient capacity raises
-`SnapshotCapacityError` without running the worker. This reserve is an early
-warning, not a guarantee against arbitrary growth during a cycle. No SQLite
-history is deleted or database growth truncated by this guard.
+Drive and SSH transfers are limited to 256 MiB. With the matching SSH helper,
+SQLite snapshots approaching that limit are stored losslessly in gzip-v1. The
+manifest records the exact size and SHA-256 of both representations. Restore and
+recovery validate the decoded SQLite database before using it. The same capacity
+rules apply to the ordinary worker and confirmed text corrections.
+
+The writer switches to compression at 224 MiB. Before claiming `busy`, it checks
+16 MiB of headroom against both the encoded 256 MiB limit and the decoded 1 GiB
+limit. Legacy endpoints and the Drive backend use the existing raw 256 MiB limit.
+The SSH helper protects compressed snapshots in the same cleanup and recovery
+rules as legacy SQLite files.
 
 
 ### Private SSH recovery checkpoint

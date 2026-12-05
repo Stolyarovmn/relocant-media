@@ -29,6 +29,8 @@ CLAIM_HEADROOM = 2 * MAX_BLOB + CAPACITY_RESERVE
 RETENTION_TTL = timedelta(hours=24)
 RETENTION_RENEWAL_LEAD = timedelta(hours=8)
 SNAPSHOT_RETENTION_DAYS = 7
+PACKED_SNAPSHOT_MAGIC = b"relocant-sqlite-gzip-v1\0"
+MAX_SQLITE_BYTES = 1024 * 1024 * 1024
 
 
 class StorageError(Exception):
@@ -69,6 +71,11 @@ def private_file(path: Path) -> BinaryIO:
         os.close(descriptor)
         raise StorageError("storage_error")
     return os.fdopen(descriptor, "rb")
+
+
+def is_snapshot(stream: BinaryIO) -> bool:
+    header = stream.read(len(PACKED_SNAPSHOT_MAGIC))
+    return header.startswith(b"SQLite format 3\0") or header == PACKED_SNAPSHOT_MAGIC
 
 
 class Storage:
@@ -119,7 +126,7 @@ class Storage:
                         and bool(entry["drive_file_id"]))
                 with private_file(self.blobs / sha) as stream:
                     require(os.fstat(stream.fileno()).st_size == size
-                            and stream.read(16) == b"SQLite format 3\0")
+                            and is_snapshot(stream))
                 days.add(day)
                 protected[sha] = size
             expires = min(
@@ -185,7 +192,7 @@ class Storage:
             try:
                 with private_file(path) as stream:
                     info = os.fstat(stream.fileno())
-                    if stream.read(16) == b"SQLite format 3\0":
+                    if is_snapshot(stream):
                         snapshots.append((info.st_mtime, path))
                     elif info.st_size <= MAX_STATE:
                         stream.seek(0)
@@ -377,7 +384,13 @@ class Storage:
         require(isinstance(snapshot, dict) and hex_digest(snapshot.get("sha256"))
                 and snapshot.get("drive_file_id") == snapshot["sha256"])
         stream, size = self.blob(snapshot["sha256"])
-        stream.close()
+        with stream:
+            if "storage_encoding" in snapshot:
+                raw_size = snapshot.get("sqlite_bytes")
+                require(snapshot["storage_encoding"] == "gzip-v1"
+                        and type(raw_size) is int and 0 < raw_size <= MAX_SQLITE_BYTES
+                        and hex_digest(snapshot.get("sqlite_sha256"))
+                        and stream.read(len(PACKED_SNAPSHOT_MAGIC)) == PACKED_SNAPSHOT_MAGIC)
         require(type(snapshot.get("bytes")) is int and snapshot["bytes"] == size)
         return encode(state)
 
@@ -473,6 +486,7 @@ def serve(storage: Storage, incoming: BinaryIO, outgoing: BinaryIO) -> None:
         result["capacity_low"] = storage.capacity_low()
         result["retention_needs_renewal"] = storage.retention_needs_renewal(datetime.now(UTC))
         result["blob_readback"] = "sha256-v1"
+        result["snapshot_codec"] = "gzip-v1"
     elif operation == "health":
         require(set(request) == {"op"})
         try:
