@@ -62,6 +62,12 @@ from relocant_media.ops.newsroom_merge import merge
 from relocant_media.ops.serverless_snapshot import open_draft_routes
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.ops.sqlite_restore import restore
+from relocant_media.ops.sqlite_snapshot_codec import (
+    MAX_SQLITE_BYTES,
+    PACKED_ENCODING,
+    pack,
+    packed_manifest,
+)
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient, _state_digest
 from relocant_media.ops.vercel_inbox import acknowledge_inbox, ingress_config, sequence_cursor
 from relocant_media.services.cloud_discovery import batch_receipt, ingest_batch, parse_batch
@@ -488,9 +494,36 @@ class SnapshotCapacityError(ValueError):
     """Insufficient bounded storage headroom; raised before claiming the writer."""
 
 
-def require_snapshot_capacity(database: Path) -> None:
-    if database.stat().st_size > MAX_BYTES - SNAPSHOT_GROWTH_RESERVE:
+def require_snapshot_capacity(database: Path, *, packed_bytes: int | None = None) -> None:
+    raw_bytes = database.stat().st_size
+    logical_limit = MAX_SQLITE_BYTES if packed_bytes is not None else MAX_BYTES
+    if (raw_bytes > logical_limit - SNAPSHOT_GROWTH_RESERVE
+            or packed_bytes is not None and packed_bytes > MAX_BYTES - SNAPSHOT_GROWTH_RESERVE):
         raise SnapshotCapacityError("snapshot capacity reserve exhausted")
+
+
+def _use_packed_snapshot(drive: SnapshotStore, snapshot: dict[str, Any], size: int) -> bool:
+    return (
+        isinstance(drive, SSHStateClient) and getattr(drive, "packed_snapshots", False) is True
+        and (snapshot.get("storage_encoding") == PACKED_ENCODING
+             or size >= MAX_BYTES - 2 * SNAPSHOT_GROWTH_RESERVE)
+    )
+
+
+def check_snapshot_capacity(
+    drive: SnapshotStore, snapshot: dict[str, Any], database: Path,
+) -> None:
+    if not _use_packed_snapshot(drive, snapshot, database.stat().st_size):
+        require_snapshot_capacity(database)
+        return
+    if snapshot.get("storage_encoding") == PACKED_ENCODING:
+        require_snapshot_capacity(database, packed_bytes=snapshot["bytes"])
+        return
+    require_snapshot_capacity(database, packed_bytes=0)
+    with tempfile.TemporaryDirectory(dir=database.parent) as directory:
+        candidate = Path(directory) / "preview.sqlite3.gz"
+        pack(database, candidate)
+        require_snapshot_capacity(database, packed_bytes=candidate.stat().st_size)
 
 
 
@@ -655,6 +688,23 @@ def restored(drive: SnapshotStore, manifest: dict[str, Any], work: Path) -> Path
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     restore(source, manifest_path, work / "database")
     return work / "database" / "editorial.sqlite3"
+
+
+def upload_editorial_snapshot(
+    drive: SnapshotStore, source: Path, folder: str, manifest: dict[str, Any],
+    previous: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    use_packed = _use_packed_snapshot(drive, previous, manifest["bytes"])
+    previous_encoding = previous.get("storage_encoding")
+    if use_packed and previous_encoding == PACKED_ENCODING and (
+            previous.get("sqlite_sha256") == manifest["sha256"]
+            and previous.get("sqlite_bytes") == manifest["bytes"]):
+        return {**previous, "created_at": manifest["created_at"]}, False
+    if not use_packed and previous_encoding is None and previous["sha256"] == manifest["sha256"]:
+        return {**manifest, "drive_file_id": previous["drive_file_id"]}, False
+    if use_packed:
+        source, manifest = packed_manifest(source, manifest)
+    return {**manifest, "drive_file_id": drive.upload(source, folder)}, True
 
 
 def run_child(command: list[str], environment: dict[str, str]) -> int:
@@ -1111,7 +1161,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             fallback_submission.write_text(canonical_json(submission.audit()), encoding="utf-8")
     # Readback/restore and all validation precede the claim; all side effects follow it.
     identifier(folder)
-    require_snapshot_capacity(database)
+    check_snapshot_capacity(drive, state["snapshot"], database)
     busy = _busy_state(state, environment)
     attempt = busy["attempt"]
     _runtime_phase("state_claim_started")
@@ -1225,12 +1275,10 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     _runtime_phase("snapshot_started")
     manifest = create_snapshot(database, work / "saved")
     _runtime_phase("snapshot_local_verified")
-    if manifest["sha256"] == state["snapshot"]["sha256"]:
-        manifest["drive_file_id"] = state["snapshot"]["drive_file_id"]
-        _runtime_phase("snapshot_storage_reused")
-    else:
-        manifest["drive_file_id"] = drive.upload(work / "saved" / "editorial.sqlite3", folder)
-        _runtime_phase("snapshot_storage_written")
+    manifest, written = upload_editorial_snapshot(
+        drive, work / "saved" / "editorial.sqlite3", folder, manifest, state["snapshot"],
+    )
+    _runtime_phase("snapshot_storage_written" if written else "snapshot_storage_reused")
     _runtime_phase("snapshot_verified")
     saved_intake = json.loads(intake_state.read_text())
     # Preserve retry and ingress state. The verified snapshot satisfies any local backup request.
@@ -1342,7 +1390,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                     "run_id": ready["run_id"],
                     "run_attempt": ready["run_attempt"],
                     "started_at": ready["started_at"],
-                    "snapshot_sha256": manifest["sha256"],
+                    "snapshot_sha256": manifest.get("sqlite_sha256", manifest["sha256"]),
                 }), encoding="utf-8")
             except OSError as error:
                 print(json.dumps({"observation_receipt_error_type": type(error).__name__}),

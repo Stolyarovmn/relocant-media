@@ -118,6 +118,7 @@ class SSHStateClient:
         self.config = config
         self._remote_blob_readback = False
         self.retention_needs_renewal: bool | None = None
+        self.packed_snapshots = False
 
     def exchange(
         self, request: dict[str, Any], payload: bytes = b"",
@@ -200,6 +201,7 @@ class SSHStateClient:
         if _state_digest(state) != sha:
             raise SSHStorageError("storage_error")
         self._remote_blob_readback = result.get("blob_readback") == "sha256-v1"
+        self.packed_snapshots = result.get("snapshot_codec") == "gzip-v1"
         retention = result.get("retention_needs_renewal")
         self.retention_needs_renewal = retention if type(retention) is bool else None
         capacity = result.get("capacity_low")

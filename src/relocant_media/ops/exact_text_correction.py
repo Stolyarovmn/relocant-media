@@ -27,7 +27,13 @@ from relocant_media.ai.package import EditorialPackage, canonical_json, context_
 from relocant_media.bot.formatting import editorial_caption
 from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT
 from relocant_media.domain.source_locations import is_public_https_url
-from relocant_media.ops.actions_runtime import _busy_state, restored, validate_ready
+from relocant_media.ops.actions_runtime import (
+    _busy_state,
+    check_snapshot_capacity,
+    restored,
+    upload_editorial_snapshot,
+    validate_ready,
+)
 from relocant_media.ops.correction_delivery import (
     CHANNEL_USERNAME,
     CorrectionReview,
@@ -355,6 +361,7 @@ def _reconcile(storage: SSHStateClient, content: bytes, plan: ExactTextCorrectio
         return unresolved
     if storage.read() != (state, state_sha):
         raise ValueError("Каноническое состояние изменилось при сверке")
+    check_snapshot_capacity(storage, state["snapshot"], database)
     commit = _claim(storage, state, state_sha, ledger, key, previous,
                     intent, previous["intent_sha256"], work)
     receipt = {**old_receipt, "status": "corrected", "public_confirmed": True,
@@ -406,6 +413,7 @@ def execute_exact_text_edit(
     validate_ready(fresh)
     if (fresh, fresh_sha) != (state, state_sha):
         raise ValueError("Каноническое состояние изменилось при проверке")
+    check_snapshot_capacity(storage, state["snapshot"], database)
     payload = edit["payload"]
     intent = {"version": 4, "operation": "editMessageText", "plan_sha256": plan_sha,
         "canonical_state_sha256": state_sha, "snapshot_sha256": state["snapshot"]["sha256"],
@@ -472,11 +480,14 @@ def _finish(storage: SSHStateClient, content: bytes, plan: ExactTextCorrectionPl
             writer.dispose()
         manifest = create_snapshot(database, work / "corrected-snapshot")
         snapshot_file = work / "corrected-snapshot" / "editorial.sqlite3"
-        snapshot_sha = storage.upload(snapshot_file, "snapshot")
+        manifest, _ = upload_editorial_snapshot(
+            storage, snapshot_file, "snapshot", manifest, ready["snapshot"],
+        )
+        snapshot_sha = manifest["drive_file_id"]
         if (snapshot_sha != manifest["sha256"]
                 or hashlib.sha256(storage.download(snapshot_sha)).hexdigest() != snapshot_sha):
             raise ValueError("Readback исправленного снимка не подтверждён")
-        ready["snapshot"] = {**manifest, "drive_file_id": snapshot_sha}
+        ready["snapshot"] = manifest
     final_checkpoint = storage.checkpoint(ready, busy_sha, work / "final-checkpoint.json")
     print(json.dumps({"recovery_checkpoint_sha256": final_checkpoint}), flush=True)
     final_sha = storage.write(ready, busy_sha)
