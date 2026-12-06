@@ -690,21 +690,43 @@ def restored(drive: SnapshotStore, manifest: dict[str, Any], work: Path) -> Path
     return work / "database" / "editorial.sqlite3"
 
 
-def upload_editorial_snapshot(
+def _prepare_editorial_snapshot(
     drive: SnapshotStore, source: Path, folder: str, manifest: dict[str, Any],
     previous: dict[str, Any],
-) -> tuple[dict[str, Any], bool]:
+) -> tuple[dict[str, Any], Path | None]:
     use_packed = _use_packed_snapshot(drive, previous, manifest["bytes"])
     previous_encoding = previous.get("storage_encoding")
     if use_packed and previous_encoding == PACKED_ENCODING and (
             previous.get("sqlite_sha256") == manifest["sha256"]
             and previous.get("sqlite_bytes") == manifest["bytes"]):
-        return {**previous, "created_at": manifest["created_at"]}, False
+        return {**previous, "created_at": manifest["created_at"]}, None
     if not use_packed and previous_encoding is None and previous["sha256"] == manifest["sha256"]:
-        return {**manifest, "drive_file_id": previous["drive_file_id"]}, False
+        return {**manifest, "drive_file_id": previous["drive_file_id"]}, None
     if use_packed:
         source, manifest = packed_manifest(source, manifest)
-    return {**manifest, "drive_file_id": drive.upload(source, folder)}, True
+    if isinstance(drive, SSHStateClient):
+        # The immutable SSH object ID is known before its bytes cross the network.
+        return {**manifest, "drive_file_id": manifest["sha256"]}, source
+    return {**manifest, "drive_file_id": drive.upload(source, folder)}, source
+
+
+def _write_prepared_snapshot(
+    drive: SnapshotStore, source: Path | None, folder: str, manifest: dict[str, Any],
+) -> bool:
+    if source is None:
+        return False
+    if isinstance(drive, SSHStateClient):
+        if drive.upload(source, folder) != manifest["drive_file_id"]:
+            raise ValueError("saved SSH snapshot digest differs from recovery checkpoint")
+    return True
+
+
+def upload_editorial_snapshot(
+    drive: SnapshotStore, source: Path, folder: str, manifest: dict[str, Any],
+    previous: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    manifest, pending = _prepare_editorial_snapshot(drive, source, folder, manifest, previous)
+    return manifest, _write_prepared_snapshot(drive, pending, folder, manifest)
 
 
 def run_child(command: list[str], environment: dict[str, str]) -> int:
@@ -1275,11 +1297,9 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     _runtime_phase("snapshot_started")
     manifest = create_snapshot(database, work / "saved")
     _runtime_phase("snapshot_local_verified")
-    manifest, written = upload_editorial_snapshot(
+    manifest, pending_snapshot = _prepare_editorial_snapshot(
         drive, work / "saved" / "editorial.sqlite3", folder, manifest, state["snapshot"],
     )
-    _runtime_phase("snapshot_storage_written" if written else "snapshot_storage_reused")
-    _runtime_phase("snapshot_verified")
     saved_intake = json.loads(intake_state.read_text())
     # Preserve retry and ingress state. The verified snapshot satisfies any local backup request.
     budget = {key: saved_intake[key] for key in (
@@ -1342,14 +1362,18 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     if quota_observation is not None:
         ready["last_quota_observation"] = {
             **quota_observation, "run_id": environment.get("GITHUB_RUN_ID")}
-    # SSH retains a private, read-back-verified recovery intent before final CAS.
-    # Its digest is safe to log; the envelope and SQLite remain private blobs.
+    # Save the exact intent before transferring the large snapshot. If its reply
+    # is lost after upload, the watchdog can verify the staged object and commit.
+    # The intent alone does not prove that the snapshot exists.
     if isinstance(drive, SSHStateClient):
         _runtime_phase("recovery_checkpoint_started")
         checkpoint_id = drive.checkpoint(ready, busy_sha, work / "checkpoint.json")
         _runtime_phase("recovery_checkpoint_verified")
         print(json.dumps({"recovery_checkpoint_sha256": checkpoint_id}),
               file=sys.stderr, flush=True)
+    written = _write_prepared_snapshot(drive, pending_snapshot, folder, manifest)
+    _runtime_phase("snapshot_storage_written" if written else "snapshot_storage_reused")
+    _runtime_phase("snapshot_verified")
     # Preserve the prepared fix from fix/pages-failed-runtime-observation: an
     # uncommitted queue must never appear in the directory uploaded by Actions,
     # even if a hard termination bypasses main's exception cleanup.

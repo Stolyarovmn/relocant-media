@@ -134,8 +134,9 @@ def test_projection_timeout_commits_verified_snapshot_without_publishing_partial
         "state_claim_started", "state_claimed", "lifecycle_before_started",
         "lifecycle_before_unchanged", "worker_started", "worker_completed",
         "lifecycle_after_started", "lifecycle_after_unchanged",
-        "snapshot_started", "snapshot_local_verified", "snapshot_storage_reused",
-        "snapshot_verified", *(checkpoint_phases if storage == "ssh" else []),
+        "snapshot_started", "snapshot_local_verified",
+        *(checkpoint_phases if storage == "ssh" else []),
+        "snapshot_storage_reused", "snapshot_verified",
         "projection_started", "projection_failed", "state_commit_started", "state_committed",
     ]
     assert [record["runtime_phase"] for record in records if "runtime_phase" in record] == expected
