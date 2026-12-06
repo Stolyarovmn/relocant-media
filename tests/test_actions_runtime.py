@@ -23,6 +23,7 @@ from relocant_media.ops.belgrade_digests import (
     morning_delivery,
 )
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
+from relocant_media.ops.ssh_state_client import SSHStorageError
 from relocant_media.storage.models import Submission
 from relocant_media.storage.sqlite_schema import initialize_sqlite
 
@@ -1113,6 +1114,49 @@ def test_private_checkpoint_precedes_projection_and_receipt_requires_committed_s
             'snapshot_sha256': store.state['snapshot']['sha256'],
         }
     assert checkpoints[0]['state']['snapshot']['sha256']
+
+
+def test_verified_intent_survives_snapshot_upload_lost_reply(
+    context, tmp_path, monkeypatch, capsys,
+):
+    store, memory = context
+    checkpoint = {}
+    saved_blobs = {}
+
+    class PrivateSSH(runtime.SSHStateClient):
+        def __init__(self):
+            pass
+
+        def download(self, file_id):
+            return memory.download(file_id)
+
+        def upload(self, path, folder):
+            data = path.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            assert checkpoint["state"]["snapshot"]["drive_file_id"] == digest
+            saved_blobs[digest] = data
+            raise SSHStorageError("storage_error", "ssh_no_response")
+
+        def checkpoint(self, state, expected_sha, path):
+            checkpoint.update(state=copy.deepcopy(state), sha=expected_sha)
+            return "c" * 64
+
+    def child(command, env):
+        engine = create_engine(env["DATABASE_URL"])
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE recovery_example (id INTEGER PRIMARY KEY)"))
+        engine.dispose()
+        return 0
+
+    monkeypatch.setattr(runtime, "run_child", child)
+    with pytest.raises(SSHStorageError, match="ssh_no_response"):
+        execute((store, PrivateSSH()), tmp_path, monkeypatch)
+    assert store.state["status"] == "busy"
+    assert checkpoint["sha"] == store.sha
+    assert checkpoint["state"]["last_exit_code"] == 0
+    assert checkpoint["state"]["snapshot"]["sha256"] in saved_blobs
+    assert '"recovery_checkpoint_sha256"' in capsys.readouterr().err
+    assert not (tmp_path / "public.json").exists()
 
 
 @pytest.mark.parametrize('invalid', [None, {}, 'PRIVATE-TIP-TOKEN'])

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,60 @@ def test_transport_storage_error_stops_after_three_attempts(storage, monkeypatch
     with pytest.raises(client.SSHStorageError, match="storage_error"):
         storage.exchange({"op": "get_blob", "blob_id": "a" * 64})
     assert len(calls) == 3 and pauses == [1, 2]
+
+
+def test_ssh_accept_limit_can_clear_before_immutable_upload_is_retried(storage, monkeypatch):
+    calls = []
+    pauses = []
+
+    def run(command, **kwargs):
+        calls.append(kwargs["input"])
+        if len(calls) <= len(client.RECONNECT_DELAYS):
+            return subprocess.CompletedProcess(command, 255)
+        kwargs["stdout"].write(b'{"ok":true}\n')
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(client.subprocess, "run", run)
+    monkeypatch.setattr(client.time, "sleep", pauses.append)
+    request = {"op": "put_blob"}
+    assert storage.exchange(request, b"snapshot") == ({"ok": True}, b"")
+    assert calls == [b'{"op":"put_blob"}\nsnapshot'] * (len(client.RECONNECT_DELAYS) + 1)
+    assert pauses == list(client.RECONNECT_DELAYS)
+
+
+def test_empty_ssh_failure_is_distinct_from_a_truncated_response(storage, monkeypatch):
+    def run(command, **kwargs):
+        kwargs["stdout"].write(run.response)
+        return subprocess.CompletedProcess(command, 255)
+
+    monkeypatch.setattr(client.subprocess, "run", run)
+    for response, reason in [(b"", "ssh_no_response"), (b'{"partial"', "bad_header")]:
+        run.response = response
+        with pytest.raises(client.SSHStorageError) as caught:
+            storage.exchange({"op": "write_state"})
+        assert caught.value.reason == reason
+
+
+def test_workflow_reuses_control_and_bulk_connections(storage, tmp_path, monkeypatch):
+    storage.config = replace(storage.config, multiplex=True)
+    transport_dir = client.tempfile.TemporaryDirectory(dir=tmp_path)
+    monkeypatch.setattr(client.tempfile, "TemporaryDirectory", lambda **kwargs: transport_dir)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        kwargs["stdout"].write(b"{}\n")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(client.subprocess, "run", run)
+    try:
+        for operation in ("read_state", "get_blob", "get_blob", "verify_blob"):
+            storage.exchange_once({"op": operation})
+        sockets = [command[command.index("-S") + 1] for command in commands]
+        assert sockets[0] == sockets[3] != sockets[1] == sockets[2]
+        assert all("-oControlMaster=auto" in command for command in commands)
+    finally:
+        storage._close_transport()
 
 
 @pytest.mark.parametrize("code", sorted(client.ERRORS - {"storage_error"}))

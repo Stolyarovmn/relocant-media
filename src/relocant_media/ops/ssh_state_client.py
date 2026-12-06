@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import ipaddress
 import json
@@ -22,12 +23,13 @@ MAX_STATE = 512 * 1024
 MIN_COMPRESSED_UPLOAD = 1024 * 1024
 REMOTE_HELPER = "/usr/local/libexec/relocant-media/ssh-state-storage"
 RETRY_SAFE_OPERATIONS = frozenset({"health", "read_state", "get_blob", "verify_blob", "put_blob"})
+RECONNECT_DELAYS = (1, 5, 15, 30, 60, 100)
 ERRORS = frozenset({"state_missing", "blob_missing", "state_exists", "conflict",
                     "invalid_request", "storage_error", "bootstrap_blocked", "storage_capacity"})
 
 
-REASONS = frozenset({"timeout", "ssh_unavailable", "oversize_response", "bad_header",
-                     "bad_json", "bad_result", "remote_exit", "oversize_body"})
+REASONS = frozenset({"timeout", "ssh_unavailable", "ssh_no_response", "oversize_response",
+                     "bad_header", "bad_json", "bad_result", "remote_exit", "oversize_body"})
 
 
 class SSHStorageError(RuntimeError):
@@ -76,6 +78,7 @@ class SSHConfig:
     port: int
     key: Path
     known_hosts: Path
+    multiplex: bool = False
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> SSHConfig:
@@ -96,9 +99,16 @@ class SSHConfig:
             raise ValueError("valid storage SSH port required")
         return cls(host, user, int(raw_port),
                    _file(environment.get("EDITORIAL_SSH_KEY_PATH", ""), private=True),
-                   _file(environment.get("EDITORIAL_SSH_KNOWN_HOSTS_PATH", ""), private=False))
+                   _file(environment.get("EDITORIAL_SSH_KNOWN_HOSTS_PATH", ""), private=False),
+                   multiplex=os.name == "posix" and environment.get("GITHUB_ACTIONS") == "true")
 
-    def command(self, *, compress: bool = False) -> list[str]:
+    def command(self, *, compress: bool = False, control: Path | None = None,
+                close: bool = False) -> list[str]:
+        multiplex = []
+        if control is not None:
+            multiplex = ["-S", str(control), "-O", "exit"] if close else [
+                "-S", str(control), "-oControlMaster=auto", "-oControlPersist=75m",
+            ]
         return ["ssh", "-F", "/dev/null", "-T", "-oBatchMode=yes",
                 "-oCompression=yes" if compress else "-oCompression=no",
                 "-oStrictHostKeyChecking=yes", f"-oUserKnownHostsFile={self.known_hosts}",
@@ -107,8 +117,8 @@ class SSHConfig:
                 "-oPreferredAuthentications=publickey", "-oForwardAgent=no",
                 "-oClearAllForwardings=yes", "-oConnectTimeout=15",
                 "-oServerAliveInterval=15", "-oServerAliveCountMax=2",
-                "-i", str(self.key), "-p", str(self.port), "--",
-                f"{self.user}@{self.host}", REMOTE_HELPER]
+                *multiplex, "-i", str(self.key), "-p", str(self.port), "--",
+                f"{self.user}@{self.host}", *([] if close else [REMOTE_HELPER])]
 
 
 class SSHStateClient:
@@ -119,6 +129,30 @@ class SSHStateClient:
         self._remote_blob_readback = False
         self.retention_needs_renewal: bool | None = None
         self.packed_snapshots = False
+        self._control: tempfile.TemporaryDirectory[str] | None = None
+
+    def _control_path(self, compress: bool) -> Path | None:
+        if not self.config.multiplex:
+            return None
+        if self._control is None:
+            self._control = tempfile.TemporaryDirectory(prefix="relocant-ssh-", dir="/tmp")
+            atexit.register(self._close_transport)
+        return Path(self._control.name) / ("bulk" if compress else "control")
+
+    def _close_transport(self) -> None:
+        if self._control is None:
+            return
+        for name in ("control", "bulk"):
+            socket = Path(self._control.name) / name
+            if socket.exists():
+                try:
+                    subprocess.run(self.config.command(control=socket, close=True),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=3, check=False)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        self._control.cleanup()
+        self._control = None
 
     def exchange(
         self, request: dict[str, Any], payload: bytes = b"",
@@ -127,13 +161,14 @@ class SSHStateClient:
         # Pointer CAS/create must stay single-shot; never retry the worker itself.
         operation = request.get("op")
         retry_safe = isinstance(operation, str) and operation in RETRY_SAFE_OPERATIONS
-        for attempt in range(3):
+        for attempt in range(len(RECONNECT_DELAYS) + 1):
             try:
                 return self.exchange_once(request, payload)
             except SSHStorageError as error:
-                if not retry_safe or error.code != "storage_error" or attempt == 2:
+                delays = RECONNECT_DELAYS if error.reason == "ssh_no_response" else (1, 2)
+                if not retry_safe or error.code != "storage_error" or attempt >= len(delays):
                     raise
-                time.sleep(attempt + 1)
+                time.sleep(delays[attempt])
         raise AssertionError("unreachable SSH retry state")
 
     def exchange_once(
@@ -151,7 +186,8 @@ class SSHStateClient:
         with tempfile.TemporaryFile() as response:
             try:
                 process = subprocess.run(
-                    self.config.command(compress=compress), input=header + payload,
+                    self.config.command(compress=compress, control=self._control_path(compress)),
+                    input=header + payload,
                     stdout=response, stderr=subprocess.DEVNULL, timeout=180, check=False,
                 )
             except subprocess.TimeoutExpired:
@@ -162,6 +198,8 @@ class SSHStateClient:
                 raise SSHStorageError("storage_error", "oversize_response")
             response.seek(0)
             raw_header = response.readline(MAX_HEADER + 1)
+            if not raw_header and process.returncode == 255:
+                raise SSHStorageError("storage_error", "ssh_no_response")
             if not raw_header.endswith(b"\n") or len(raw_header) > MAX_HEADER:
                 raise SSHStorageError("storage_error", "bad_header")
             try:

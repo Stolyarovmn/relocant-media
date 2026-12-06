@@ -343,11 +343,14 @@ rules as legacy SQLite files.
 
 ### Private SSH recovery checkpoint
 
-Before public projection processing and the final ready CAS, the SSH runtime uploads
-and reads back an immutable JSON recovery envelope. The Actions log contains only
+Before transferring the final SQLite snapshot, the SSH runtime uploads and reads
+back an immutable JSON recovery envelope whose snapshot ID is derived from the
+local bytes. The Actions log contains only
 `recovery_checkpoint_sha256`; the private blob contains the exact busy CAS digest,
-verified snapshot manifest, child exit code and intake retry budget. SQLite and this
+snapshot manifest, known child exit code and intake retry budget. SQLite and this
 envelope must never be uploaded as public GitHub artifacts (this repository is public).
+The watchdog confirms the referenced snapshot and its SQLite integrity before using
+the checkpoint. The checkpoint alone is insufficient to release the writer.
 Projection failure now commits verified runtime state and fails the projection without
 leaving busy solely because rendering failed. A failed final CAS remains fail-closed.
 
@@ -362,9 +365,11 @@ The tool does not apply changes or contact Telegram. Re-read the pointer immedia
 before submitting the generated single-shot `write_state` request to the helper;
 verify pointer and snapshot readback afterwards. Never retry an uncertain CAS blindly.
 
-This checkpoint covers final CAS/projection failure after snapshot persistence.
-Complete SSH unavailability, upload failure, hard kill before checkpoint and an
-unknown child exit still require reconciliation; there is no safe automatic unlock.
+This checkpoint covers a lost upload response after persistence and final CAS
+or projection failures. The hosted runner reuses authenticated SSH connections
+and backs off for transient connection failures before retrying immutable operations.
+A missing snapshot, hard kill before the checkpoint or unknown child exit still
+requires reconciliation.
 
 For an interrupted SSH run that logged a checkpoint digest, dispatch
 `editorial-actions.yml` on CI-green main with `mode=recovery`,
