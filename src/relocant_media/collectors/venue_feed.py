@@ -334,6 +334,10 @@ def _article(
         raise ValueError("venue article publication date missing")
     if published > datetime.now(UTC):
         raise ValueError("venue article publication date is in the future")
+    if selector := source.extraction.article_schedule_selector:
+        schedule = soup.select(selector, limit=2)
+        if len(schedule) == 1 and (text := schedule[0].get_text(" ", strip=True)) not in body:
+            body = f"{text}\n\n{body}"
     return RawItem(source.id, url, url, title, body, published, published_at_precision=precision)
 
 
@@ -391,7 +395,8 @@ class VenueFeedCollector:
 
     def _needs_page(self) -> bool:
         extraction = self._source.extraction
-        return bool(extraction.article_lead_selectors or extraction.article_scope
+        return bool(extraction.article_lead_selectors or extraction.article_schedule_selector
+                    or extraction.article_scope
                     or extraction.page_text)
 
     async def _collect_article(
