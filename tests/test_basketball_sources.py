@@ -16,7 +16,8 @@ from relocant_media.services.gpt_refresh import _registered_alternative
 from relocant_media.services.primary_discovery import source_for_url
 
 ZVEZDA = "https://kkcrvenazvezda.rs/news/raspored-utakmica"
-PARTIZAN = "https://www.partizan.basketball/vesti/aktuelno/4296"
+PARTIZAN = "https://www.partizan.basketball/vesti/najava-utakmice-4296"
+PARTIZAN_LEGACY = "https://www.partizan.basketball/vesti/aktuelno/4296"
 VIRTUS = "https://www.virtus.it/news/euroleague-round-14-crvena-zvezda-vs-virtus-bologna-84-108/"
 SPORT_TEXT = (
     "Košarkaši su odigrali utakmicu u Beogradskoj areni. Organizator je objavio termin "
@@ -32,12 +33,14 @@ def test_sports_registry_supports_exact_news_and_excludes_index_pages():
     for url, source_id in [
         (ZVEZDA, "basketball_crvena_zvezda"),
         (PARTIZAN, "basketball_partizan"),
+        (PARTIZAN_LEGACY, "basketball_partizan"),
         (VIRTUS, "basketball_virtus_belgrade"),
     ]:
         assert source_for_url(url, sources) == source_id
         assert _registered_alternative(url, sources).id == source_id
         assert sources[source_id].source_type in PUBLIC_SOURCE_TYPES
     assert source_for_url("https://www.partizan.basketball/vesti/aktuelno", sources) is None
+    assert source_for_url("https://partizan.basketball/vesti", sources) is None
     assert source_for_url("https://kkcrvenazvezda.rs/calendar", sources) is None
     assert source_for_url("https://www.virtus.it/feed/", sources) is None
 
@@ -69,36 +72,42 @@ def test_article_index_uses_one_publication_day_and_one_canonical_link():
 
 
 @pytest.mark.asyncio
-async def test_partizan_exact_lookup_uses_index_day_and_full_article():
+@pytest.mark.parametrize("url", [PARTIZAN, PARTIZAN_LEGACY])
+async def test_partizan_collects_new_index_and_resolves_old_article_links(url):
     source = sports_sources()["basketball_partizan"]
     day = datetime.now(BELGRADE).date() - timedelta(days=1)
+    published = datetime.combine(day, time(19, 30), BELGRADE).astimezone(UTC)
     index = f"""
-      <div class="news-container"><div class="nc-col item">
-        <div class="content"><h5 class="date">{day:%d.%m.%Y}.</h5></div>
-        <a class="more" href="{PARTIZAN}">Pročitaj više</a>
-      </div></div>
+      <article>
+        <time datetime="{published.isoformat()}">{day:%d.%m.%Y}</time>
+        <h3><a href="/vesti/najava-utakmice-4296">Najava utakmice</a></h3>
+      </article>
     """
     article = f"""
-      <div class="single-news-wrapper"><h1>Najava utakmice</h1>
-        <div class="page-content"><p>{SPORT_TEXT}</p></div>
-      </div>
+      <meta property="article:published_time" content="{published.isoformat()}">
+      <article><h1>Najava utakmice</h1>
+        <div class="payload-richtext"><p>{SPORT_TEXT}</p></div>
+      </article>
     """
     paths = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
-        assert request.url.host == "www.partizan.basketball"
-        return httpx.Response(200, text=article if request.url.path.endswith("/4296") else index)
+        if request.url.path == "/vesti/aktuelno/4296":
+            return httpx.Response(308, headers={
+                "Location": "https://partizan.basketball/vesti/najava-utakmice-4296",
+            })
+        return httpx.Response(200, text=index if request.url.path == "/vesti" else article)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        item = await fetch_public_article(
-            source, "https://partizan.basketball/vesti/aktuelno/4296?lang=sr", client,
-        )
-    assert paths == ["/vesti/aktuelno", "/vesti/aktuelno/4296"]
-    assert item.url == item.external_id == PARTIZAN
+        discovered, = await VenueFeedCollector(source, client).collect()
+        item = await fetch_public_article(source, url + "?lang=sr", client)
+    assert paths[:2] == ["/vesti", "/vesti/najava-utakmice-4296"]
+    assert discovered.url == discovered.external_id == PARTIZAN
+    assert item.url == item.external_id == url
     assert item.title == "Najava utakmice" and item.body == SPORT_TEXT
-    assert item.published_at == datetime.combine(day, time.min, BELGRADE).astimezone(UTC)
-    assert item.published_at_precision == "day"
+    assert item.published_at == discovered.published_at == published
+    assert item.published_at_precision == "instant"
 
 
 @pytest.mark.asyncio
