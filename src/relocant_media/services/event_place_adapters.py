@@ -181,13 +181,20 @@ def _dob_facts(document: EvidenceDocument, soup: BeautifulSoup) -> dict[str, Any
     lead = _text(_tag(article, "header.entry-header > .entry-excerpt"))
     if not heading or _CHANGE.search(heading + " " + lead):
         return None
-    if direct:
-        date = _text(_tag(article, "header.entry-header > p.entry-datetime > b"))
+    schedule_rows = article.select("header.entry-header > p.entry-datetime", limit=2)
+    if len(schedule_rows) > 1:
+        return None
+    schedule = schedule_rows[0] if schedule_rows else None
+    if direct or (schedule is not None and schedule.select_one(":scope > i") is not None):
+        if schedule is None:
+            return None
+        date = _text(_tag(schedule, ":scope > b"))
         start = _start(date)
         if start is None:
             return None
-        room = _text(_tag(article, "header.entry-header > p.entry-datetime > i"))
-        name, basis = heading, "source_dob_concert_header"
+        room = _text(_tag(schedule, ":scope > i"))
+        name = heading
+        basis = "source_dob_concert_header" if direct else "source_dob_announcement_header"
         schedule_url = document.url
     else:
         linked = _linked_card(soup, article, document.url, document)

@@ -8,8 +8,10 @@ import pytest
 from relocant_media.collectors.venue_feed import (
     OutsideArticleScope,
     VenueFeedCollector,
+    _article,
     parse_venue_feed,
 )
+from relocant_media.services.event_eligibility import event_content_reason
 from relocant_media.sources.registry import (
     ExtractionConfig,
     SourceConfig,
@@ -358,6 +360,28 @@ async def test_configured_header_lead_requires_article_not_encoded_feed(
             assert 'Unrelated concert' not in item.body
             assert item.published_at == date
     assert '/event/' in requests
+
+
+@pytest.mark.parametrize("room,expected", [
+    ("<i>DOB//Velika sala</i>", None),
+    ("", "venue_event_date_missing"),
+])
+def test_dob_header_distinguishes_schedule_from_publication_date(room, expected) -> None:
+    source = load_source_file(Path("cities/belgrade/sources/venue_youth_centre.yaml"))
+    now = datetime(2026, 12, 8, 19, 0, tzinfo=UTC)
+    article = f"""
+    <main id="content"><article class="status-publish">
+      <header class="entry-header">
+        <h1>Najava predstave</h1>
+        <p class="entry-datetime"><b>Utorak, 15. decembar 2026. u 19.00</b> {room}</p>
+        <div class="entry-excerpt">Pozorišna predstava u organizaciji scenske trupe.</div>
+      </header>
+      <div class="entry-content">{"Celokupna najava pozorišne predstave. " * 6}</div>
+    </article></main>
+    """
+    item = _article(article, "https://domomladine.org/najava/", source, now)
+    assert event_content_reason(item.title, item.body, now=now) == expected
+    assert item.published_at == now
 
 
 @pytest.mark.asyncio

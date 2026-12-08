@@ -28,6 +28,7 @@ class ExtractionConfig(BaseModel):
     article_index: ArticleIndexConfig | None = None
     article_selectors: tuple[str, ...] = (".entry-content", "article .content", "article")
     article_lead_selectors: tuple[str, ...] = ()
+    article_schedule_selector: str | None = None
     article_scope: ArticleScopeConfig | None = None
     page_text: bool = False  # feed carries only a teaser: fetch the article page
     approved_hosts: tuple[str, ...] = ()
