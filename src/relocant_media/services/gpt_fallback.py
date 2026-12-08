@@ -612,6 +612,8 @@ def obsolete_fallback_response(
             return None
         if data.get("reason") in _SETTLED_REASONS:
             return "already_resolved"
+        if data.get("reason") == "separate_publication_approval_required":
+            return "publication_approval_required"
         return "material_expired" if data.get("reason") in _EXPIRY_REASONS else None
     if data and not _validate(data):
         return None

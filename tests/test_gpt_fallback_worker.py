@@ -28,6 +28,7 @@ from relocant_media.services.editorial import _candidate, _snapshot_member
 from relocant_media.services.editorial_products import build_presentation, present_draft
 from relocant_media.services.gpt_batch_fallback import build_batch_request, build_ranked_request
 from relocant_media.services.material_lifecycle import (
+    _block,
     after_error,
     before_attempt,
     can_retry_snapshot,
@@ -498,6 +499,46 @@ def test_expired_request_checks_scope_and_keeps_a_new_authorized_attempt(
     assert session.scalar(select(SchedulerRun).where(
         SchedulerRun.task_type == "material_lifecycle",
     )) is None
+
+
+@pytest.mark.parametrize("trusted_scope", [False, True])
+def test_late_refusal_keeps_separate_publication_approval(fallback_session, trusted_scope):
+    session, raw, _ = fallback_session
+    request = gpt_fallback.build_request(session, now=NOW)
+    assert request is not None
+    raw_id = raw.id
+    lifecycle_state(session, raw_id, now=NOW)
+    record = session.scalar(select(SchedulerRun).where(
+        SchedulerRun.task_type == "material_lifecycle",
+    ))
+    assert record is not None
+    _block(session, record, None, None, now=NOW, reason="separate_publication_approval_required")
+    session.commit()
+    if not trusted_scope:
+        request = {**request, "scheduler_run_id": 999_999}
+    payload = _parse({
+        "request": request,
+        "result": {
+            "version": 1,
+            "request_sha256": hashlib.sha256(canonical_json(request).encode()).hexdigest(),
+            "packages": [],
+            "rejected": [{
+                "raw_item_id": raw_id, "category": "transport",
+                "rationale": "Самостоятельный городской повод не подтверждён.",
+            }],
+        },
+    })
+
+    result = worker.run_worker(session.get_bind(), payload, now=NOW, send_enabled=True)
+
+    assert result["status"] == ("PRIMARY_OK" if trusted_scope else "PRIMARY_FAILED")
+    expected = {"publication_approval_required": 1} if trusted_scope else {}
+    assert result["obsolete_responses"] == expected
+    assert result["sent_count"] == result["declined"] == 0
+    session.expire_all()
+    assert record.details["reason"] == "separate_publication_approval_required"
+    assert record.details["fallback_attempts"] == 0
+    assert session.get(EditorialRun, raw_id) is None
 
 
 def test_competing_reply_does_not_fail_the_active_fallback_lease(fallback_session, monkeypatch):
