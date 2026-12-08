@@ -1,96 +1,79 @@
-import copy
 import hashlib
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from test_correction_delivery import (
     TOKEN,
+    MemoryStorage,
 )
-from test_correction_delivery import (
-    frozen as correction_frozen,
-)
-from test_correction_delivery import ready_package as correction_ready_package
-from test_correction_delivery import seeded as correction_seeded
+from test_event_place_adapters import gallery_article
+from test_events_export import persist_package, seed
 
-from relocant_media.ai.package import canonical_json, context_sha256, draft_sha256
+from relocant_media.ai.package import canonical_json
 from relocant_media.bot.formatting import editorial_caption
 from relocant_media.domain.map_links import map_event_id
 from relocant_media.ops import correction_delivery as worker
+from relocant_media.ops.actions_runtime import bootstrap_record
 from relocant_media.ops.event_post_correction import (
     EventPostCorrectionPlan,
+    deployed_event,
     prepared_event_edit,
-    reviewed_event,
 )
-from relocant_media.ops.events_export import EventsFeed, ReviewedMapEvent
+from relocant_media.ops.events_export import export_events
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
-from relocant_media.storage.models import EditorialRun, Post, RawItem
+from relocant_media.storage.sqlite_schema import initialize_sqlite
 
-frozen = correction_frozen
-ready_package = correction_ready_package
-seeded = correction_seeded
-NOW = datetime(2026, 11, 18, 10, tzinfo=UTC)
+NOW = datetime(2026, 11, 17, 20, tzinfo=UTC)
 
 
 @pytest.fixture
-def event_edit(frozen, tmp_path, monkeypatch):
-    engine, storage, _, _, _ = frozen
+def event_edit(tmp_path):
+    database = tmp_path / "canonical.sqlite3"
+    initialize_sqlite(database)
+    engine = create_engine(f"sqlite:///{database.as_posix()}")
     with Session(engine) as session:
-        run = session.scalar(select(EditorialRun))
-        post = session.get(Post, run.post_id)
-        raw = session.get(RawItem, run.raw_item_id)
-        payload = copy.deepcopy(run.outcome["_package"])
-        payload["outcome"]["ranking"]["category"] = "events"
-        package = worker.EditorialPackage.model_validate_json(canonical_json(payload))
-        package = package.model_copy(update={"reviews": tuple(
-            review.model_copy(update={"context_sha256": context_sha256(package),
-                                      "draft_sha256": draft_sha256(package.outcome.draft)})
-            for review in package.reviews)})
-        package_sha = worker._digest(package.model_dump(mode="json"))
-        run.outcome = {**run.outcome, "_package": package.model_dump(mode="json"),
-                       "_package_sha256": package_sha}
-        post.category = "events"
+        article, html = gallery_article()
+        raw, run, post, payload = seed(session, doc=article, source_html=html)
+        post.published_at = NOW
+        for review in payload["reviews"]:
+            review["reviewed_at"] = NOW.isoformat()
+        payload["presentation"]["illustration"] = {
+            "illustration_mode": "source_preview", "source_url": raw.url,
+        }
+        persist_package(run, payload)
         session.commit()
         old_text, _ = editorial_caption(
             f"{post.title}\n\n{post.body}\n\nИсточник: {raw.url}")
-        record = {"message_id": post.telegram_message_id, "post_title": post.title,
-            "title": "Концерт · дату нужно уточнить", "source_url": raw.url,
-            "starts_at": "2026-11-25T20:00:00+01:00", "ends_at": None,
-            "venue": {"name": "Клуб", "address": "Белград, 30", "latitude": 44.82,
-                      "longitude": 20.45},
-            "coordinate_source_url": "https://www.openstreetmap.org/node/123",
-            "venue_source_url": "https://example.org/venue",
-            "schedule_source_url": "https://example.org/tickets",
-            "schedule_note": "В СМИ 24 ноября, у организатора 25 ноября. Уточните дату.",
-            "evidence_urls": ["https://example.org/organizer", "https://example.org/tickets"]}
+        feed = export_events(session, observed_at=NOW)
+        card, = feed.events
         plan = {"version": 3, "city": "belgrade", "raw_item_id": raw.id,
-            "message_id": post.telegram_message_id, "old_package_sha256": package_sha,
+            "message_id": post.telegram_message_id,
+            "old_package_sha256": run.outcome["_package_sha256"],
             "old_text_sha256": hashlib.sha256(old_text.encode()).hexdigest(),
-            "title": post.title, "body": "Когда: у организатора 25 ноября. В СМИ 24 ноября.",
-            "source_url": raw.url, "map_event_sha256": worker._digest(record),
-            "evidence": [{"url": url, "text": "25 ноября в 20:00 — Клуб"}
-                         for url in record["evidence_urls"]]}
+            "title": "Выставка в галерее «Старт»", "body": "Когда: 18 ноября, в 19:00.",
+            "source_url": raw.url,
+            "map_event_sha256": worker._digest(card.model_dump(mode="json")),
+            "evidence": [{"url": url, "text": "18 ноября в 19:00"}
+                         for url in (raw.url, card.venue_source_url)]}
         context = worker._digest(plan)
         plan["reviews"] = [{"reviewer_id": role, "role": role, "context_sha256": context,
             "reviewed_at": NOW.isoformat(), "verdict": "approve", "score": 95,
             "flags": [], "live_source_checked": True} for role in ("facts", "utility")]
     data = canonical_json(plan).encode()
     sha = hashlib.sha256(data).hexdigest()
-    database = Path(engine.url.database)
     snapshot = tmp_path / "event-snapshot"
     manifest = create_snapshot(database, snapshot)
-    storage.state["snapshot"] = {**manifest, "drive_file_id": manifest["sha256"]}
-    storage.blobs[manifest["sha256"]] = (snapshot / "editorial.sqlite3").read_bytes()
-    storage.blobs[sha] = data
-    registry = tmp_path / "cities/belgrade/reviewed-map-events.json"
-    registry.parent.mkdir(parents=True)
-    registry.write_text(json.dumps([record]), encoding="utf8")
-    monkeypatch.chdir(tmp_path)
-    return engine, storage, plan, sha, record, old_text, database
+    manifest["created_at"] = NOW.isoformat()
+    manifest["drive_file_id"] = manifest["sha256"]
+    storage = MemoryStorage(bootstrap_record(manifest, now=NOW), {
+        manifest["sha256"]: (snapshot / "editorial.sqlite3").read_bytes(), sha: data,
+    })
+    yield engine, storage, plan, sha, feed, old_text, database
+    engine.dispose()
 
 
 def embed(post_id, visible, source):
@@ -102,30 +85,38 @@ def embed(post_id, visible, source):
             f'<a href="{source}">Источник</a></div></div>')
 
 
-@pytest.mark.parametrize("mutation", [None, "feed", "source", "public", "state", "review"])
+@pytest.mark.parametrize(
+    "mutation", [None, "feed", "changed_card", "source", "public", "state", "review"],
+)
 def test_event_correction_is_audited_and_fail_closed(event_edit, tmp_path, mutation):
-    _, storage, plan, sha, record, old, database = event_edit
+    _, storage, plan, sha, feed, old, database = event_edit
     before = database.read_bytes()
     if mutation == "state":
         storage.change_state = True
-    if mutation == "review":
+    if mutation == "changed_card":
+        card = feed.events[0].model_copy(update={"title": "Изменённая карточка"})
+        feed = feed.model_copy(update={"events": (card,)})
+        plan["map_event_sha256"] = worker._digest(card.model_dump(mode="json"))
+        context = worker._digest({key: value for key, value in plan.items() if key != "reviews"})
+        for review in plan["reviews"]:
+            review["context_sha256"] = context
+    elif mutation == "review":
         plan["reviews"][0]["context_sha256"] = "0" * 64
+    elif mutation == "feed":
+        feed = feed.model_copy(update={"events": ()})
+    if mutation in {"review", "changed_card"}:
         content = canonical_json(plan).encode()
         sha = hashlib.sha256(content).hexdigest()
         storage.blobs[sha] = content
-    card = ReviewedMapEvent.model_validate(record).card(
-        "belgrade", "Europe/Belgrade", NOW, published_at=NOW,
-    )
-    feed = EventsFeed(generated_at=NOW, events=() if mutation == "feed" else (card,))
     sends = []
 
     def respond(request):
         if request.method == "GET":
             if str(request.url).endswith("events.json"):
                 return httpx.Response(200, text=feed.model_dump_json())
-            if request.url.host == "example.org":
+            if str(request.url) in {row["url"] for row in plan["evidence"]}:
                 return httpx.Response(200, text="Изменено" if mutation == "source"
-                                      else "<p>25 ноября в 20:00 — Клуб</p>")
+                                      else "<p>18 ноября в 19:00</p>")
             return httpx.Response(200, text=embed(plan["message_id"],
                 "Иной текст\n\nИсточник" if mutation == "public" else old, plan["source_url"]))
         sends.append(json.loads(request.content))
@@ -152,25 +143,23 @@ def test_event_correction_is_audited_and_fail_closed(event_edit, tmp_path, mutat
     assert database.read_bytes() == before
 
 
-def test_registry_and_original_package_are_bound_to_correction(event_edit):
-    engine, _, value, _, record, _, _ = event_edit
+def test_deployed_card_and_original_package_are_bound_to_correction(event_edit):
+    engine, _, value, _, feed, _, _ = event_edit
     plan = EventPostCorrectionPlan.model_validate_json(canonical_json(value))
-    event = reviewed_event(plan)
-    assert event.card("belgrade", "Europe/Belgrade", NOW).expires_at.isoformat() == (
-        "2026-11-26T00:00:00+01:00")
+    event = deployed_event(plan, feed, NOW)
+    assert event.expires_at.isoformat() == "2026-11-19T00:00:00+01:00"
+    url = f"https://t.me/relocant_media_belgrade_bot?startapp=places_{event.id}"
     with Session(engine) as session:
-        edit = prepared_event_edit(session, plan, event)
-        assert "Уточните" not in edit["payload"]["text"]
+        edit = prepared_event_edit(session, plan, event, url)
+        assert "18 ноября" in edit["payload"]["text"]
         for field in ("old_text_sha256", "old_package_sha256"):
             changed = plan.model_copy(update={field: "0" * 64})
             with pytest.raises(ValueError):
-                prepared_event_edit(session, changed, event)
-    with pytest.raises(ValueError, match="реестром"):
-        reviewed_event(plan.model_copy(update={"evidence": (
+                prepared_event_edit(session, changed, event, url)
+    with pytest.raises(ValueError, match="источниками"):
+        deployed_event(plan.model_copy(update={"evidence": (
             plan.evidence[0].model_copy(update={"url": "https://evil.example/new"}),
             plan.evidence[1],
-        )}))
-    registry = Path("cities/belgrade/reviewed-map-events.json")
-    registry.write_text(json.dumps([{**record, "title": "Подмена"}]), encoding="utf8")
-    with pytest.raises(ValueError, match="записью карты"):
-        reviewed_event(plan)
+        )}), feed, NOW)
+    with pytest.raises(ValueError, match="действующей карточкой"):
+        deployed_event(plan, feed, event.expires_at)

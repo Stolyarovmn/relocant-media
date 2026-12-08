@@ -1,4 +1,4 @@
-"""Проверяемая правка существующей афиши: тот же пост, источник и карта из реестра."""
+"""Проверяемая правка существующей афиши по карточке штатного экспорта."""
 
 from __future__ import annotations
 
@@ -11,14 +11,13 @@ from typing import Any, Literal
 
 import httpx
 from bs4 import BeautifulSoup
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.package import EditorialPackage, canonical_json, context_sha256, draft_sha256
 from relocant_media.bot.api import map_reply_markup
 from relocant_media.bot.formatting import editorial_caption
-from relocant_media.domain.map_links import map_event_url
 from relocant_media.domain.source_locations import is_public_https_url
 from relocant_media.ops.actions_runtime import restored, validate_ready
 from relocant_media.ops.correction_delivery import (
@@ -29,7 +28,8 @@ from relocant_media.ops.correction_delivery import (
     _validate_reviews,
     visible_post,
 )
-from relocant_media.ops.events_export import ReviewedMapEvent, read_events_feed
+from relocant_media.ops.events_export import EventsFeed, PublicEvent, read_events_feed
+from relocant_media.ops.map_backfill import plan_event_buttons
 from relocant_media.ops.ssh_state_client import SSHStateClient
 from relocant_media.services.channel_delivery import APPROVED_CHANNELS_BY_CITY
 from relocant_media.storage.models import EditorialRun, Post, RawItem
@@ -67,25 +67,26 @@ class EventPostCorrectionPlan(BaseModel):
         return self
 
 
-def reviewed_event(plan: EventPostCorrectionPlan) -> ReviewedMapEvent:
-    records = TypeAdapter(tuple[ReviewedMapEvent, ...]).validate_json(
-        Path(f"cities/{plan.city}/reviewed-map-events.json").read_bytes(),
-    )
-    matches = [row for row in records if row.message_id == plan.message_id
-               and _digest(row.model_dump(mode="json", exclude_unset=True))
+def deployed_event(plan: EventPostCorrectionPlan, feed: EventsFeed, now: datetime) -> PublicEvent:
+    post_url = f"https://t.me/eduvbelgrad/{plan.message_id}"
+    matches = [row for row in feed.events if row.post_url == post_url
+               and not row.archived and row.expires_at > now
+               and _digest(row.model_dump(mode="json"))
                == plan.map_event_sha256]
     if len(matches) != 1:
-        raise ValueError("План не совпадает с проверенной записью карты")
+        raise ValueError("План не совпадает с действующей карточкой карты")
     event = matches[0]
+    sources = {event.source_url, event.venue_source_url, event.coordinate_source_url,
+               event.schedule_source_url}
     if event.source_url != plan.source_url or not set(row.url for row in plan.evidence).issubset(
-        event.evidence_urls,
+        sources,
     ):
-        raise ValueError("Доказательства не совпадают с проверенным реестром")
+        raise ValueError("Доказательства не совпадают с источниками карточки")
     return event
 
 
 def prepared_event_edit(
-    session: Session, plan: EventPostCorrectionPlan, event: ReviewedMapEvent,
+    session: Session, plan: EventPostCorrectionPlan, event: PublicEvent, map_url: str,
 ) -> dict[str, Any]:
     row = session.execute(select(Post, EditorialRun, RawItem).join(
         EditorialRun, EditorialRun.post_id == Post.id).join(
@@ -98,7 +99,7 @@ def prepared_event_edit(
     if (post.telegram_message_id != plan.message_id or post.published_at is None
             or post.category not in {"events", "culture"} or post.status != "ready"
             or run.delivery_status != "sent" or run.staging_message_id is not None
-            or "_media_delivery" in run.outcome or post.title != event.post_title
+            or "_media_delivery" in run.outcome or post.title != event.title
             or raw.url != plan.source_url):
         raise ValueError("Квитанция, текст или тип сообщения изменились")
     package = EditorialPackage.model_validate_json(canonical_json(run.outcome.get("_package")))
@@ -130,9 +131,7 @@ def prepared_event_edit(
         "chat_id": APPROVED_CHANNELS_BY_CITY[plan.city], "message_id": plan.message_id,
         "text": visible, "entities": list(entities), "link_preview_options": {
             "url": plan.source_url, "prefer_large_media": True, "show_above_text": True,
-        }, "reply_markup": map_reply_markup(map_event_url(
-            plan.source_url, telegram_app="https://t.me/relocant_media_belgrade_bot", places=True,
-        )),
+        }, "reply_markup": map_reply_markup(map_url),
     }}
 
 
@@ -142,12 +141,8 @@ def execute_event_edit(
 ) -> dict[str, Any]:
     plan = EventPostCorrectionPlan.model_validate_json(content)
     _validate_reviews(plan, now)
-    event = reviewed_event(plan)
-    expected = event.card(plan.city, "Europe/Belgrade", now)
     feed = read_events_feed(_get_html(client, _FEED).encode())
-    matches = sum(row.model_copy(update={"published_at": None}) == expected for row in feed.events)
-    if expected.archived or matches != 1:
-        raise ValueError("Проверенная точка ещё не опубликована в Mini App")
+    event = deployed_event(plan, feed, now)
     for evidence in plan.evidence:
         soup = BeautifulSoup(_get_html(client, evidence.url), "html.parser")
         for tag in soup.select("script, style, noscript"):
@@ -163,7 +158,11 @@ def execute_event_edit(
     try:
         with Session(engine) as session:
             session.execute(text("PRAGMA query_only=ON"))
-            edit = prepared_event_edit(session, plan, event)
+            buttons = plan_event_buttons(
+                session, {plan.message_id: event.group_id or event.id}, feed,
+                "https://t.me/relocant_media_belgrade_bot", observed_at=now,
+            )
+            edit = prepared_event_edit(session, plan, event, buttons[plan.message_id])
     finally:
         engine.dispose()
     payload = edit["payload"]
@@ -201,7 +200,7 @@ def execute_event_edit(
                 and sorted(map(canonical_json, result.get("entities", [])))
                 == sorted(map(canonical_json, payload["entities"]))
                 and result.get("reply_markup") == payload["reply_markup"]):
-            receipt.update(status="corrected", map_event_id=expected.id,
+            receipt.update(status="corrected", map_event_id=event.id,
                            map_url=payload["reply_markup"]["inline_keyboard"][0][0]["url"])
         elif (response.status_code == 400 and current == payload["text"]
               and answer.get("description", "").startswith("Bad Request: message is not modified")):
