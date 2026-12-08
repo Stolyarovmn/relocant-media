@@ -334,10 +334,12 @@ def _article(
         raise ValueError("venue article publication date missing")
     if published > datetime.now(UTC):
         raise ValueError("venue article publication date is in the future")
-    if selector := source.extraction.article_schedule_selector:
-        schedule = soup.select(selector, limit=2)
-        if len(schedule) == 1 and (text := schedule[0].get_text(" ", strip=True)) not in body:
-            body = f"{text}\n\n{body}"
+    if schedule_selector := source.extraction.article_schedule_selector:
+        schedule_elements = soup.select(schedule_selector, limit=2)
+        if len(schedule_elements) == 1:
+            schedule_text = schedule_elements[0].get_text(" ", strip=True)
+            if schedule_text not in body:
+                body = f"{schedule_text}\n\n{body}"
     return RawItem(source.id, url, url, title, body, published, published_at_precision=precision)
 
 
