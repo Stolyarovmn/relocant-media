@@ -84,7 +84,9 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
         map_url = "https://t.me/relocant_media_belgrade_bot?startapp=places_event_0123456789abcdef0123"
         for number, published, category, title, body, outcome in [
             (125, "2026-11-16T22:59:00+00:00", "events", "Выставка", "", {}),
-            (126, "2026-11-16T23:01:00+00:00", "transport", "Перекрытие", "", {}),
+            (126, "2026-11-16T23:01:00+00:00", "transport", "Перекрытие", "", {"_package": {
+                "presentation": {"source_map": {"url": "https://example.org/PRIVATE"}},
+            }}),
             (128, "2026-11-17T10:36:00+00:00", "events",
              "Концерт", "Площадка: городской зал.", {"_rich_delivery": {
                  "map_url": map_url, "state": "sent", "message_ids": [128],
@@ -167,6 +169,12 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
     assert report["standalone_published_count"] == 6
     assert report["published_message_ids"] == [126, 128, 131, 132, 133, 134]
     assert report["map_button_delivery_unconfirmed"] == [126, 132, 133, 134]
+    assert report["map_button_unconfirmed_details"] == [
+        {"message_id": 126, "category": "transport", "reason": "source_map_only_in_package"},
+        {"message_id": 132, "category": "culture", "reason": "receipt_message_mismatch"},
+        {"message_id": 133, "category": "utilities", "reason": "invalid_map_url"},
+        {"message_id": 134, "category": "transport", "reason": "receipt_not_confirmed"},
+    ]
     assert report["map_button_coverage"] == {
         "posts": 5, "confirmed_at_send": 1, "unconfirmed": 4, "confirmed_percent": 20.0,
         "by_category": {

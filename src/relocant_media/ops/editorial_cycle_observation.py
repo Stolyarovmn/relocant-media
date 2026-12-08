@@ -52,13 +52,23 @@ def _safe_durations(value: object, names: tuple[str, ...]) -> dict[str, float]:
     }
 
 
-def _confirmed_map_button(raw: str, message_id: int) -> bool:
-    receipt = json.loads(raw).get("_rich_delivery")
+def _map_button_evidence(outcome: dict[str, Any], message_id: int) -> str:
+    receipt = outcome.get("_rich_delivery")
     if not isinstance(receipt, dict):
-        return False
+        package = outcome.get("_package")
+        presentation = package.get("presentation") if isinstance(package, dict) else None
+        if (isinstance(presentation, dict) and presentation.get("source_map")
+                and not (presentation.get("event_place") or presentation.get("native_map"))):
+            return "source_map_only_in_package"
+        return "receipt_not_recorded"
+    if receipt.get("state") != "sent":
+        return "receipt_not_confirmed"
+    if receipt.get("message_ids") != [message_id]:
+        return "receipt_message_mismatch"
     url = receipt.get("map_url")
-    return (receipt.get("state") == "sent" and receipt.get("message_ids") == [message_id]
-            and isinstance(url, str) and is_map_event_url(url))
+    if url in (None, ""):
+        return "sent_without_map_url"
+    return "confirmed" if isinstance(url, str) and is_map_event_url(url) else "invalid_map_url"
 
 
 def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
@@ -89,21 +99,21 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                  AND julianday(post.published_at) <= julianday(?)
                ORDER BY post.published_at, post.id""", bounds,
         ).fetchall()
-        map_posts: dict[int, tuple[str, bool]] = {}
+        map_posts: dict[int, tuple[str, str]] = {}
         standalone: set[int] = set()
         roundups: dict[int, int] = {}
         messages: dict[int, list[RoundupProof]] = {}
         for message_id, category, raw, title, body, raw_id in rows:
+            outcome = json.loads(raw)
             messages.setdefault(message_id, []).append(
-                RoundupProof(raw_id, title, body, json.loads(raw)),
+                RoundupProof(raw_id, title, body, outcome),
             )
             if category in {"transport", "utilities"} or event_map_review_reason(
                 None, category, title, body, current_delivery=True, city="belgrade",
             ) is not None:
-                _, already_confirmed = map_posts.get(message_id, (category, False))
-                map_posts[message_id] = (
-                    category, already_confirmed or _confirmed_map_button(raw, message_id),
-                )
+                _, previous = map_posts.get(message_id, (category, "receipt_not_recorded"))
+                if previous != "confirmed":
+                    map_posts[message_id] = (category, _map_button_evidence(outcome, message_id))
         unconfirmed_roundups = []
         for message_id, members in messages.items():
             if confirmed_roundup(message_id, members):
@@ -175,13 +185,17 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC LIMIT 30""",
             ((now - timedelta(days=30)).astimezone(UTC).isoformat(),),
         ).fetchall()
-    unconfirmed = [message_id for message_id, (_, confirmed) in map_posts.items() if not confirmed]
+    unconfirmed_details = [
+        {"message_id": message_id, "category": category, "reason": reason}
+        for message_id, (category, reason) in map_posts.items() if reason != "confirmed"
+    ]
+    unconfirmed = [row["message_id"] for row in unconfirmed_details]
     confirmed_count = len(map_posts) - len(unconfirmed)
     by_category: dict[str, dict[str, int]] = {}
-    for category, confirmed in map_posts.values():
+    for category, reason in map_posts.values():
         counts = by_category.setdefault(category, {"posts": 0, "confirmed_at_send": 0})
         counts["posts"] += 1
-        counts["confirmed_at_send"] += int(confirmed)
+        counts["confirmed_at_send"] += int(reason == "confirmed")
     return {
         "local_date": local.date().isoformat(), "timezone": QUIET_ZONE.key,
         "standalone_published_count": len(standalone),
@@ -192,6 +206,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         ],
         "unconfirmed_roundups": unconfirmed_roundups,
         "map_button_delivery_unconfirmed": unconfirmed,
+        "map_button_unconfirmed_details": unconfirmed_details,
         "map_button_coverage": {
             "posts": len(map_posts),
             "confirmed_at_send": confirmed_count,
