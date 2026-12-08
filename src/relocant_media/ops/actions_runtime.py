@@ -827,7 +827,7 @@ def _report_fallback_result(run_dir: Path) -> None:
 
     counters = _counters(report.get("obsolete_responses"), (
         "already_resolved", "attempt_in_progress", "material_expired",
-        "request_expired", "request_superseded",
+        "publication_approval_required", "request_expired", "request_superseded",
     ))
     safe = {key: count for key, count in counters.items() if 1 <= count <= 5}
     if safe:
