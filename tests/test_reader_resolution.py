@@ -182,6 +182,47 @@ def callback(row_id, which, message_id=51, owner=OWNER_ID):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native,fail_send", [(False, False), (True, False), (True, True)])
+async def test_authors_receive_one_update_for_a_real_draft_before_final_result(
+    engine, native, fail_send,
+):
+    sid = accepted_tip(engine, delivery="pending", native=native)
+    with Session(engine) as session:
+        row = session.get(Submission, sid)
+        raw_id = row.payload["raw_item_ids"][0]
+        run = session.get(EditorialRun, raw_id)
+        run.outcome = {"status": "human_review", "reason": "owner_approval_required"}
+        session.commit()
+
+    bot = Bot(fail_send=fail_send)
+    await process_reader_resolutions(engine, bot, enabled=True)
+    assert not bot.sent
+    with Session(engine) as session:
+        run = session.get(EditorialRun, raw_id)
+        run.outcome = {**run.outcome, "draft": {"title": "Готовый заголовок", "body": "Черновик."}}
+        session.commit()
+    result = await process_reader_resolutions(engine, bot, enabled=True)
+    assert result["progress_sent"] == int(not fail_send) and result["sent"] == 0
+    assert result["uncertain"] == int(fail_send)
+    await process_reader_resolutions(engine, bot, enabled=True)
+    assert len(bot.sent) == 1
+    _, message = bot.sent[0]
+    assert "Редакция подготовила материал" in message["text"]
+    assert message["chat_id"] == (NATIVE_CHAT if native else READER_ID)
+    assert message.get("direct_messages_topic_id") == (17 if native else None)
+    assert message["protect_content"] is True
+    assert "Черновик" not in message["text"]
+
+    with Session(engine) as session:
+        session.get(EditorialRun, raw_id).delivery_status = "sent"
+        session.commit()
+    bot.fail_send = False
+    result = await process_reader_resolutions(engine, bot, enabled=True)
+    assert result["sent"] == 1 and result["unresolved"] == 0
+    assert len(bot.sent) == 2 and "https://t.me/eduvbelgrad/90" in bot.sent[-1][1]["text"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delivery,reason,final,expected", [
     ("sent", "event_place_requires_verification", "sent", 1),
     ("sending", "event_place_requires_verification", "sent", 0),

@@ -53,6 +53,8 @@ _EXPIRED = (
     "а срок актуальности истёк. Если появились новые сведения, пришлите новое обращение."
 )
 _NOT_PUBLISHED = "Редакция рассмотрела новость и решила не публиковать её."
+_AWAITING_REVIEW = "Новость ждёт редакционной проверки."
+_DRAFT_PROGRESS = "Редакция подготовила материал и проверяет его. Решение сообщим здесь."
 _NO_PUBLIC_CONFIRMATION = (
     "За время проверки мы не нашли достаточного публичного подтверждения, поэтому новость "
     "по этому обращению не вышла. Если появится объявление организатора или другие "
@@ -229,8 +231,20 @@ def _news_state(session: Session, row: Submission, now: datetime) -> str | None:
 
     if any(run.delivery_status in {"sending", "uncertain", "sent"} for run in runs):
         return "Проверьте квитанцию публикации перед ответом автору."
+    has_draft_in_review = any(
+        run.outcome.get("status") == "human_review"
+        and isinstance(draft := run.outcome.get("draft"), dict)
+        and all(isinstance(draft.get(field), str) and draft[field].strip()
+                for field in ("title", "body"))
+        for run in direct_runs
+    )
+    progress = _resolution(row).get("review_progress", {})
+    if has_draft_in_review and not progress:
+        _set_resolution(row, review_progress={"status": "pending"})
+    elif not has_draft_in_review and progress.get("status") == "pending":
+        _set_resolution(row, review_progress={})
     if any(run.outcome.get("status") == "human_review" for run in runs):
-        return "Новость ждёт редакционной проверки."
+        return _AWAITING_REVIEW
     if not runs and _primary_review_available(row):
         return ("Первоисточник найден, редакционный разбор ещё не завершён. "
                 "После устранения сбоя можно повторить разбор этой же версии.")
@@ -446,6 +460,26 @@ async def _send_receipted(
     return str(record["status"])
 
 
+async def _send_reader_reply(
+    session: Session, row: Submission, bot: TelegramBotAPI, key: str, text: str,
+) -> str:
+    try:
+        destination = await reader_destination(bot, row)
+    except (httpx.HTTPError, TelegramAPIError):
+        return "destination_unavailable"
+    if destination is None:
+        _set_resolution(row, **{key: {**_resolution(row)[key], "status": "blocked"}})
+        session.commit()
+        return "blocked"
+    return await _send_receipted(session, row, bot, key, {
+        **destination,
+        "text": f"Обращение №{submission_reference(row)}\n\n{text}",
+        "protect_content": True,
+        "allow_paid_broadcast": False,
+        "link_preview_options": {"is_disabled": True},
+    })
+
+
 def _owner_card(row: Submission, reason: str, owner_chat_id: int) -> dict[str, Any]:
     text = str(row.payload.get("text", "")).strip()
     excerpt = text[:1300] + ("…" if len(text) > 1300 else "")
@@ -649,7 +683,7 @@ async def process_reader_resolutions(
 ) -> dict[str, Any]:
     stats: dict[str, Any] = dict(
         changed=0, closed=0, sent=0, owner_sent=0, media_sent=0, uncertain=0,
-        blocked=0, unresolved=0, destination_unavailable=0, response_seconds=[],
+        progress_sent=0, blocked=0, unresolved=0, destination_unavailable=0, response_seconds=[],
     )
     if not enabled:
         return {"status": "disabled", **stats}
@@ -718,30 +752,15 @@ async def process_reader_resolutions(
                     session.commit()
                     stats["closed"] += 1
                     stats["changed"] += 1
-                try:
-                    destination = await reader_destination(bot, row)
-                except (httpx.HTTPError, TelegramAPIError):
-                    stats["destination_unavailable"] += 1
+                outcome = await _send_reader_reply(
+                    session, row, bot, "final", state["final"]["text"],
+                )
+                stats[outcome] += 1
+                if outcome == "destination_unavailable":
                     continue
-                if destination is None:
-                    _set_resolution(row, final={**state["final"], "status": "blocked"})
-                    session.commit()
-                    stats["blocked"] += 1
-                else:
-                    params = {
-                        **destination,
-                        "text": (
-                            f"Обращение №{submission_reference(row)}\n\n{state['final']['text']}"
-                        ),
-                        "protect_content": True,
-                        "allow_paid_broadcast": False,
-                        "link_preview_options": {"is_disabled": True},
-                    }
-                    outcome = await _send_receipted(session, row, bot, "final", params)
-                    stats[outcome] += 1
-                    delay = _resolution(row)["final"].get("accepted_wait_seconds")
-                    if outcome == "sent" and delay is not None:
-                        stats["response_seconds"].append(delay)
+                delay = _resolution(row)["final"].get("accepted_wait_seconds")
+                if outcome == "sent" and delay is not None:
+                    stats["response_seconds"].append(delay)
                 stats["changed"] += 1
             elif (
                 (reason or row.kind in _OWNER_KINDS)
@@ -762,6 +781,13 @@ async def process_reader_resolutions(
                 if refresh_outcome is not None:
                     stats["uncertain"] += int(refresh_outcome == "uncertain")
                     stats["changed"] += 1
+            if (reason == _AWAITING_REVIEW and stats["changed"] < limit
+                    and _resolution(row).get("review_progress", {}).get("status") == "pending"):
+                outcome = await _send_reader_reply(
+                    session, row, bot, "review_progress", _DRAFT_PROGRESS,
+                )
+                stats["progress_sent" if outcome == "sent" else outcome] += 1
+                stats["changed"] += int(outcome != "destination_unavailable")
             if state.get("media_requested") and _owner_enabled(owner_user_id, owner_chat_id):
                 assert owner_chat_id is not None
                 sent, uncertain = await _owner_media(session, row, bot, owner_chat_id=owner_chat_id)
@@ -783,6 +809,10 @@ async def process_reader_resolutions(
             resolution[key]["status"].as_string().in_(("sending", "blocked", "uncertain"))
             for key in ("final", "owner_notice", "owner_update")
         ]
+        uncertain_delivery.append(and_(
+            Submission.status != "closed",
+            resolution["review_progress"]["status"].as_string().in_(("sending", "uncertain")),
+        ))
         unresolved = select(func.count()).select_from(Submission).where(
             Submission.payload["reader_intake"].as_boolean().is_(True),
             Submission.payload["city"].as_string() == "belgrade",
