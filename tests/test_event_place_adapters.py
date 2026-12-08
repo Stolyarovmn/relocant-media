@@ -153,6 +153,26 @@ def test_interview_uses_linked_card_and_not_interview_publication():
     assert facts["schedule_source_url"] == _CONCERT
 
 
+def test_dated_official_post_uses_its_own_schedule_and_known_hall():
+    url = _DOB + "/pozorisna-predstava/"
+    announcement = _concert(
+        "Utorak, 15. decembar 2026. u 19.00", "DOB//Velika sala", "Predstava",
+    ).replace("type-concert", "type-post")
+    facts = _adapt(_source(url), _page(url, announcement, _slide()))
+    assert facts and facts["starts_at"] == "2026-12-15T19:00:00"
+    assert facts["venue"]["name"] == "Dom omladine Beograda · Velika sala"
+    assert facts["schedule_source_url"] == url
+    assert facts["time_basis"] == "source_dob_announcement_header"
+
+    for invalid in (
+        announcement.replace("15. decembar", "16. decembar"),
+        announcement.replace("DOB//Velika sala", "Druga pozornica"),
+        announcement.replace("Predstava", "Otkazana predstava"),
+        announcement.replace("</p>", '</p><p class="entry-datetime">19.30</p>'),
+    ):
+        assert _adapt(_source(url), _page(url, invalid, _slide())) is None
+
+
 @pytest.mark.parametrize("slides", [
     "",
     _slide(url="/koncerti/drugi/"),

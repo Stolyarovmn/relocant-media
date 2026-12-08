@@ -336,6 +336,7 @@ def _backfill_claimed(
         return claimed == starts_at.replace(tzinfo=None)
     dob = document.source_id == "venue_youth_centre" and place.get("time_basis") in {
         "source_dob_concert_header",
+        "source_dob_announcement_header",
         "source_dob_linked_concert",
     }
     venue_matches = " ".join(place["venue"]["name"].casefold().split()) in text
