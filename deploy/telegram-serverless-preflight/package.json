@@ -1,0 +1,6 @@
+{
+  "name": "relocant-telegram-serverless-preflight",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test test/*.test.js" }
+}

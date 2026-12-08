@@ -13,6 +13,7 @@ build/
 *.egg-info/
 .DS_Store
 .vercel/
+.tgcloud/
 .env.local
 .env.*.local
 node_modules/
