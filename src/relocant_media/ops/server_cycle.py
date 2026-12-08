@@ -2064,6 +2064,8 @@ def main() -> None:
             preselect=None if args.submissions_only else preselect,
             locality_aliases=profile.geography.city_aliases,
             local_place_aliases=local_places,
+            local_sports_club_aliases=profile.geography.local_sports_club_aliases,
+            freshness_timezone=None if args.submissions_only else profile.timezone,
             refresh_until=True, newest_first=True, allow_partial_ingest=True,
             priority_items=private_priorities,
             recent_source_counts=source_load,

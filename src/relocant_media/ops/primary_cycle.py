@@ -88,6 +88,8 @@ def run_cycle(
     submissions_only: bool = False,
     locality_aliases: tuple[str, ...] = (),
     local_place_aliases: tuple[str, ...] = (),
+    local_sports_club_aliases: tuple[str, ...] = (),
+    freshness_timezone: str | None = None,
     preselect: Callable[[list[dict[str, Any]], int],
                         tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
     defer_failed_batch: bool = False,
@@ -165,7 +167,11 @@ def run_cycle(
                     recent_source_counts=recent_source_counts() if recent_source_counts else None,
                     locality_aliases=locality_aliases,
                     local_place_aliases=local_place_aliases,
+                    local_sports_club_aliases=local_sports_club_aliases,
+                    freshness_timezone=freshness_timezone,
                     source_priorities=candidate_priorities() if candidate_priorities else None)
+            if discarded := manifest.get("freshness_discarded"):
+                heartbeat["queue_freshness_discarded"] = discarded
             gpt_waiting = False
             gpt_candidate_ids: list[int] = []
             if preselect is not None:
@@ -298,7 +304,8 @@ def run_cycle(
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]), limit=1,
                     allowed_raw_ids=allowed_items() if allowed_items else None,
-                    excluded_raw_ids=lifecycle_excluded)
+                    excluded_raw_ids=lifecycle_excluded, priority_raw_ids=priority_ids,
+                    freshness_timezone=freshness_timezone)
                 revision_count = session.scalar(select(func.count()).select_from(
                     SourceRevision).join(RawItem).join(Source).where(Source.city == city))
             additional_remaining = (len(remaining_due) if lifecycle_due else

@@ -282,10 +282,19 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         waiting_for_gpt = isinstance(batch, dict) and batch.get("status") == "gpt_waiting"
         stage_seconds = _safe_durations(details.get("stage_seconds"), _PRIMARY_STAGES)
         collection_seconds = _safe_durations(details.get("collection_seconds"), COLLECTION_GROUPS)
+        discarded = details.get("queue_freshness_discarded")
+        freshness_counts = {
+            reason: discarded[reason] for reason in (
+                "publication_older_than_seven_days", "publication_outside_news_window",
+                "disruption_already_resolved", "event_expired",
+            ) if isinstance(discarded, dict) and type(discarded.get(reason)) is int
+            and 0 < discarded[reason] <= 1_000_000
+        }
         return {"scheduler_run_id": cycle_id, "status": _token(status),
                 "gpt_batch_waiting": waiting_for_gpt,
                 **({"stage_seconds": stage_seconds} if stage_seconds else {}),
                 **({"collection_seconds": collection_seconds} if collection_seconds else {}),
+                **({"queue_freshness_discarded": freshness_counts} if freshness_counts else {}),
                 "materials": materials, "errors": [
                     {"raw_item_id": error["raw_item_id"], "type": _token(error.get("error_type")),
                      "site": _token(error.get("error_site"))}

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.domain.audience import local_reader_interest, local_road_closure
 from relocant_media.domain.dedup import EventCandidate, cluster_events, event_key
-from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE
+from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE, evidence_freshness
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.services.editorial import _reviewed_event_item
 from relocant_media.storage.models import EditorialRun, RawItem, Source
@@ -68,6 +69,8 @@ def select_candidates(
     excluded_raw_ids: set[int] | None = None,
     locality_aliases: tuple[str, ...] = (),
     local_place_aliases: tuple[str, ...] = (),
+    local_sports_club_aliases: tuple[str, ...] = (),
+    freshness_timezone: str | None = None,
 ) -> dict[str, Any]:
     """Only SELECT; the caller supplies a consistent read-only transaction."""
     if not city.strip() or not 1 <= limit <= 50:
@@ -97,10 +100,22 @@ def select_candidates(
         )),
     ))
     queried = session.execute(eligible.order_by(RawItem.published_at, RawItem.id)).all()
+    priority_ids = priority_raw_ids or set()
     window_matches: dict[int, str] = {}
+    freshness_discarded: Counter[str] = Counter()
     retained = []
     for item, source in queried:
         assert item.published_at is not None
+        if (freshness_timezone is not None and source.ownership in {"official", "media"}
+                and source.source_type != GUIDE_SOURCE_TYPE and item.id not in priority_ids):
+            freshness = evidence_freshness(
+                item.title, item.body, item.published_at, until,
+                precision=item.published_at_precision, source_type=source.source_type,
+                verified_at=None, timezone_name=freshness_timezone,
+            )
+            if freshness.action == "discard":
+                freshness_discarded[freshness.reason] += 1
+                continue
         if item.published_at_precision == "day":
             lower, upper = publication_interval(item.published_at, "day")
             if lower < until and upper > since:
@@ -169,15 +184,16 @@ def select_candidates(
             # Direct transport disruptions retain precedence over leisure mentions.
             disruption = re.search(r"obustav|izmen.*saobra|preusmer|затвор|обустав|измен.*саобра",
                                    item.title.casefold())
-            private_priority = any(member.raw_item_id in (priority_raw_ids or set())
-                                   for member in group)
+            private_priority = any(member.raw_item_id in priority_ids for member in group)
             guide = source.source_type == GUIDE_SOURCE_TYPE
             lead = item.title + "\n" + item.body[:500]
             media = source.source_type == "news_media"
             local = bool(locality and locality.search(lead))
-            local_practical = bool(media and local and (
-                practical.search(lead)
-                or local_reader_interest(item.title, item.body, locality_names)))
+            local_practical = bool(media and (
+                (local and practical.search(lead)) or local_reader_interest(
+                    item.title, item.body, locality_names,
+                    local_sports_club_aliases=local_sports_club_aliases,
+                )))
             media_closure = item.id in local_closure_ids
             # Национальный поток не получает транспортный приоритет только из-за
             # слова «отмена» о чужом городе. Локальная практическая новость СМИ
@@ -255,6 +271,7 @@ def select_candidates(
         "candidate_count": len(candidates),
         "eligible_count": len(clusters),
         "truncated": len(clusters) > limit,
+        **({"freshness_discarded": dict(freshness_discarded)} if freshness_discarded else {}),
         "candidates": candidates,
         "deduplication": (
             "canonical URL + normalized content SHA256; cross-source title similarity "

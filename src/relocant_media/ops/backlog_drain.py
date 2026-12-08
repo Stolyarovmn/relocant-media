@@ -509,6 +509,8 @@ def process_existing(
                 preselect=preselect, refresh_until=True, newest_first=True,
                 locality_aliases=profile.geography.city_aliases,
                 local_place_aliases=load_queue_place_aliases(CITY),
+                local_sports_club_aliases=profile.geography.local_sports_club_aliases,
+                freshness_timezone=profile.timezone,
                 recent_source_counts=source_load, candidate_priorities=lambda: queue_priorities(
                     {}, media_sources()), deferred_items=deferred, continue_on_error=True,
                 defer_failed_batch=False)

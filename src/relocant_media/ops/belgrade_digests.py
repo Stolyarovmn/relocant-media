@@ -307,6 +307,20 @@ def _short(value: str) -> str:
     return _clip_text(value, 230)
 
 
+def _complete_text(value: str, limit: int, *, words: int | None = None) -> str:
+    text = " ".join(value.split())
+    if len(text) <= limit and (words is None or len(text.split()) <= words):
+        return text
+    result = ""
+    for match in re.finditer(r'[.!?]+[»”")]*\s+(?=[«„"А-ЯЁA-Z0-9])', text):
+        prefix = text[:match.end()].rstrip()
+        if len(prefix) > limit or words is not None and len(prefix.split()) > words:
+            break
+        if not re.search(r"\b(?:г|д|ул|им|ст|п|пл|просп|т\.\s?[едп])\.$", prefix, re.I):
+            result = prefix
+    return result
+
+
 def _recap_text(value: str) -> str:
     return " ".join(_EMOJI.sub("", strip_draft_tags(value)).split())
 
@@ -399,7 +413,8 @@ def _road_text(notice: Incident, segments: Sequence[Segment]) -> str:
         return ""
     period = (_day(notice.starts_on) if notice.starts_on == notice.ends_on else
               f"с {_day(notice.starts_on)} по {_day(notice.ends_on, year=notice.starts_on.year)}")
-    return f"{_short(scope)}. Период работ — {period}."
+    timing = f"Период работ — {period}."
+    return f"{scope}. {timing}" if len(scope) <= 230 else timing
 
 
 def _outage_period(start: datetime, end: datetime, now: datetime) -> str:
@@ -618,9 +633,9 @@ def evening_entries(session: Session, now: datetime) -> list[Entry]:
                 if directions <= covered:
                     continue
                 covered.update(directions)
-        lead = _recap_text(published.body.partition("\n\n")[0])
-        if (len(lead) > 240 or len(lead.split()) > 36 or published.body.lstrip().startswith("#")
-                or "https://" in lead or lead.casefold().rstrip(".") == title.casefold()):
+        lead = _complete_text(_recap_text(published.body.partition("\n\n")[0]), 240, words=36)
+        if (published.body.lstrip().startswith("#") or "https://" in lead
+                or lead.casefold().rstrip(".") == title.casefold()):
             lead = ""
         entry = Entry(title, lead, f"{_CHANNEL}/{post.telegram_message_id}", "Подробнее",
                       source_url=source_url)
@@ -779,7 +794,7 @@ async def _confirm_reminder(client: httpx.AsyncClient, entry: Entry) -> Entry | 
             return None
     else:
         return None
-    return replace(entry, text=_short(text), address_rows=address_rows,
+    return replace(entry, text=_complete_text(text, 230), address_rows=address_rows,
                    evidence_sha=_evidence_sha(document),
                    map_id=entry.map_id if same else "", reminder=True)
 
@@ -947,8 +962,7 @@ def _with_cover(
         return replace(digest, html=digest.html + suffix), photo
 
     compact = [
-        replace(entry, text="" if entry.link_text == "Подробнее"
-                and entry.label not in _LABELS.values() else _clip_text(entry.text, 125))
+        replace(entry, text=_complete_text(entry.text, 125))
         for entry in entries[:4]
     ]
     utility = {_LABELS["water"], _LABELS["power"]}

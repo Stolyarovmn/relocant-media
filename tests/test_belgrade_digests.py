@@ -444,6 +444,15 @@ def test_water_segments_in_one_district_keep_independent_schedules():
     )
 
 
+def test_digest_keeps_complete_sentences_and_does_not_stop_at_address_abbreviations():
+    first = "Автобусы объезжают участок по ул. Козачской."
+    text = f"{first} С {('запланированными ' * 20).strip()} работами схема изменена."
+    assert belgrade_digests._complete_text(text, 100) == first
+    assert belgrade_digests._complete_text(text, 100, words=4) == ""
+    long_sentence = f"По ул. {('Козачской ' * 20).strip()} идёт объезд."
+    assert belgrade_digests._complete_text(long_sentence, 90) == ""
+
+
 def test_long_address_quote_is_bounded_by_telegram_text_limit():
     slot = due_slot(datetime(2026, 11, 14, 6, 30, tzinfo=UTC))
     assert slot is not None
