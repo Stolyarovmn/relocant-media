@@ -125,8 +125,9 @@ def plan(
 
 def plan_event_buttons(
     session: Session, targets: Mapping[int, str], feed: EventsFeed, telegram_app: str,
+    *, observed_at: datetime | None = None,
 ) -> dict[int, str]:
-    snapshot = export_events(session, observed_at=datetime.now(UTC))
+    snapshot = export_events(session, observed_at=observed_at or datetime.now(UTC))
     reviewed = {event.id: event for event in snapshot.events}
     published = {event.id: event for event in feed.events}
     buttons = {}

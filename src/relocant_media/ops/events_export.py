@@ -36,7 +36,6 @@ from relocant_media.ai.package import (
 )
 from relocant_media.ai.pipeline import _citations_are_grounded
 from relocant_media.domain.city_profile import load_city_profile
-from relocant_media.domain.dedup import canonicalize_url
 from relocant_media.domain.map_links import MAP_ARCHIVE_AGE, map_event_id, map_occurrence_id
 from relocant_media.domain.source_locations import is_public_https_url
 from relocant_media.ops.newsroom_export import public_article_url
@@ -53,7 +52,6 @@ MAX_EVENTS = 1000
 MAX_FEED_BYTES = 2_000_000
 MAX_EVENT_COURSES = 4
 MAX_COURSE_POINTS = 4096
-REVIEWED_MAP_EVENT_ARCHIVE_AGE = timedelta(days=7)
 # Другой город включается явно, вместе с проверенным публичным каналом.
 PUBLIC_CHANNELS = {"belgrade": "eduvbelgrad"}
 Label = Annotated[str, Field(min_length=1, max_length=500)]
@@ -170,70 +168,6 @@ class PublicEvent(PublicModel):
         ):
             raise ValueError("unknown end requires the next local midnight cutoff")
         return self
-
-
-class ReviewedMapEvent(PublicModel):
-    message_id: int = Field(gt=0)
-    post_title: Label
-    title: Label
-    source_url: str
-    starts_at: AwareDatetime
-    ends_at: AwareDatetime | None = None
-    venue: Venue
-    coordinate_source_url: str
-    venue_source_url: str
-    schedule_source_url: str
-    visitor_hours: Label | None = None
-    schedule_note: Label | None = None
-    evidence_urls: tuple[str, ...] = ()
-    # Проверенная трасса или маршрут события (забег, шествие) из первоисточника.
-    courses: Courses = ()
-    # Площадка или сеанс одного события из одного поста; см. docs/EVENT_MAP_COMPLETENESS.md.
-    occurrence_key: str | None = Field(default=None, pattern=r"^[a-z0-9_-]{1,100}$")
-
-    def card(
-        self, city: str, timezone: str, now: datetime, *, published_at: datetime | None = None,
-    ) -> PublicEvent:
-        if not 44.2 <= self.venue.latitude <= 45.2 or not 19.8 <= self.venue.longitude <= 21.1:
-            raise ValueError("reviewed venue outside the supported Belgrade map")
-        expires = self.ends_at or datetime.combine(
-            self.starts_at.astimezone(ZoneInfo(timezone)).date() + timedelta(days=1),
-            time.min, ZoneInfo(timezone),
-        )
-        return PublicEvent(
-            **self.model_dump(exclude={"message_id", "post_title", "evidence_urls"}),
-            id=(map_occurrence_id(self.source_url, self.occurrence_key)
-                if self.occurrence_key else map_event_id(self.source_url)),
-            group_id=map_event_id(self.source_url) if self.occurrence_key else None,
-            post_url=f"https://t.me/{PUBLIC_CHANNELS[city]}/{self.message_id}",
-            published_at=published_at,
-            expires_at=expires, timezone=timezone, archived=expires <= now,
-        )
-
-
-def validate_reviewed_groups(records: tuple[ReviewedMapEvent, ...]) -> None:
-    """Точки одного события связываются только внутри одного поста и одного первоисточника."""
-    by_post: dict[int, list[ReviewedMapEvent]] = {}
-    owner: dict[str, int] = {}
-    for record in records:
-        by_post.setdefault(record.message_id, []).append(record)
-        # ID карточки и группы строятся из канонического источника: один источник — один пост.
-        source = canonicalize_url(record.source_url)
-        if owner.setdefault(source, record.message_id) != record.message_id:
-            raise ValueError(f"source {source} is bound to posts {owner[source]} "
-                             f"and {record.message_id}")
-    for message_id, group in by_post.items():
-        keys = [record.occurrence_key for record in group]
-        if len(group) == 1:
-            if keys[0] is not None:
-                raise ValueError(f"post {message_id}: occurrence_key needs a second point")
-            continue
-        if (None in keys or len(set(keys)) != len(keys)
-                or len({(r.source_url, r.post_title) for r in group}) != 1):
-            raise ValueError(
-                f"post {message_id}: group needs one source, one post title and unique keys")
-        if len({(r.venue.latitude, r.venue.longitude, r.starts_at) for r in group}) != len(group):
-            raise ValueError(f"post {message_id}: duplicate place and time in one group")
 
 
 class SponsoredPlace(PublicModel):
@@ -477,35 +411,6 @@ def _sponsored_places(
     return tuple(result.values())
 
 
-def _reviewed_events(
-    session: Session, city: str, timezone: str, now: datetime,
-) -> dict[str, PublicEvent]:
-    registry = Path(f"cities/{city}/reviewed-map-events.json")
-    if not registry.is_file():
-        return {}
-    records = TypeAdapter(tuple[ReviewedMapEvent, ...]).validate_json(registry.read_bytes())
-    validate_reviewed_groups(records)
-    events = {}
-    for record in records:
-        published_at = session.scalar(
-            select(Post.published_at)
-            .join(EditorialRun, EditorialRun.post_id == Post.id)
-            .join(RawItem, RawItem.id == EditorialRun.raw_item_id)
-            .where(
-                Post.city == city, Post.title == record.post_title,
-                Post.telegram_message_id == record.message_id, Post.published_at <= now,
-                or_(RawItem.url == record.source_url,
-                    RawItem.canonical_url == canonicalize_url(record.source_url)),
-                EditorialRun.delivery_status == "sent",
-            )
-            .limit(1)
-        )
-        if published_at is not None:
-            card = record.card(city, timezone, now, published_at=published_at)
-            events[card.id] = card
-    return events
-
-
 def export_events(session: Session, *, observed_at: datetime, city: str = "belgrade") -> EventsFeed:
     if observed_at.tzinfo is None or city not in PUBLIC_CHANNELS:
         raise ValueError("explicit city channel and aware snapshot time required")
@@ -536,16 +441,11 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
         .order_by(Post.published_at.desc(), Post.id.desc())
         .limit(MAX_EVENTS * 2)
     )
-    reviewed = _reviewed_events(session, city, profile.timezone, observed_at)
-    reviewed_posts = {event.post_url for event in reviewed.values()}
-    reviewed_cutoff = observed_utc - REVIEWED_MAP_EVENT_ARCHIVE_AGE
-    events = {key: event for key, event in reviewed.items() if event.expires_at >= reviewed_cutoff}
+    events: dict[str, PublicEvent] = {}
     for item, run, post in rows:
         if len(events) >= MAX_EVENTS:
             break
         post_url = f"https://t.me/{PUBLIC_CHANNELS[city]}/{post.telegram_message_id}"
-        if post_url in reviewed_posts:
-            continue
         try:
             package = _reviewed_package(session, run, post, item)
             if package is None:

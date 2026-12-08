@@ -172,6 +172,22 @@ def test_feed_only_exposes_allowlisted_published_fields_and_keeps_archive_id(ses
     assert not session.dirty and not session.new and not session.deleted
 
 
+def test_new_event_card_and_button_link_to_the_same_published_event(session):
+    item, _, post, _ = seed(session)
+    post.telegram_message_id = 642
+    session.commit()
+    feed = export_events(session, observed_at=NOW)
+    event, = feed.events
+    app = "https://t.me/relocant_media_belgrade_bot"
+    assert event.id == map_event_id(item.url)
+    assert event.post_url == "https://t.me/eduvbelgrad/642"
+    assert plan_event_buttons(session, {642: event.id}, feed, app, observed_at=NOW) == {
+        642: f"{app}?startapp=places_{event.id}",
+    }
+    with pytest.raises(ValueError, match="confirmed afisha card"):
+        plan_event_buttons(session, {643: event.id}, feed, app, observed_at=NOW)
+
+
 def test_feed_exports_both_attested_courses_and_ignores_changed_geometry(session, monkeypatch):
     _, run, _, payload = seed(session)
     presentation = payload["presentation"]
@@ -219,64 +235,6 @@ def test_feed_rejects_invalid_course_geometry(session, coordinates):
     payload["events"][0]["courses"] = [{"name": "10 км", "coordinates": coordinates}]
     with pytest.raises(ValidationError):
         read_events_feed(json.dumps(payload).encode())
-
-
-def test_reviewed_event_matches_a_sent_post_even_when_the_article_is_media(session):
-    registry = Path("cities/belgrade/reviewed-map-events.json")
-    record = json.loads(registry.read_text(encoding="utf-8"))[0]
-    item, run, post, _ = seed(session)
-    session.get(Source, item.source_id).ownership = "media"
-    item.url = record["source_url"]
-    post.title = record["post_title"]
-    post.telegram_message_id = record["message_id"]
-    checked = NOW + timedelta(days=3)
-    run.delivery_status = "pending"
-    assert export_events(session, observed_at=checked).events == ()
-    run.delivery_status = "sent"
-    post.title = "Другая публикация"
-    assert export_events(session, observed_at=checked).events == ()
-    post.title = record["post_title"]
-    feed = export_events(session, observed_at=checked)
-    event, = feed.events
-    assert event.id == map_event_id(record["source_url"])
-    assert event.post_url == "https://t.me/eduvbelgrad/121"
-    assert event.published_at == post.published_at
-    assert event.visitor_hours == "Ежедневно 12:00–20:00"
-    limit = event.expires_at + timedelta(days=7)
-    assert not event.archived and export_events(session, observed_at=limit).events[0].archived
-    assert export_events(session, observed_at=limit + timedelta(seconds=1)).events == ()
-
-
-@pytest.mark.parametrize("message_id", [100, 104, 141])
-def test_former_one_off_adapters_are_served_from_reviewed_registry(
-    session, monkeypatch, message_id,
-):
-    # Карточки, раньше зашитые в код под одну новость, живут в общем реестре (#396).
-    registry = Path("cities/belgrade/reviewed-map-events.json")
-    record = next(row for row in json.loads(registry.read_text(encoding="utf-8"))
-                  if row["message_id"] == message_id)
-    item, _, post, _ = seed(session)
-    session.delete(session.get(RawItemMediaSnapshot, item.id))
-    item.url = record["source_url"]
-    post.title = record["post_title"]
-    post.telegram_message_id = message_id
-    session.commit()
-    observed = datetime(2026, 11, 13, 12, tzinfo=UTC) + timedelta(days=10)
-    feed = export_events(session, observed_at=observed)
-    event, = feed.events
-    assert event.post_url == f"https://t.me/eduvbelgrad/{message_id}"
-    assert event.starts_at.isoformat() == record["starts_at"]
-    assert event.schedule_source_url == record["schedule_source_url"]
-    assert len(event.courses) == len(record.get("courses", ()))
-    if message_id == 104:
-        monkeypatch.setattr(
-            "relocant_media.ops.map_backfill.export_events",
-            lambda session, observed_at: export_events(session, observed_at=observed),
-        )
-        app = "https://t.me/relocant_media_belgrade_bot"
-        assert plan_event_buttons(session, {104: event.id}, feed, app) == {
-            104: f"{app}?startapp=places_{event.id}",
-        }
 
 
 def test_published_gallery_backfill_requires_reviewed_time_and_saved_exact_article(session):
@@ -478,95 +436,3 @@ def test_cafe_appears_only_inside_approved_paid_map_campaign():
     assert cards[0].post_url == "https://t.me/eduvbelgrad/112"
     end = datetime.fromisoformat(row["ends_at"])
     assert not _sponsored_places({"advertisements": [row]}, "belgrade", zone, end)
-
-
-def _group_record(key: str, latitude: float, start: str) -> dict:
-    return {
-        "message_id": 300, "post_title": "Фестиваль на двух площадках",
-        "title": "Фестиваль", "source_url": "https://example.org/festival",
-        "starts_at": start, "venue": {"name": f"Площадка {key}", "address": "Beograd",
-                                      "latitude": latitude, "longitude": 20.45},
-        "coordinate_source_url": "https://example.org/map",
-        "venue_source_url": "https://example.org/venue",
-        "schedule_source_url": "https://example.org/festival",
-        "occurrence_key": key,
-    }
-
-
-def test_reviewed_points_of_one_post_are_linked_as_one_event():
-    from relocant_media.ops.events_export import ReviewedMapEvent, validate_reviewed_groups
-
-    records = tuple(ReviewedMapEvent.model_validate(_group_record(*row)) for row in (
-        ("a-20261202", 44.80, "2026-12-02T20:00:00+01:00"),
-        ("b-20261203", 44.81, "2026-12-03T20:00:00+01:00"),
-    ))
-    validate_reviewed_groups(records)
-    cards = [record.card("belgrade", "Europe/Belgrade", NOW) for record in records]
-    assert len({card.id for card in cards}) == 2
-    assert {card.group_id for card in cards} == {map_event_id("https://example.org/festival")}
-
-
-@pytest.mark.parametrize("change", [
-    "lone_key", "missing_key", "other_source", "same_place", "other_post", "other_post_tracked",
-])
-def test_reviewed_group_rejects_points_that_are_not_one_event(change):
-    from relocant_media.ops.events_export import ReviewedMapEvent, validate_reviewed_groups
-
-    first = _group_record("a", 44.80, "2026-12-02T20:00:00+01:00")
-    second = _group_record("b", 44.81, "2026-12-03T20:00:00+01:00")
-    rows = [first, second]
-    if change == "lone_key":
-        rows = [first]
-    elif change == "missing_key":
-        second.pop("occurrence_key")
-    elif change == "other_source":
-        second["source_url"] = "https://example.org/other"
-    elif change == "same_place":
-        second.update(venue=first["venue"], starts_at=first["starts_at"])
-    else:
-        # Две публикации одной программы не могут делить ID группы и сеансов.
-        third = {**_group_record("a", 44.82, "2026-12-04T20:00:00+01:00"), "message_id": 301}
-        fourth = {**_group_record("b", 44.83, "2026-12-05T20:00:00+01:00"), "message_id": 301}
-        if change == "other_post_tracked":
-            for row in (third, fourth):
-                row["source_url"] += "?utm_source=telegram"
-        rows = [first, second, third, fourth]
-    records = tuple(ReviewedMapEvent.model_validate(row) for row in rows)
-    with pytest.raises(ValueError):
-        validate_reviewed_groups(records)
-
-
-def test_committed_reviewed_registry_has_valid_groups():
-    from pydantic import TypeAdapter
-
-    from relocant_media.ops.events_export import ReviewedMapEvent, validate_reviewed_groups
-
-    registry = Path("cities/belgrade/reviewed-map-events.json")
-    validate_reviewed_groups(
-        TypeAdapter(tuple[ReviewedMapEvent, ...]).validate_json(registry.read_bytes()))
-
-
-def test_single_reviewed_cards_keep_their_source_based_id():
-    registry = Path("cities/belgrade/reviewed-map-events.json")
-    from pydantic import TypeAdapter
-
-    from relocant_media.ops.events_export import ReviewedMapEvent
-
-    for record in TypeAdapter(tuple[ReviewedMapEvent, ...]).validate_json(registry.read_bytes()):
-        card = record.card("belgrade", "Europe/Belgrade", NOW)
-        assert card.id == map_event_id(record.source_url) and card.group_id is None
-
-
-# Ручные карточки под отдельные посты больше не добавляются (#515): точка афиши
-# берётся общим путём из официальной карточки или реестра залов event-venues.json.
-_FROZEN_REVIEWED_POSTS = frozenset({100, 104, 121, 130, 141})
-
-
-def test_reviewed_registry_is_frozen_to_legacy_posts():
-    registry = Path("cities/belgrade/reviewed-map-events.json")
-    message_ids = [row["message_id"] for row in json.loads(registry.read_text(encoding="utf-8"))]
-    assert len(message_ids) == len(set(message_ids)), "Повторная ручная карточка для поста (#515)"
-    assert set(message_ids) <= _FROZEN_REVIEWED_POSTS, (
-        "Новые ручные карточки под отдельный пост запрещены (#515): добавьте площадку "
-        "в cities/<city>/event-venues.json или общий адаптер источника."
-    )
