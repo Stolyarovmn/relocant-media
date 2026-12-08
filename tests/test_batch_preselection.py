@@ -166,7 +166,8 @@ def test_one_fresh_local_closure_takes_priority_and_stale_or_resolved_closures_d
 
 
 @pytest.mark.parametrize("status,expected", [
-    ("local_culture", True), ("local_venue", True), ("confirmed_water", True),
+    ("local_culture", True), ("local_venue", True), ("official_sport", True),
+    ("confirmed_water", True),
     ("nonlocal_culture", False), ("high_risk", False), ("expired", False),
 ])
 def test_at_most_one_qualifying_first_party_item_gets_a_place_after_the_lead(status, expected):
@@ -177,6 +178,9 @@ def test_at_most_one_qualifying_first_party_item_gets_a_place_after_the_lead(sta
     if status == "local_venue":
         local["source"]["type"] = "official_venue_events"
         local["evidence"].update(title="Вечерняя программа", body="Анонс площадки.")
+    elif status == "official_sport":
+        local["source"]["type"] = "official_sports_news"
+        local["evidence"].update(title="Партизан выиграл выездной матч", body="Итог матча клуба.")
     elif status == "confirmed_water":
         local["source_id"] = "city_beograd_news"
         local["evidence"].update(

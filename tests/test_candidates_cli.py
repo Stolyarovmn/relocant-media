@@ -389,3 +389,36 @@ def test_verified_media_queue_behind_official_sources_even_when_newer() -> None:
     assert [c["article_id"] for c in newest["candidates"]] == ["media-newer"]  # the problem
     assert [c["article_id"] for c in ordered["candidates"]] == ["official-older"]
     assert queue_priorities({"off": 2, "x": -1}, ["med"]) == {"off": 2, "x": -1, "med": -2}
+
+
+def test_full_window_excludes_stale_high_priority_and_keeps_local_away_sport(editorial_session):
+    session = editorial_session
+    for raw_id, kind, ownership, title, age in (
+        (1001, "official_city_news", "official", "Прежняя запись совета", 9),
+        (1002, "news_media", "media", "Партизан выиграл выездной матч", 0.3),
+        (1003, "news_media", "media", "Результаты выборов в Аргентине", 0.1),
+    ):
+        source_id = f"freshness-{raw_id}"
+        session.add(Source(id=source_id, city="belgrade", name=source_id,
+                           url=f"https://example.org/{source_id}", source_type=kind,
+                           trust=1, enabled=True, ownership=ownership))
+        session.flush()
+        session.add(RawItem(id=raw_id, source_id=source_id, external_id=str(raw_id),
+                            url=f"https://example.org/{raw_id}", title=title, body=title,
+                            published_at=NOW - timedelta(days=age),
+                            published_at_precision="instant"))
+    session.commit()
+    options = {
+        "city": "belgrade", "since": NOW - timedelta(days=10), "until": NOW,
+        "limit": 1, "newest_first": True, "allowed_raw_ids": {1001, 1002, 1003},
+        "source_priorities": {"freshness-1001": 4, "freshness-1002": -1, "freshness-1003": -1},
+    }
+
+    previous = select_candidates(session, **options)
+    assert previous["candidates"][0]["raw_item_id"] == 1001
+    supported = select_candidates(session, **options, freshness_timezone="Europe/Belgrade",
+                                  local_sports_club_aliases=("Партизан",))
+    assert supported["candidates"][0]["raw_item_id"] == 1002
+    assert supported["freshness_discarded"] == {"publication_older_than_seven_days": 1}
+    assert supported["eligible_count"] == 2
+    assert session.get(EditorialRun, 1001) is None

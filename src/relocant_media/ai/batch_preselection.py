@@ -15,8 +15,10 @@ from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import evidence_freshness, resolved_disruption
 
 MAX_CANDIDATES = 30
-POLICY_VERSION = "batch-preselection-v4"
-_LOCAL_VENUE_TYPES = frozenset({"official_venue_events", "official_events"})
+POLICY_VERSION = "batch-preselection-v5"
+_LOCAL_PROGRAM_TYPES = frozenset({
+    "official_venue_events", "official_events", "official_sports_news",
+})
 _LOCAL_CITY_TYPES = frozenset({"official_city_news", "official_municipal_news"})
 _LEGACY_PROVIDER_ERRORS = frozenset({
     "GeminiWorkerError", "GeminiCallTimeout", "GeminiQuotaCooldown", "StructuredOutputError",
@@ -95,7 +97,7 @@ def _local_first_party(candidate: dict[str, Any], locality_names: tuple[str, ...
     source_type = source.get("type")
     if not isinstance(source_type, str):
         return False
-    if source_type in _LOCAL_VENUE_TYPES:
+    if source_type in _LOCAL_PROGRAM_TYPES:
         return True
     title, body = str(evidence.get("title", "")), str(evidence.get("body", ""))
     return local_utility_notice(
