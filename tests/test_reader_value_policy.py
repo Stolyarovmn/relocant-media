@@ -36,8 +36,14 @@ state = _state
      "Protivnik je pobedio u završnici utakmice.", 1),
     ("Dnevnik govori o odredu partizana",
      "Tekst je posvećen istoriji drugog grada.", 1),
+    ("Подвожњак спаја два булевара",
+     "У Новом Београду најтежи радови су иза нас. Отварање је планирано за следећу годину.", 2),
+    ("Podvožnjak u Beogradu",
+     "Radovi će biti završeni do početka naredne godine.", 1),
+    ("Podvožnjak u Nišu",
+     "Završeni su radovi na konstrukciji.", 1),
 ])
-def test_second_sport_ranking_can_still_reject_without_forced_approval(title, body, passes):
+def test_second_local_ranking_can_still_reject_without_forced_approval(title, body, passes):
     provider = FakeProvider({"rank": _ranking("sport").model_copy(update={
         "should_process": False, "relevance": 0.1,
         "rationale": "Повтор результата без новых существенных сведений."})})
