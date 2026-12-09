@@ -8,6 +8,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.openai_responses import OpenAIQuotaUnavailable, OpenAIReserveError
+from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.ops.gpt_export_receipt import require_public_documents
 from relocant_media.ops.gpt_fallback_worker import (
     FallbackClaimError,
@@ -86,8 +87,11 @@ def run_hosted_fallback(
             return {"status": "provider_quota_exceeded", "materials": materials}
         except Exception as error:
             _fail_claimed_fallback(engine, raw_id, lease, error, now=clock())
-            materials.append({"raw_item_id": raw_id, "status": "failed",
-                              "error_type": type(error).__name__})
+            failed = {"raw_item_id": raw_id, "status": "failed",
+                      "error_type": type(error).__name__}
+            if isinstance(error, StructuredOutputError) and error.stage:
+                failed["error_stage"] = error.stage
+            materials.append(failed)
         else:
             materials.append({
                 "raw_item_id": result["raw_item_id"], "status": result["status"],

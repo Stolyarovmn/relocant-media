@@ -2,6 +2,7 @@
 
 import json
 import time
+from copy import deepcopy
 from typing import Any
 
 import httpx
@@ -20,6 +21,18 @@ class OpenAIReserveError(RuntimeError):
 
 class OpenAIQuotaUnavailable(OpenAIReserveError):
     """Лимит провайдера приостановил автоматический резерв."""
+
+
+def _strict_ranking_schema(response_schema: dict[str, Any]) -> dict[str, Any]:
+    """Замкнуть все объекты RankingResult, сохранив nullable-описание отбора."""
+    schema = deepcopy(response_schema)
+    for obj in (schema, *schema.get("$defs", {}).values()):
+        properties = obj.setdefault("properties", {})
+        obj["required"] = list(properties)
+        obj["additionalProperties"] = False
+        for field in properties.values():
+            field.pop("default", None)
+    return schema
 
 
 class OpenAIResponsesProvider:
@@ -70,11 +83,14 @@ class OpenAIResponsesProvider:
                       response_schema: dict[str, Any]) -> str:
         if self.calls >= MAX_CALLS:
             raise OpenAIReserveError("Исчерпан бюджет вызовов GPT на цикл")
+        if task == "rank":
+            response_schema = _strict_ranking_schema(response_schema)
         payload = {
             "model": MODEL, "instructions": system_instruction, "input": prompt,
             "store": False, "max_output_tokens": MAX_OUTPUT_TOKENS,
             "text": {"format": {"type": "json_schema", "name": task,
-                                "schema": response_schema, "strict": task == "repair_draft"}},
+                                "schema": response_schema,
+                                "strict": task in {"rank", "repair_draft"}}},
         }
         if len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_INPUT_BYTES:
             raise OpenAIReserveError("Слишком большой вход GPT")

@@ -2,7 +2,12 @@ from typing import Any, Protocol
 
 
 class StructuredOutputError(RuntimeError):
-    pass
+    def __init__(
+        self, message: str, *, stage: str | None = None, invalid_fields: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.invalid_fields = invalid_fields
 
 
 class StructuredAIProvider(Protocol):
