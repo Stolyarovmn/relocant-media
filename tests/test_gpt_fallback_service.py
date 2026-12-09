@@ -205,6 +205,7 @@ def test_hosted_fallback_uses_reserved_attempt_and_keeps_saved_decision(fallback
     )
     assert report["status"] == "processed"
     assert report["materials"][0]["status"] == "ready"
+    assert report["materials"][0]["lifecycle_state"] == "ready"
     session.expire_all()
     assert lifecycle_state(session, raw_id, now=NOW)["fallback_attempts"] == 1
     assert session.get(EditorialRun, raw_id).delivery_status == "pending"

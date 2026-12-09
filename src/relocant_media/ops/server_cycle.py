@@ -263,9 +263,10 @@ class ServerAI:
                   "Не выдумывай отсутствующие детали, не выдавай медицинские обещания "
                   "и обычные скидки/пакеты проживания за городское событие. ")
         policy += title_instruction()
-        if task == "audit_rejection":
+        if task in {"rank", "audit_rejection"}:
             policy += ("Исключение для evidence_refs: quote сохраняй дословно на языке "
-                       "источника, иначе доказательство недействительно. Причину пиши по-русски. ")
+                       "источника из evidence.body. Не переводи, не транслитерируй и не заменяй "
+                       "буквы или пунктуацию. Причину пиши по-русски. ")
         if task == "rank":
             profile = load_city_profile("belgrade")
             categories = sorted({category for rubric in profile.rubrics

@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from relocant_media.ai.openai_responses import MODEL, OpenAIReserveError, OpenAIResponsesProvider
+from relocant_media.ai.package import PackageDraft
 
 
 def test_gpt_reserve_uses_fixed_api_endpoint_and_does_not_store_requests():
@@ -31,6 +32,30 @@ def test_gpt_reserve_uses_fixed_api_endpoint_and_does_not_store_requests():
         answer = reserve.generate_json(task="rank", system_instruction="JSON", prompt="Источник",
                                        response_schema={"type": "object"})
         assert json.loads(answer) == {"ok": True} and reserve.calls == 1
+
+
+def test_gpt_draft_repair_requests_strict_output():
+    def handle(request):
+        body = json.loads(request.content)
+        contract = body["text"]["format"]
+        assert contract["strict"] is True
+        assert contract["schema"]["additionalProperties"] is False
+        text = '{"title":"Дата","body":"Текст","claim_ids":["c1"]}'
+        return httpx.Response(200, json={
+            "status": "completed", "output": [
+                {"type": "message", "content": [
+                    {"type": "output_text", "text": text},
+                ]},
+            ],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        reserve = OpenAIResponsesProvider(client, "test-key")
+        raw = reserve.generate_json(
+            task="repair_draft", system_instruction="JSON", prompt="Источник",
+            response_schema=PackageDraft.model_json_schema(),
+        )
+    assert PackageDraft.model_validate_json(raw).claim_ids == ("c1",)
 
 
 @pytest.mark.parametrize("status", [401, 403, 429, 503])

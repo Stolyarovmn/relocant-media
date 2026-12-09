@@ -75,7 +75,7 @@ def run_hosted_fallback(
             with Session(engine) as session:
                 completed = clock()
                 _ensure_fallback_lease(session, raw_id, lease, now=completed)
-                after_result(session, result["raw_item_id"], now=completed)
+                state = after_result(session, result["raw_item_id"], now=completed)
                 session.commit()
         except OpenAIQuotaUnavailable:
             with Session(engine) as session:
@@ -89,5 +89,9 @@ def run_hosted_fallback(
             materials.append({"raw_item_id": raw_id, "status": "failed",
                               "error_type": type(error).__name__})
         else:
-            materials.append({key: result[key] for key in ("raw_item_id", "status", "reason")})
+            materials.append({
+                "raw_item_id": result["raw_item_id"], "status": result["status"],
+                "reason": result["reason"], "lifecycle_state": state["state"],
+                "lifecycle_reason": state["reason"],
+            })
     return {"status": "processed" if materials else "no_valid_candidates", "materials": materials}
