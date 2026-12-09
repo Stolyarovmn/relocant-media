@@ -271,7 +271,13 @@ class EditorialPipeline:
                     "могут обосновывать отказ. Не выдумывай пользу и не меняй категорию риска."
                 )
             if reason == "selection_ungrounded_evidence":
-                corrections.append(CITATION_RETRY_NOTE)
+                corrections.append(
+                    "Предыдущая цитата отбора не найдена в указанном документе. "
+                    "Для каждого evidence_refs скопируй точные source_id и url этого документа "
+                    "и короткий непрерывный фрагмент из его evidence.body. Сохрани исходные "
+                    "язык, алфавит и знаки препинания. Перевод, пересказ, заголовок "
+                    "и цитата из другого документа не пройдут проверку."
+                )
             if expected_category and (not ranking.should_process
                                       or ranking.category != expected_category):
                 corrections.append(UTILITY_RETRY_NOTE if utility_notice else FLIGHT_RETRY_NOTE)

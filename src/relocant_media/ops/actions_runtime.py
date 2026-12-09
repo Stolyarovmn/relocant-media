@@ -848,11 +848,21 @@ def _report_hosted_gpt(run_dir: Path) -> None:
         return
     materials = result.get("materials")
     statuses = ("ready", "human_review", "blocked", "skipped", "failed", "waiting")
-    counts = {status: sum(1 for row in materials[:5]
-                          if isinstance(row, dict) and row.get("status") == status)
-              for status in statuses} if isinstance(materials, list) else {}
+    rows = []
+    for row in materials[:5] if isinstance(materials, list) else []:
+        if (not isinstance(row, dict) or type(row.get("raw_item_id")) is not int
+                or row.get("status") not in statuses):
+            continue
+        entry = {"raw_item_id": row["raw_item_id"], "status": row["status"]}
+        for field in ("reason", "error_type", "lifecycle_state", "lifecycle_reason"):
+            token = row.get(field)
+            if isinstance(token, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,90}", token):
+                entry[field] = token
+        rows.append(entry)
+    counts = {status: sum(row["status"] == status for row in rows) for status in statuses}
     summary = {"status": result["status"], **_counters(result, ("model_calls",)),
-               "decisions": {status: count for status, count in counts.items() if count}}
+               "decisions": {status: count for status, count in counts.items() if count},
+               "materials": rows}
     print(json.dumps({"hosted_gpt_fallback": summary}), flush=True)
 
 
