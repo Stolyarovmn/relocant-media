@@ -7,7 +7,7 @@ from relocant_media.domain.attention import normalize
 from relocant_media.domain.freshness import has_service_day
 
 AUDIENCE_POLICY_VERSION = "belgrade-audience-v1"
-READER_VALUE_POLICY_VERSION = "reader-value-v2"
+READER_VALUE_POLICY_VERSION = "reader-value-v3"
 
 _ROAD = re.compile(
     r"\b(?:ulic\w*|deonic\w*|raskrsnic\w*|bulevar\w*|tunel\w*|"
@@ -57,6 +57,17 @@ _SPORT = re.compile(
 )
 
 
+_TRANSPORT_CONSTRUCTION = re.compile(
+    r"\b(?:podvožnj|nadvožnj|most|tunel|"
+    r"подвожњ|надвожњ|путепровод|мост|тунел|тоннел)\w*\b",
+)
+_COMPLETED_WORK_STAGE = re.compile(
+    r"\b(?:završeni su|su završeni|završena je|je završena|završena faza|"
+    r"radovi.{0,90}iza nas|радови.{0,90}иза нас|"
+    r"завршени су|су завршени|завршена је|је завршена|завершён этап|этап завершён)\b",
+)
+
+
 def local_reader_interest(
     title: str, body: str, city_aliases: tuple[str, ...], *,
     local_sports_club_aliases: tuple[str, ...] = (),
@@ -69,6 +80,9 @@ def local_reader_interest(
         padded = f" {text} "
         return local or any(f" {alias} " in padded for name in local_sports_club_aliases
                             if (alias := normalize(name)))
+    if (local and _TRANSPORT_CONSTRUCTION.search(normalize(title))
+            and _COMPLETED_WORK_STAGE.search(text)):
+        return True
     return local and re.search(
         r"koncert|festival|izlož|muzej|kultur|pozori|istorij|истори|театр|культур|выстав|музе|"
         r"klub|клуб|жител|stanovnik|komšij|inicijativ|"
