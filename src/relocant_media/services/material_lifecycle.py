@@ -24,6 +24,7 @@ from relocant_media.ai.road_work_context import road_work_context
 from relocant_media.collectors.beograd_article import BELGRADE_TZ, parse_beograd_article
 from relocant_media.collectors.bgsaobracaj_notices import SOURCE_ID as SECRETARIAT_SOURCE_ID
 from relocant_media.collectors.bgsaobracaj_notices import match_bgsaobracaj_notice
+from relocant_media.domain.audience import local_utility_notice
 from relocant_media.domain.city_profile import DEFAULT_CITIES_ROOT, load_city_profile
 from relocant_media.domain.flight_notices import FLIGHT_REVIEW_REASON
 from relocant_media.domain.freshness import FreshnessDecision, draft_date_reason, evidence_freshness
@@ -65,6 +66,7 @@ MAX_HISTORY = 20
 TERMINAL_STATES = frozenset({"published", "blocked"})
 PUBLISHED_TRANSPORT_DUPLICATE = "lifecycle_published_transport_duplicate"
 _QUEUED_FALLBACK_SCOPE = "queued_fallback_reply_raw_id"
+_REVIEW_FORMAT_RECOVERY = "official_review_format_recovery"
 
 
 class LifecycleBlockedError(ValueError):
@@ -262,6 +264,10 @@ def _block(session: Session, record: SchedulerRun, run: EditorialRun | None,
             post.status = "blocked"
 
 
+def _primary_attempt_limit(data: dict[str, Any]) -> int:
+    return PRIMARY_ATTEMPTS + int(isinstance(data.get("review_format_recovered_at"), str))
+
+
 def _validate(data: dict[str, Any]) -> bool:
     try:
         if data.get("state") == "processing":
@@ -269,7 +275,8 @@ def _validate(data: dict[str, Any]) -> bool:
         if data.get("state") == "waiting_fallback":
             _stamp(data["fallback_deadline_at"])
         return (data.get("schema_version") == 1 and data.get("policy_version") == POLICY_VERSION
-                and type(data.get("attempts")) is int and 0 <= data["attempts"] <= PRIMARY_ATTEMPTS
+                and type(data.get("attempts")) is int
+                and 0 <= data["attempts"] <= _primary_attempt_limit(data)
                 and type(data.get("fallback_attempts")) is int
                 and 0 <= data["fallback_attempts"] <= FALLBACK_ATTEMPTS
                 and type(data.get("flight_review_attempts", 0)) is int
@@ -638,6 +645,49 @@ def _reissue_unattempted_event_fallback(
     record.finished_at = None
 
 
+def _resume_official_review_after_format_error(
+    session: Session, record: SchedulerRun, *, now: datetime,
+) -> bool:
+    """Один повтор после технического сбоя и истечения неиспользованного резерва."""
+    data = record.details
+    raw_id = data.get("raw_item_id")
+    if (type(raw_id) is not int or data.get("lifecycle_root_raw_id")
+            or data.get("replacement_raw_item_id") or "review_format_recovered_at" in data
+            or data.get("last_error_type") != "StructuredOutputError"
+            or data.get("attempts") != PRIMARY_ATTEMPTS or data.get("fallback_attempts") != 0
+            or data.get("delivery_attempts") != 0 or data.get("audit_attempts") != 0
+            or data.get("attempt_records")
+            or not _validate({**data, "state": "waiting_fallback", "next_action": "fallback",
+                              "next_attempt_at": now.isoformat()})):
+        return False
+    try:
+        if not _stamp(data["fallback_deadline_at"]) <= now < _stamp(data["deadline_at"]):
+            return False
+        raw, source, run, post = _objects(session, raw_id)
+        if (run is not None or post is not None or source.city != "belgrade"
+                or not source.enabled or not source.auto_publish or source.high_risk
+                or source.ownership != "official"
+                or data.get("fingerprints", {}).get(str(raw_id)) != _fingerprint(raw)
+                or _fresh(raw, source, now).action != "keep"):
+            return False
+        service_notice = (
+            source.id == "city_beograd_news"
+            and local_utility_notice(source.id, raw.url, raw.title, raw.body)
+            or source.id == SECRETARIAT_SOURCE_ID and match_bgsaobracaj_notice(raw.url)
+        )
+    except (ValueError, KeyError, TypeError):
+        return False
+    if not service_notice or session.scalar(select(Submission.id).where(
+        Submission.kind == "owner_editorial_review",
+        Submission.payload["raw_item_id"].as_integer() == raw_id,
+    ).limit(1)) is not None:
+        return False
+    _set(record, now=now, state="waiting", action="retry_prepare", next_at=now,
+         reason=_REVIEW_FORMAT_RECOVERY, review_format_recovered_at=now.isoformat())
+    record.finished_at = None
+    return True
+
+
 def _adopt_visible_water_date(session: Session, record: SchedulerRun, *, now: datetime) -> bool:
     """Сохранить прежний бюджет, если в непроверенном источнике появилась только его дата."""
     data = record.details
@@ -892,7 +942,7 @@ def before_attempt(session: Session, raw_id: int, *, now: datetime,
     if _fresh(raw, source, now).action != "keep":
         _block(session, record, run, post, now=now, reason="source_freshness_not_confirmed")
         return False
-    counter, maximum = {"primary": ("attempts", PRIMARY_ATTEMPTS),
+    counter, maximum = {"primary": ("attempts", _primary_attempt_limit(data)),
                         "fallback": ("fallback_attempts", FALLBACK_ATTEMPTS),
                         "rejection_audit": ("audit_attempts", AUDIT_ATTEMPTS)}[channel]
     if channel == "fallback" and data.get("reason") == FLIGHT_REVIEW_REASON:
@@ -1212,7 +1262,7 @@ def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime
                  retry_authorized=False)
     elif attempt_kind == "fallback":
         _block(session, record, run, post, now=now, reason="fallback_attempt_failed")
-    elif data["attempts"] >= PRIMARY_ATTEMPTS:
+    elif data["attempts"] >= _primary_attempt_limit(data):
         _fallback_or_block(session, record, run, post, now)
     else:
         _set(record, now=now, state="waiting", action="repair" if post else "retry_prepare",
@@ -1400,7 +1450,12 @@ def can_admit_queued_fallback(
     closed_by_timer = record.status == data.get("state") == "blocked" and (
         data.get("reason") == "fallback_deadline_exceeded"
     )
-    if not closed_by_timer and (
+    recovery_waiting = (
+        record.status == data.get("state") == "waiting"
+        and data.get("reason") == _REVIEW_FORMAT_RECOVERY
+        and data.get("attempts") == PRIMARY_ATTEMPTS
+    )
+    if not (closed_by_timer or recovery_waiting) and (
         record.status != "waiting_fallback" or data.get("state") != "waiting_fallback"
     ):
         return False
@@ -1428,6 +1483,8 @@ def can_admit_queued_fallback(
                 or source.ownership not in {"official", "media"} or _unsafe_delivery(run, post)
                 or data.get("fingerprints", {}).get(str(raw_id)) != _fingerprint(raw)
                 or _fresh(raw, source, now).action != "keep"):
+            return False
+        if recovery_waiting and (run is not None or post is not None):
             return False
         if closed_by_timer and run is not None:
             block = run.outcome.get("_lifecycle_block")
@@ -1460,7 +1517,7 @@ def admit_queued_fallback(
         return
     record = _read_record(session, raw_id)
     assert record is not None
-    if record.status == "blocked":
+    if record.status in {"blocked", "waiting"}:
         _, _, run, _ = _objects(session, raw_id)
         if run is not None:
             outcome = dict(run.outcome)
@@ -1576,7 +1633,8 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
             _adopt_visible_water_date(session, record, now=now)
         elif (reissue_event_fallback
                 and record.details.get("reason") == "fallback_deadline_exceeded"):
-            _reissue_unattempted_event_fallback(session, record, now=now)
+            if not _resume_official_review_after_format_error(session, record, now=now):
+                _reissue_unattempted_event_fallback(session, record, now=now)
     session.flush()
     closed_ids = {row.details["raw_item_id"] for row in records.values()
                   if row.details.get("state") in TERMINAL_STATES
@@ -1599,7 +1657,7 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
     cache = _SweepCache(objects, records, reviews, _reviewed_event_candidates(session, city),
                         ReviewedEventInputs())
     selected_closed = closed_ids if raw_ids is None else closed_ids & raw_ids
-    due, audits, fallback, excluded = [], [], [], set(selected_closed)
+    due, recovery_due, audits, fallback, excluded = [], [], [], [], set(selected_closed)
     blocked = [raw_id for raw_id in selected_closed
                if _read_record_from_cache(cache, city, raw_id).details.get("state") == "blocked"]
     session.info["material_lifecycle_cache"] = cache
@@ -1629,13 +1687,13 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
                 fallback.append(raw_id)
                 excluded.add(raw_id)
             elif data["next_action"] in {"prepare", "retry_prepare", "repair"}:
-                due.append(raw_id)
+                (recovery_due if data["reason"] == _REVIEW_FORMAT_RECOVERY else due).append(raw_id)
             else:
                 excluded.add(raw_id)
     finally:
         session.info.pop("material_lifecycle_cache", None)
     session.flush()
-    return LifecycleSweep(tuple(due), tuple(audits), tuple(fallback),
+    return LifecycleSweep(tuple(recovery_due + due), tuple(audits), tuple(fallback),
                           frozenset(excluded), tuple(blocked))
 
 

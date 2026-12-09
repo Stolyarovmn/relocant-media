@@ -14,12 +14,14 @@ from test_editorial_package import bind_context
 from relocant_media.ai.package import canonical_json
 from relocant_media.collectors.beograd_article import parse_beograd_article
 from relocant_media.collectors.bgsaobracaj_notices import SOURCE_ID
+from relocant_media.domain.audience import local_utility_notice, official_water_notice
 from relocant_media.domain.policy import SOURCE_REPLACED_REASON
 from relocant_media.ingestion.persistence import capture_collected_batch, sync_source
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.material_lifecycle import (
     MATERIAL_TTL,
     LifecycleBlockedError,
+    admit_queued_fallback,
     adopt_fallback_request,
     after_error,
     after_result,
@@ -137,6 +139,81 @@ def test_repeated_fallback_request_cannot_extend_its_shorter_deadline(session):
     assert adopt_fallback_request(session, 1, now=NOW+timedelta(minutes=20))
     assert lifecycle_state(session, 1, now=NOW)["fallback_deadline_at"] == deadline
     assert not before_attempt(session, 1, now=NOW+timedelta(minutes=30), channel="fallback")
+
+
+_WATER_NEWS_URL = "https://www.beograd.rs/lat/beoinfo-vesti/a123456/Radovi-na-mrezi.html"
+_WATER_NEWS_TITLE = "Radovi na vodovodnoj mreži u petak"
+_WATER_NEWS_BODY = "U petak, 20. novembra, od 7.00 do 15.00, bez vode će ostati naselje."
+
+
+def test_planned_water_in_city_news_has_editorial_priority_but_retains_existing_delivery_policy():
+    assert local_utility_notice(
+        "city_beograd_news", _WATER_NEWS_URL, _WATER_NEWS_TITLE, _WATER_NEWS_BODY,
+    )
+    assert not local_utility_notice(
+        "city_beograd_news", _WATER_NEWS_URL, _WATER_NEWS_TITLE,
+        "Plan popravke se razmatra 20. novembra.",
+    )
+    assert not official_water_notice(
+        "city_beograd_news", _WATER_NEWS_URL, _WATER_NEWS_TITLE, _WATER_NEWS_BODY,
+    )
+
+
+@pytest.mark.parametrize("kind", ["water", "road"])
+@pytest.mark.parametrize("obstacle", [
+    None, "changed", "hard_deadline", "with_post", "owner", "different_error", "queued_reply",
+])
+def test_only_fresh_unpublished_official_notice_can_repeat_after_bad_review_format(
+    session, kind, obstacle,
+):
+    source_id, url, title, body = (
+        ("city_beograd_news", _WATER_NEWS_URL, _WATER_NEWS_TITLE, _WATER_NEWS_BODY)
+        if kind == "water" else (
+            SOURCE_ID, ARTICLE, "Izmena režima saobraćaja",
+            "Radovi i izmena režima saobraćaja 20. novembra od 7:00 do 15:00.",
+        )
+    )
+    source = Source(id=source_id, city="belgrade", name="Город", url=url, source_type="official",
+                    trust=1, ownership="official", auto_publish=True, high_risk=False, enabled=True)
+    session.add(source)
+    session.flush()
+    item = session.get(RawItem, 1)
+    item.source_id, item.url, item.title, item.body = source_id, url, title, body
+    error = "GeminiWorkerError" if obstacle == "different_error" else "StructuredOutputError"
+    for now in (NOW, NOW + timedelta(minutes=5)):
+        assert before_attempt(session, 1, now=now)
+        after_error(session, 1, error, now=now)
+    deadline = NOW + timedelta(minutes=35)
+    assert lifecycle_state(session, 1, now=deadline)["reason"] == "fallback_deadline_exceeded"
+    if obstacle == "changed":
+        item.body += " Расписание изменилось."
+    elif obstacle == "with_post":
+        editorial(session, status="ready", post=True)
+    elif obstacle == "owner":
+        session.add(Submission(kind="owner_editorial_review", status="rejected",
+                               payload={"raw_item_id": 1}))
+    elif obstacle == "hard_deadline":
+        deadline = NOW + MATERIAL_TTL
+    session.commit()
+    sweep = sweep_materials(session, city="belgrade", now=deadline, reissue_event_fallback=True)
+    state = lifecycle_state(session, 1, now=deadline)
+    assert state["deadline_at"] == (NOW + MATERIAL_TTL).isoformat()
+    if obstacle not in {None, "queued_reply"}:
+        assert state["state"] == "blocked" and sweep.due_ids == ()
+        return
+    assert sweep.due_ids == (1,) and state["attempts"] == 2 and state["fallback_attempts"] == 0
+    assert not before_delivery_attempt(session, 1, now=deadline)
+    if obstacle == "queued_reply":
+        with admit_queued_fallback(session, 1, issued=NOW.isoformat(),
+                                   received=deadline - timedelta(minutes=1), now=deadline) as ok:
+            assert ok and before_attempt(session, 1, now=deadline, channel="fallback")
+        return
+    assert before_attempt(session, 1, now=deadline)
+    assert lifecycle_state(session, 1, now=deadline)["attempts"] == 3
+    after_error(session, 1, "StructuredOutputError", now=deadline)
+    assert lifecycle_state(session, 1, now=deadline)["state"] == "blocked"
+    assert sweep_materials(session, city="belgrade", now=deadline,
+                           reissue_event_fallback=True).due_ids == ()
 
 
 def test_crashed_attempt_has_lease_and_does_not_reset_count(session):

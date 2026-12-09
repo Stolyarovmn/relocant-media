@@ -215,9 +215,35 @@ def test_live_change_fails_before_approval(changed_fetch):
 def test_invalid_response_fails_closed(bad):
     original = package()
     provider = Provider()
-    provider.responses[0] = bad
+    provider.responses[:1] = [bad, bad]
     with pytest.raises(StructuredOutputError):
         reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert [call["task"] for call in provider.calls] == ["independent_facts"] * 2
+
+
+@pytest.mark.parametrize("role", ["facts", "utility"])
+def test_invalid_review_format_retries_the_same_context_without_synthetic_approval(role):
+    original = package()
+    provider = Provider()
+    index = 0 if role == "facts" else 1
+    provider.responses.insert(index, {
+        **provider.responses[index], "score": "Некорректная оценка",
+    })
+    audit = []
+    result = reviewed_package(original, provider, lambda: documents(original),
+                              now=NOW, audit=audit.append)
+
+    calls = [call for call in provider.calls if call["task"] == f"independent_{role}"]
+    assert len(provider.calls) == 3 and len(calls) == 2
+    before, after = [json.loads(call["prompt"]) for call in calls]
+    correction = after.pop("response_format_correction")
+    assert correction["invalid_fields"] == ["score"]
+    assert set(correction["required_fields"]) == set(calls[0]["response_schema"]["required"])
+    assert before == after
+    assert "Некорректная оценка" not in calls[1]["prompt"]
+    assert [entry["role"] for entry in audit].count(f"{role}_format_retry") == 1
+    assert context_sha256(result) == context_sha256(original)
+    assert [review.verdict for review in result.reviews] == ["approve", "approve"]
 
 
 def test_flags_are_preserved_and_missing_rubric_fails():
@@ -228,6 +254,7 @@ def test_flags_are_preserved_and_missing_rubric_fails():
     assert result.reviews[0].flags == ("Неясная дата",)
     provider = Provider()
     del provider.responses[1]["rubric"]
+    provider.responses.append(provider.responses[1].copy())
     with pytest.raises(StructuredOutputError):
         reviewed_package(original, provider, lambda: documents(original), now=NOW)
 
