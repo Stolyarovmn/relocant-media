@@ -34,10 +34,11 @@ def main():
         if response.request.url.path != "/v1/responses":
             return
         response.read()
-        task = json.loads(response.request.content)["text"]["format"]["name"]
+        response_format = json.loads(response.request.content)["text"]["format"]
         counts = response.json().get("usage") if response.is_success else None
         usage.append({
-            "task": task,
+            "task": response_format["name"],
+            "strict": response_format["strict"],
             "http_status": response.status_code,
             "input": counts["input_tokens"] if counts else 0,
             "cached": counts["input_tokens_details"]["cached_tokens"] if counts else 0,

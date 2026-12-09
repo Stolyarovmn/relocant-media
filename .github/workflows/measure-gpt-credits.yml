@@ -23,4 +23,5 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PYTHONPATH: src:tests
+          EDITORIAL_CHANNEL_MODE: public
         run: python scripts/measure_gpt_credit_cycle.py
