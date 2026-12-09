@@ -1241,6 +1241,24 @@ def authorize_refreshed_evidence(session: Session, raw_id: int, *, now: datetime
     return True
 
 
+def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime) -> None:
+    """Вернуть занятую попытку при исчерпании квоты, сохранив сроки материала."""
+    now = _now(now)
+    record = _refresh(session, raw_id, now)
+    data = record.details
+    if (data["state"] != "processing" or data.get("attempt_kind") != "fallback"
+            or not data["fallback_attempts"]):
+        return
+    if now >= _stamp(data["fallback_deadline_at"]):
+        _, _, run, post = _objects(session, raw_id)
+        _block(session, record, run, post, now=now, reason="fallback_deadline_exceeded")
+        return
+    _set(record, now=now, state="waiting_fallback", action="fallback",
+         reason="fallback_provider_quota_exceeded", next_at=now,
+         attempt_kind=None, attempt_deadline_at=None, fallback_reply_lease=None,
+         fallback_attempts=data["fallback_attempts"] - 1, retry_authorized=False)
+
+
 def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime,
                 channel: Literal["primary", "fallback", "rejection_audit"] | None = None,
                 fallback_on_audit_error: bool = False,

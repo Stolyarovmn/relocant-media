@@ -1,0 +1,93 @@
+"""Подхват открытого резерва в том же каноническом цикле Actions."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from relocant_media.ai.openai_responses import OpenAIQuotaUnavailable, OpenAIReserveError
+from relocant_media.ops.gpt_export_receipt import require_public_documents
+from relocant_media.ops.gpt_fallback_worker import (
+    FallbackClaimError,
+    _claim_fallback,
+    _ensure_fallback_lease,
+    _fail_claimed_fallback,
+    _owns_fallback_lease,
+)
+from relocant_media.services.gpt_fallback import (
+    FallbackValidationError,
+    build_request,
+    validate_fallback_candidate,
+)
+from relocant_media.services.material_lifecycle import after_result, release_fallback_attempt
+from relocant_media.storage.locks import lock_editorial_city
+
+MIN_REMAINING = timedelta(minutes=5)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def run_hosted_fallback(
+    engine: Engine, cycle_id: int, *,
+    prepare: Callable[[int], dict[str, Any]], check_access: Callable[[], None],
+    can_start: Callable[[], bool], clock: Callable[[], datetime] = _utc_now,
+) -> dict[str, Any]:
+    """Использовать существующий лимит GPT и журнал, затем общую очередь доставки."""
+    with Session(engine) as session:
+        now = clock()
+        request = build_request(session, now=now, scheduler_run_id=cycle_id,
+                                minimum_response_time=MIN_REMAINING, include_linked_flights=False)
+        if request is None:
+            request = build_request(session, now=now, minimum_response_time=MIN_REMAINING,
+                                    include_linked_flights=False)
+        if request is None:
+            return {"status": "no_pending_candidates", "materials": []}
+        require_public_documents(request)
+    try:
+        check_access()
+    except OpenAIQuotaUnavailable:
+        return {"status": "provider_quota_exceeded", "materials": []}
+    except OpenAIReserveError as error:
+        return {"status": "provider_unavailable", "reason": str(error), "materials": []}
+
+    materials: list[dict[str, Any]] = []
+    for candidate in request["candidates"]:
+        now = clock()
+        if not can_start():
+            return {"status": "budget_or_provider_unavailable", "materials": materials}
+        if datetime.fromisoformat(candidate["respond_by"]) < now + MIN_REMAINING:
+            continue
+        raw_id = candidate["raw_item_id"]
+        with Session(engine) as session:
+            try:
+                validate_fallback_candidate(session, request, raw_id, now=now)
+                lease = _claim_fallback(session, raw_id, now=now)
+            except (FallbackValidationError, FallbackClaimError):
+                continue
+        if lease is None:
+            continue
+        try:
+            result = prepare(raw_id)
+            with Session(engine) as session:
+                completed = clock()
+                _ensure_fallback_lease(session, raw_id, lease, now=completed)
+                after_result(session, result["raw_item_id"], now=completed)
+                session.commit()
+        except OpenAIQuotaUnavailable:
+            with Session(engine) as session:
+                lock_editorial_city(session, "belgrade")
+                if _owns_fallback_lease(session, raw_id, lease):
+                    release_fallback_attempt(session, raw_id, now=clock())
+                session.commit()
+            return {"status": "provider_quota_exceeded", "materials": materials}
+        except Exception as error:
+            _fail_claimed_fallback(engine, raw_id, lease, error, now=clock())
+            materials.append({"raw_item_id": raw_id, "status": "failed",
+                              "error_type": type(error).__name__})
+        else:
+            materials.append({key: result[key] for key in ("raw_item_id", "status", "reason")})
+    return {"status": "processed" if materials else "no_valid_candidates", "materials": materials}
