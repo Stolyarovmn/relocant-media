@@ -159,7 +159,7 @@ def review_with_repairs(
         try:
             draft = PackageDraft.model_validate_json(raw)
         except ValidationError as error:
-            raise StructuredOutputError("invalid repaired draft") from error
+            raise StructuredOutputError("invalid repaired draft", stage="repair_draft") from error
         draft = draft.model_copy(update={"title": presentation_title(draft.title.strip())})
         if current.presentation is not None:
             from relocant_media.services.editorial_products import present_draft
@@ -170,7 +170,9 @@ def review_with_repairs(
         if (not valid_title_presentation(draft.title)
                 or not set(draft.claim_ids).issubset(supported)
                 or len(draft.claim_ids) != len(set(draft.claim_ids))):
-            raise StructuredOutputError("repaired draft violates editorial constraints")
+            raise StructuredOutputError(
+                "repaired draft violates editorial constraints", stage="repair_draft",
+            )
         if (" ".join(draft.title.split()), " ".join(draft.body.split())) == (
                 " ".join(current.outcome.draft.title.split()),
                 " ".join(current.outcome.draft.body.split())):

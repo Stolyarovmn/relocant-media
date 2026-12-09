@@ -854,7 +854,7 @@ def _report_hosted_gpt(run_dir: Path) -> None:
                 or row.get("status") not in statuses):
             continue
         entry = {"raw_item_id": row["raw_item_id"], "status": row["status"]}
-        for field in ("reason", "error_type", "lifecycle_state", "lifecycle_reason"):
+        for field in ("reason", "error_type", "error_stage", "lifecycle_state", "lifecycle_reason"):
             token = row.get(field)
             if isinstance(token, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,90}", token):
                 entry[field] = token

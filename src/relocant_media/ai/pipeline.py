@@ -75,7 +75,14 @@ def _ask[ModelT: BaseModel](
     try:
         return response_model.model_validate_json(raw)
     except ValidationError as error:
-        raise StructuredOutputError(f"invalid structured output for {task}") from error
+        fields = tuple(sorted({
+            str(location[0])
+            for item in error.errors(include_url=False, include_context=False, include_input=False)
+            if (location := item["loc"]) and location[0] in response_model.model_fields
+        }))
+        raise StructuredOutputError(
+            f"invalid structured output for {task}", stage=task, invalid_fields=fields,
+        ) from error
 
 
 def _citations_are_grounded(
@@ -229,7 +236,18 @@ class EditorialPipeline:
                 response_model=RankingResult,
             )
 
-        ranking = rank()
+        try:
+            ranking = rank()
+        except StructuredOutputError as error:
+            if error.stage != "rank":
+                raise
+            ranking = rank(
+                "Предыдущий ответ не прошёл проверку формата. Верни объект RankingResult "
+                "с обязательными полями и допустимыми значениями. Поля, требующие проверки: "
+                + (", ".join(error.invalid_fields) or "весь JSON")
+                + ". Если отклоняешь материал, верни selection: null. "
+                  "Сохрани тему, исходные источники и правила отбора."
+            )
         if profile is not None:
             rubric = profile.rubric("city_changes")
             flight_change = (

@@ -3,6 +3,7 @@ import json
 import httpx
 import pytest
 
+from relocant_media.ai.models import RankingResult
 from relocant_media.ai.openai_responses import MODEL, OpenAIReserveError, OpenAIResponsesProvider
 from relocant_media.ai.package import PackageDraft
 
@@ -56,6 +57,37 @@ def test_gpt_draft_repair_requests_strict_output():
             response_schema=PackageDraft.model_json_schema(),
         )
     assert PackageDraft.model_validate_json(raw).claim_ids == ("c1",)
+
+
+def test_gpt_rank_requires_all_fields_but_accepts_null_selection():
+    schema = RankingResult.model_json_schema()
+    value = {"should_process": False, "relevance": 0.1, "category": "city", "confidence": 0.99,
+             "rationale": "В источнике нет новости", "selection": None}
+
+    def handle(request):
+        response_format = json.loads(request.content)["text"]["format"]
+        assert response_format["strict"] is True
+        contract = response_format["schema"]
+        assert contract["properties"]["selection"]["anyOf"][-1] == {"type": "null"}
+        assert "default" not in contract["properties"]["selection"]
+        for obj in (contract, *contract["$defs"].values()):
+            assert obj["additionalProperties"] is False
+            assert set(obj["required"]) == set(obj["properties"])
+        return httpx.Response(200, json={
+            "status": "completed", "output": [
+                {"type": "message", "content": [
+                    {"type": "output_text", "text": json.dumps(value)},
+                ]},
+            ],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAIResponsesProvider(client, "test-key")
+        raw = provider.generate_json(
+            task="rank", system_instruction="JSON", prompt="Источник", response_schema=schema,
+        )
+    assert RankingResult.model_validate_json(raw).selection is None
+    assert "selection" not in schema["required"]
 
 
 @pytest.mark.parametrize("status", [401, 403, 429, 503])
