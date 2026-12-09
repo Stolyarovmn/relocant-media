@@ -1,0 +1,26 @@
+name: Разовый замер расхода GPT
+
+on:
+  push:
+    branches: [measure/gpt-credits-20261209]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.repository == 'Stolyarovmn/relocant-media' && vars.EDITORIAL_GPT_INCLUDED_CREDITS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-python
+        with:
+          profile: dev
+      - name: Один тестовый материал с измерением токенов
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PYTHONPATH: src:tests
+        run: python scripts/measure_gpt_credit_cycle.py
