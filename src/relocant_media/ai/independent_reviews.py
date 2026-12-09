@@ -94,15 +94,46 @@ READER_REPORT_REVIEW = (
 def _ask_review(
     provider: StructuredAIProvider, role: str, instructions: str, payload: dict[str, Any],
     response_model: type[_FactsResponse] | type[_UtilityResponse],
+    *, retry_format: bool = False, audit: Callable[[dict[str, Any]], None] | None = None,
 ) -> _FactsResponse | _UtilityResponse:
-    raw = provider.generate_json(
-        task=f"independent_{role}", system_instruction=instructions, prompt=canonical_json(payload),
-        response_schema=response_model.model_json_schema(),
-    )
-    try:
+    schema = response_model.model_json_schema()
+
+    def request(note: str, data: dict[str, Any]) -> _FactsResponse | _UtilityResponse:
+        raw = provider.generate_json(
+            task=f"independent_{role}", system_instruction=instructions + note,
+            prompt=canonical_json(data), response_schema=schema,
+        )
         return response_model.model_validate_json(raw)
+
+    try:
+        return request("", payload)
     except ValidationError as error:
-        raise StructuredOutputError(f"invalid independent {role} review") from error
+        if not retry_format:
+            raise StructuredOutputError(f"invalid independent {role} review") from error
+        fields = sorted({
+            location[0] for issue in error.errors(
+                include_url=False, include_context=False, include_input=False,
+            )
+            if (location := issue["loc"]) and location[0] in response_model.model_fields
+        })
+    correction = {"required_fields": schema["required"], "invalid_fields": fields}
+    if audit is not None:
+        audit({
+            "role": f"{role}_format_retry", **correction,
+            "context_sha256": payload["context_sha256"], "draft_sha256": payload["draft_sha256"],
+        })
+    try:
+        return request(
+            " Повтори независимое ревью того же текста и источников. Предыдущий ответ "
+            "не соответствует схеме. Верни один JSON-объект со всеми обязательными полями; "
+            "формат проверки указан в response_format_correction. Соблюдай точные типы, "
+            "перечисления и вложенные поля. Если фактов не хватает, верни корректный "
+            "hold или reject с препятствиями, сохранив обязательные поля.",
+            {**payload, "response_format_correction": correction},
+        )
+    except ValidationError as error:
+        message = f"invalid independent {role} review after format retry"
+        raise StructuredOutputError(message) from error
 
 
 def _evidence(document: EvidenceDocument) -> dict[str, object]:
@@ -346,7 +377,10 @@ def reviewed_package(
             **({"verified_draft_claim_ids": sorted(verified_ids)} if role == "facts" else {}),
             "draft_sha256": draft_hash, "context_sha256": context_hash,
         }
-        response = _ask_review(provider, role, instructions, review_payload, response_model)
+        response = _ask_review(
+            provider, role, instructions, review_payload, response_model,
+            retry_format=True, audit=audit,
+        )
         coverage_reason = coverage(response) if isinstance(response, _FactsResponse) else None
         correction: dict[str, Any] | None = None
         correction_note = ""

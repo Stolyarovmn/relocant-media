@@ -134,13 +134,31 @@ _OUTAGE_NOTICE = re.compile(
     r"isključenj\w*|искључењ\w*|отключен\w*)\b", re.IGNORECASE,
 )
 _NOTICE_TIME = re.compile(r"\b(?:[01]?\d|2[0-3])[:.][0-5]\d\b")
+_CITY_NEWS_PATH = re.compile(r"/(?:lat|cir)/beoinfo-vesti/a[1-9]\d*/[^/]+\.html\Z")
+_WATER_WORK_TITLE = re.compile(
+    r"\b(?:radovi na vodovodnoj mreži|радови на водоводној мрежи|bez vode|без воде)\b",
+    re.IGNORECASE,
+)
+_WATER_DISRUPTION = re.compile(
+    r"\b(?:bez vode|без воде|prekid\w* u vodosnabdevanju|прекид\w* у водоснабдевању)\b",
+    re.IGNORECASE,
+)
 
 
 def local_utility_notice(source_id: str, url: str, title: str, body: str) -> bool:
     """Recognize actionable outages from dedicated, registered city or utility sources."""
     if source_id == "city_beograd_news":
         try:
-            path = urlsplit(url).path
+            parts = urlsplit(url)
+            path = parts.path
+            if _CITY_NEWS_PATH.fullmatch(path):
+                return bool(
+                    parts.scheme == "https" and parts.hostname in {"beograd.rs", "www.beograd.rs"}
+                    and parts.port in {None, 443}
+                    and parts.username is None and parts.password is None
+                    and _WATER_WORK_TITLE.search(title) and _WATER_DISRUPTION.search(body)
+                    and has_service_day(title, body)
+                )
         except ValueError:
             return False
         if not any(f"/servisne-informacije/{section}/" in path
