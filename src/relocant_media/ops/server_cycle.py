@@ -1443,10 +1443,12 @@ async def collect_sources(
 
 
 def prepare_reviewed(
-    engine: Engine, raw_id: int, provider: StructuredAIProvider, output: Path,
+    engine: Engine, raw_id: int, provider: StructuredAIProvider, output: Path, *,
+    public_only: bool = False,
 ) -> dict[str, Any]:
+    options = {"public_only": True} if public_only else {}
     try:
-        return _prepare_reviewed(engine, raw_id, provider, output)
+        return _prepare_reviewed(engine, raw_id, provider, output, **options)
     except SourceUnavailableError as error:
         with Session(engine) as session:
             original = session.get(RawItem, raw_id)
@@ -1458,12 +1460,13 @@ def prepare_reviewed(
         ))
         if new_id is None:
             raise
-        result = _prepare_reviewed(engine, new_id, provider, output)
+        result = _prepare_reviewed(engine, new_id, provider, output, **options)
         return {**result, "replaced_unavailable_raw_item_id": raw_id}
 
 
 def _prepare_reviewed(
-    engine: Engine, raw_id: int, provider: StructuredAIProvider, output: Path,
+    engine: Engine, raw_id: int, provider: StructuredAIProvider, output: Path, *,
+    public_only: bool = False,
 ) -> dict[str, Any]:
     with Session(engine) as session:
         raw = session.get(RawItem, raw_id)
@@ -1502,6 +1505,16 @@ def _prepare_reviewed(
             return {"raw_item_id": raw_id, "status": "skipped",
                     "reason": "event_already_reviewed"}
         members = _event_items(session, anchor=raw, anchor_source=source)
+        if public_only:
+            from relocant_media.ops.gpt_export_receipt import PUBLIC_SOURCE_TYPES
+            from relocant_media.services.gpt_fallback import _registered_public, _registry
+
+            registry = _registry()
+            if not all(policy.ownership in {"official", "media"}
+                       and policy.source_type in PUBLIC_SOURCE_TYPES
+                       and _registered_public(item, policy, registry.get(policy.id))
+                       for item, policy in members):
+                raise ValueError("Резерв GPT допускает только реестровые публичные источники")
         documents = tuple(_document(item) for item, _ in members)
         snapshots = [_snapshot_member(item, policy) for item, policy in members]
         identity = dict(raw_item_id=raw.id, source_id=raw.source_id, article_id=raw.external_id)
@@ -1527,11 +1540,15 @@ def _prepare_reviewed(
         # Source publication policy is enforced on import and delivery, separately
         # from autonomous editorial assessment. Never turn a source gate into an
         # unexamined request for the owner to read every article.
+        prompt_history = [row for row in recent if not public_only or (
+            row["status"] == "published" and row["telegram_message_id"] is not None
+        )]
         outcome = EditorialPipeline(provider, city_profile=profile).run(
             city=source.city, documents=documents,
             recent_publications=[{"id": str(row["id"]), "title": row["title"],
                                   "body": row["body"][:1200], "status": row["status"]}
-                                 for row in recent[:20]], source_update=revision is not None,
+                                 for row in prompt_history[:20]],
+            source_update=revision is not None,
             evergreen=source.source_type == GUIDE_SOURCE_TYPE,
             reader_report=is_reader_report_document(source.id))
     if (draft_text := outcome.draft) is not None:
@@ -1632,6 +1649,24 @@ def _prepare_reviewed(
     (output / f"package-{raw_id}.json").write_text(
         package.model_dump_json(indent=2), encoding="utf-8")
     return result
+
+
+def _process_hosted_gpt(engine: Engine, cycle_id: int, output: Path, key: str) -> dict[str, Any]:
+    from relocant_media.ai.openai_responses import MODEL, OpenAIResponsesProvider
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+
+    with httpx.Client(trust_env=False) as client:
+        reserve = OpenAIResponsesProvider(client, key)
+        provider = ServerAI(reserve, audit_path=output / "ai-calls.jsonl",
+                            provider_name="openai", model_id=MODEL)
+        result = run_hosted_fallback(
+            engine, cycle_id,
+            prepare=lambda raw_id: prepare_reviewed(
+                engine, raw_id, provider, output, public_only=True,
+            ),
+            check_access=reserve.check_access, can_start=reserve.can_start,
+        )
+    return {**result, "model_calls": reserve.calls}
 
 
 def policy_reassessment_ids(
@@ -2037,8 +2072,11 @@ def main() -> None:
                     {"id": str(row["id"]), "title": row["title"], "body": row["body"]}
                     for row in recent[:20]],
             )
-        gpt_fallback_enabled = (
-            not args.submissions_only and os.environ.get("EDITORIAL_GPT_FALLBACK_ENABLED") == "true"
+        hosted_key = (os.environ.get("OPENAI_API_KEY", "").strip()
+                      if not args.submissions_only
+                      and os.environ.get("EDITORIAL_ACTIONS_CHECKPOINT") == "true" else "")
+        gpt_fallback_enabled = not args.submissions_only and (
+            bool(hosted_key) or os.environ.get("EDITORIAL_GPT_FALLBACK_ENABLED") == "true"
         )
         from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
 
@@ -2086,6 +2124,16 @@ def main() -> None:
         if not feedback_status:
             send_feedback()
         result["private_feedback"] = feedback_status
+        if gpt_fallback_enabled:
+            hosted_report: dict[str, Any] = {"status": "not_configured", "model_calls": 0}
+            if hosted_key:
+                try:
+                    hosted_report = _process_hosted_gpt(
+                        engine, result["run_id"], args.output, hosted_key,
+                    )
+                except Exception as error:
+                    hosted_report = {"status": "failed", "error_type": type(error).__name__}
+            result["hosted_gpt_fallback"] = hosted_report
         result["fallback_required"] = (bool(result.get("fallback_required"))
                                        or result["status"] == "PRIMARY_FAILED"
                                        or bool(result.get("processing_errors"))

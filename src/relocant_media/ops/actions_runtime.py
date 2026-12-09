@@ -834,6 +834,27 @@ def _report_fallback_result(run_dir: Path) -> None:
         print(json.dumps({"gpt_fallback_obsolete": safe}), flush=True)
 
 
+def _report_hosted_gpt(run_dir: Path) -> None:
+    try:
+        value = json.loads((run_dir / "server-report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    result = value.get("hosted_gpt_fallback") if isinstance(value, dict) else None
+    if not isinstance(result, dict) or result.get("status") not in (
+        "not_configured", "no_pending_candidates", "provider_unavailable",
+        "budget_or_provider_unavailable", "no_valid_candidates", "processed", "failed",
+    ):
+        return
+    materials = result.get("materials")
+    statuses = ("ready", "human_review", "blocked", "skipped", "failed", "waiting")
+    counts = {status: sum(1 for row in materials[:5]
+                          if isinstance(row, dict) and row.get("status") == status)
+              for status in statuses} if isinstance(materials, list) else {}
+    summary = {"status": result["status"], **_counters(result, ("model_calls",)),
+               "decisions": {status: count for status, count in counts.items() if count}}
+    print(json.dumps({"hosted_gpt_fallback": summary}), flush=True)
+
+
 def _preparation_details(value: object) -> list[dict[str, Any]]:
     token = re.compile(r"[A-Za-z0-9_.:-]{1,40}")
     result: list[dict[str, Any]] = []
@@ -1199,6 +1220,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     env = {**environment, "DATABASE_URL": f"sqlite:///{database.resolve().as_posix()}",
            "RELOCANT_RUNTIME_PLATFORM": "github-actions", "TELEGRAM_MTPROTO_ENABLED": "false",
            "EDITORIAL_ACTIONS_CHECKPOINT": "true"}
+    if mode != "editorial":
+        env.pop("OPENAI_API_KEY", None)
     for name in list(env):
         if name.startswith("EDITORIAL_SSH_") or name in {
             "EDITORIAL_STORAGE_BACKEND", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
@@ -1407,6 +1430,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     _runtime_phase("state_commit_started")
     store.write(ready, busy_sha)
     _runtime_phase("state_committed")
+    if mode == "editorial":
+        _report_hosted_gpt(run_dir)
     if mode in {"editorial", "intake"} and isinstance(drive, SSHStateClient):
         if code == 0 and not projection_failed:
             try:
