@@ -386,7 +386,6 @@ def _apply_request_references(request: dict[str, Any], references: list[dict[str
 def build_request(
     session: Session, *, now: datetime, scheduler_run_id: int | None = None,
     minimum_response_time: timedelta | None = None,
-    include_linked_flights: bool = True,
 ) -> dict[str, Any] | None:
     """Действующие коммунальные предупреждения идут перед обычной очередью резерва."""
     now = _utc(now)
@@ -449,8 +448,6 @@ def build_request(
             for raw_id in sorted(failed, key=lambda raw_id: (
                 raw_id not in urgent, raw_id not in flights, raw_id not in official,
             )):
-                if not include_linked_flights and raw_id in flights:
-                    continue
                 existing = session.get(EditorialRun, raw_id, populate_existing=True)
                 if (existing is not None and flight_review_marker(existing) is None
                         and not eligible_policy_reassessment(session, raw_id, now=now)
