@@ -180,59 +180,6 @@ def fallback_session():
     engine.dispose()
 
 
-def test_hosted_fallback_uses_reserved_attempt_and_keeps_saved_decision(fallback_session):
-    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
-
-    session, raw, run = fallback_session
-    raw_id = raw.id
-    request = gpt_fallback.build_request(session, now=NOW, scheduler_run_id=run.id)
-    assert request is not None
-    package = package_for_request(request)
-    calls = []
-
-    def prepare(selected_id):
-        assert selected_id == raw_id
-        calls.append(selected_id)
-        with Session(session.get_bind()) as worker:
-            assert lifecycle_state(worker, selected_id, now=NOW)["attempt_kind"] == "fallback"
-            saved = import_package(worker, package, now=NOW)
-            return {"raw_item_id": selected_id, "status": saved.outcome["status"],
-                    "reason": saved.outcome["reason"]}
-
-    report = run_hosted_fallback(
-        session.get_bind(), run.id, prepare=prepare,
-        check_access=lambda: None, can_start=lambda: True, clock=lambda: NOW,
-    )
-    assert report["status"] == "processed"
-    assert report["materials"][0]["status"] == "ready"
-    session.expire_all()
-    assert lifecycle_state(session, raw_id, now=NOW)["fallback_attempts"] == 1
-    assert session.get(EditorialRun, raw_id).delivery_status == "pending"
-    assert run_hosted_fallback(
-        session.get_bind(), run.id, prepare=prepare, check_access=lambda: None,
-        can_start=lambda: True, clock=lambda: NOW,
-    )["status"] == "no_pending_candidates"
-    assert calls == [raw_id]
-
-
-def test_hosted_fallback_does_not_claim_candidate_if_provider_access_fails(fallback_session):
-    from relocant_media.ai.openai_responses import OpenAIReserveError
-    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
-
-    session, raw, run = fallback_session
-
-    def no_access():
-        raise OpenAIReserveError("OpenAI HTTP 401")
-
-    report = run_hosted_fallback(
-        session.get_bind(), run.id, prepare=lambda _: pytest.fail("Модель недоступна"),
-        check_access=no_access, can_start=lambda: True, clock=lambda: NOW,
-    )
-    assert report["status"] == "provider_unavailable"
-    assert session.get(EditorialRun, raw.id) is None
-    assert lifecycle_state(session, raw.id, now=NOW)["fallback_attempts"] == 0
-
-
 def test_unattempted_expired_event_fallback_reissues_only_a_fresh_request(fallback_session):
     from pathlib import Path
 

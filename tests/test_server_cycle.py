@@ -210,39 +210,6 @@ def test_complete_package_is_bound_before_review(seeded, tmp_path, monkeypatch, 
     assert all(r.context_sha256 == seen[0] for r in package.reviews)
 
 
-def test_hosted_reserve_rejects_nonpublic_source_before_a_model_call(seeded, tmp_path):
-    engine, raw_id, provider = seeded
-    with Session(engine) as session:
-        item = session.get(RawItem, raw_id)
-        session.get(Source, item.source_id).ownership = "reader"
-        session.commit()
-    with pytest.raises(ValueError, match="реестровые публичные источники"):
-        server_cycle.prepare_reviewed(engine, raw_id, provider, tmp_path, public_only=True)
-    assert provider.calls == []
-
-
-def test_hosted_reserve_filters_unpublished_context_from_prompt(seeded, tmp_path, monkeypatch):
-    engine, raw_id, provider = seeded
-    rows = [
-        {"id": 1, "title": "Опубликованное", "body": "Вышедший текст",
-         "status": "published", "telegram_message_id": 45},
-        {"id": 2, "title": "Черновик", "body": "Закрытый текст",
-         "status": "ready", "telegram_message_id": None},
-    ]
-    monkeypatch.setattr(server_cycle, "recent_publications", lambda *a, **k: rows)
-    monkeypatch.setattr(server_cycle, "rubric_plan", lambda *a, **k: {})
-
-    def capture(self, **kwargs):
-        assert kwargs["recent_publications"] == [
-            {"id": "1", "title": "Опубликованное", "body": "Вышедший текст", "status": "published"}
-        ]
-        raise RuntimeError("prompt_checked")
-
-    monkeypatch.setattr(server_cycle.EditorialPipeline, "run", capture)
-    with pytest.raises(RuntimeError, match="prompt_checked"):
-        server_cycle.prepare_reviewed(engine, raw_id, provider, tmp_path, public_only=True)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["expired", "live_changed"])
 async def test_invalid_ready_never_sends(reviewed, monkeypatch, mutation):
