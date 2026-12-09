@@ -19,7 +19,7 @@ jobs:
       - uses: ./.github/actions/install-python
         with:
           profile: dev
-      - name: Проверка строгого ответа на одну доработку
+      - name: Проверка строгого ответа на один отбор
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PYTHONPATH: src:tests
@@ -31,21 +31,20 @@ jobs:
 
           import httpx
 
+          from relocant_media.ai.models import RankingResult
           from relocant_media.ai.openai_responses import OpenAIResponsesProvider
-          from relocant_media.ai.package import PackageDraft
 
-          schema = PackageDraft.model_json_schema()
-          schema["properties"]["claim_ids"]["items"]["enum"] = ["c1"]
           with httpx.Client(trust_env=False) as client:
               provider = OpenAIResponsesProvider(client, os.environ["OPENAI_API_KEY"])
               raw = provider.generate_json(
-                  task="repair_draft",
-                  system_instruction="Исправь черновик по подтверждённому факту. Верни три поля по схеме.",
-                  prompt="c1: 11 декабря на Цветочной улице Белграда пройдут учебные работы. "
-                         "Убери слово «завтра» из заголовка и используй календарную дату.",
-                  response_schema=schema,
+                  task="rank",
+                  system_instruction="Отклони рекламный текст. Для отказа верни selection: null.",
+                  prompt="Купите абонемент у коммерческого организатора. Есть скидки.",
+                  response_schema=RankingResult.model_json_schema(),
               )
-          result = PackageDraft.model_validate_json(raw)
-          assert result.claim_ids == ("c1",)
-          print(json.dumps({"strict_repair_validated": True, "model_calls": provider.calls}))
+          parsed = json.loads(raw)
+          assert "selection" in parsed
+          result = RankingResult.model_validate(parsed)
+          assert not result.should_process and result.selection is None
+          print(json.dumps({"strict_rank_validated": True, "model_calls": provider.calls}))
           PY
