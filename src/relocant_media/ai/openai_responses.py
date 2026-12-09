@@ -74,7 +74,7 @@ class OpenAIResponsesProvider:
             "model": MODEL, "instructions": system_instruction, "input": prompt,
             "store": False, "max_output_tokens": MAX_OUTPUT_TOKENS,
             "text": {"format": {"type": "json_schema", "name": task,
-                                "schema": response_schema, "strict": False}},
+                                "schema": response_schema, "strict": task == "repair_draft"}},
         }
         if len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_INPUT_BYTES:
             raise OpenAIReserveError("Слишком большой вход GPT")

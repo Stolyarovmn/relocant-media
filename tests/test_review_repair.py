@@ -202,6 +202,33 @@ def test_repair_gets_both_fresh_reviews_and_preserves_all_other_fields():
     assert [e["repair_attempt"] for e in audit] == [0, 0, 1, 1]
 
 
+@pytest.mark.parametrize("channel_mode", ["test", "public"])
+def test_repair_applies_channel_title_and_strict_claim_schema_before_new_reviews(
+    monkeypatch, channel_mode,
+):
+    monkeypatch.setenv("EDITORIAL_CHANNEL_MODE", channel_mode)
+    value, provider = initial(), Provider()
+    if channel_mode == "public":
+        outcome = value.outcome
+        draft = outcome.draft.model_copy(update={"title": "Первый заголовок"})
+        value = value.model_copy(update={"outcome": outcome.model_copy(update={"draft": draft})})
+    expected_title = ("[тестовый запуск] Уточнённый заголовок" if channel_mode == "test"
+                      else "Уточнённый заголовок")
+    response_title = ("Уточнённый заголовок" if channel_mode == "test"
+                      else "[тестовый запуск] Уточнённый заголовок")
+    provider.responses = [*reviews(True), {**repaired(value), "title": response_title}, *reviews()]
+    result = review_with_repairs(value, provider, lambda: documents(value))
+    assert result.outcome.draft.title == expected_title
+    repair = provider.calls[2]
+    assert repair["response_schema"]["additionalProperties"] is False
+    allowed = json.loads(repair["prompt"])["allowed_claim_ids"]
+    assert repair["response_schema"]["properties"]["claim_ids"]["items"]["enum"] == allowed
+    assert [call["task"] for call in provider.calls[3:]] == [
+        "independent_facts", "independent_utility",
+    ]
+    assert all(r.draft_sha256 == draft_sha256(result.outcome.draft) for r in result.reviews)
+
+
 def test_two_repairs_maximum_and_last_hold_survives():
     value, provider = initial(), Provider()
     provider.responses = [*reviews(True), repaired(value), *reviews(True),
@@ -221,7 +248,9 @@ def test_unchanged_repair_cannot_reroll_failed_reviews():
     assert result.reviews[0].verdict=="hold"
 
 
-@pytest.mark.parametrize("mutation", ["unknown_claim", "duplicate", "prefix", "extra", "invalid"])
+@pytest.mark.parametrize(
+    "mutation", ["unknown_claim", "duplicate", "empty_title", "extra", "invalid"],
+)
 def test_invalid_repairs_fail_closed_without_final_approval(mutation):
     value, provider = initial(), Provider()
     draft = repaired(value)
@@ -229,8 +258,8 @@ def test_invalid_repairs_fail_closed_without_final_approval(mutation):
         draft["claim_ids"] = ["unsupported"]
     elif mutation == "duplicate":
         draft["claim_ids"] *= 2
-    elif mutation == "prefix":
-        draft["title"] = "Без пометки"
+    elif mutation == "empty_title":
+        draft["title"] = "[тестовый запуск]"
     elif mutation == "extra":
         draft["reviews"] = "approve"
     provider.responses = [*reviews(True), "invalid" if mutation == "invalid" else draft]

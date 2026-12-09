@@ -20,7 +20,7 @@ from relocant_media.ai.independent_reviews import (
     review_context_profile,
     reviewed_package,
 )
-from relocant_media.ai.models import EvidenceDocument, RussianDraft
+from relocant_media.ai.models import EvidenceDocument
 from relocant_media.ai.package import (
     EditorialPackage,
     PackageDraft,
@@ -34,7 +34,11 @@ from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.draft_language import draft_language_reason
 from relocant_media.domain.freshness import draft_date_reason, publication_date_context
 from relocant_media.domain.policy import AUTO_PUBLISH_CATEGORIES
-from relocant_media.domain.presentation import title_instruction, valid_title_presentation
+from relocant_media.domain.presentation import (
+    presentation_title,
+    title_instruction,
+    valid_title_presentation,
+)
 from relocant_media.domain.sensitivity import sensitive_topic_reason
 from relocant_media.domain.water_bulletin import draft_water_tanker_reason
 
@@ -53,6 +57,9 @@ def review_with_repairs(
     supported = {
         claim.claim_id for claim in package.outcome.verification.claims if claim.supported
     } & {claim.claim_id for claim in package.outcome.claims.claims}
+    repair_schema = PackageDraft.model_json_schema()
+    if supported:
+        repair_schema["properties"]["claim_ids"]["items"]["enum"] = sorted(supported)
     current = package
     for attempt in range(max_repairs + 1):
         comments: list[dict[str, Any]] = []
@@ -147,12 +154,13 @@ def review_with_repairs(
                 **({"source_local_dates": source_local_dates} if source_local_dates else {}),
                 **({"source_road_windows": source_road_windows} if source_road_windows else {}),
             }),
-            response_schema=RussianDraft.model_json_schema(),
+            response_schema=repair_schema,
         )
         try:
             draft = PackageDraft.model_validate_json(raw)
         except ValidationError as error:
             raise StructuredOutputError("invalid repaired draft") from error
+        draft = draft.model_copy(update={"title": presentation_title(draft.title.strip())})
         if current.presentation is not None:
             from relocant_media.services.editorial_products import present_draft
 
