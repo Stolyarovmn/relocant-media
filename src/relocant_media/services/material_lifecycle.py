@@ -1657,7 +1657,9 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
     cache = _SweepCache(objects, records, reviews, _reviewed_event_candidates(session, city),
                         ReviewedEventInputs())
     selected_closed = closed_ids if raw_ids is None else closed_ids & raw_ids
-    due, recovery_due, audits, fallback, excluded = [], [], [], [], set(selected_closed)
+    due: list[int] = []
+    recovery_due: list[int] = []
+    audits, fallback, excluded = [], [], set(selected_closed)
     blocked = [raw_id for raw_id in selected_closed
                if _read_record_from_cache(cache, city, raw_id).details.get("state") == "blocked"]
     session.info["material_lifecycle_cache"] = cache
