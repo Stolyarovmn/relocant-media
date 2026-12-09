@@ -20,6 +20,7 @@ from relocant_media.ingestion.persistence import capture_collected_batch, sync_s
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.material_lifecycle import (
     MATERIAL_TTL,
+    TASK_TYPE,
     LifecycleBlockedError,
     admit_queued_fallback,
     adopt_fallback_request,
@@ -162,6 +163,7 @@ def test_planned_water_in_city_news_has_editorial_priority_but_retains_existing_
 @pytest.mark.parametrize("kind", ["water", "road"])
 @pytest.mark.parametrize("obstacle", [
     None, "changed", "hard_deadline", "with_post", "owner", "different_error", "queued_reply",
+    "old_snapshot",
 ])
 def test_only_fresh_unpublished_official_notice_can_repeat_after_bad_review_format(
     session, kind, obstacle,
@@ -198,7 +200,7 @@ def test_only_fresh_unpublished_official_notice_can_repeat_after_bad_review_form
     sweep = sweep_materials(session, city="belgrade", now=deadline, reissue_event_fallback=True)
     state = lifecycle_state(session, 1, now=deadline)
     assert state["deadline_at"] == (NOW + MATERIAL_TTL).isoformat()
-    if obstacle not in {None, "queued_reply"}:
+    if obstacle not in {None, "queued_reply", "old_snapshot"}:
         assert state["state"] == "blocked" and sweep.due_ids == ()
         return
     assert sweep.due_ids == (1,) and state["attempts"] == 2 and state["fallback_attempts"] == 0
@@ -210,10 +212,30 @@ def test_only_fresh_unpublished_official_notice_can_repeat_after_bad_review_form
         return
     assert before_attempt(session, 1, now=deadline)
     assert lifecycle_state(session, 1, now=deadline)["attempts"] == 3
-    after_error(session, 1, "StructuredOutputError", now=deadline)
-    assert lifecycle_state(session, 1, now=deadline)["state"] == "blocked"
-    assert sweep_materials(session, city="belgrade", now=deadline,
-                           reissue_event_fallback=True).due_ids == ()
+    if obstacle == "old_snapshot":
+        # Состояние, сохранённое прежним выпуском после третьей попытки.
+        record = session.scalar(select(SchedulerRun).where(SchedulerRun.task_type == TASK_TYPE))
+        assert record is not None
+        record.status = "blocked"
+        record.finished_at = deadline
+        record.details = {
+            **record.details, "state": "blocked", "next_action": None,
+            "reason": "fallback_deadline_exceeded", "last_error_type": "GeminiWorkerError",
+        }
+    else:
+        after_error(session, 1, "GeminiWorkerError", now=deadline)
+    sweep = sweep_materials(session, city="belgrade", now=deadline, reissue_event_fallback=True)
+    assert sweep.due_ids == () and sweep.fallback_ids == (1,)
+    state = lifecycle_state(session, 1, now=deadline)
+    assert state["fallback_reissued_at"] == deadline.isoformat()
+    assert state["previous_fallback_deadline_at"] == deadline.isoformat()
+    assert state["fallback_deadline_at"] == (deadline + timedelta(minutes=30)).isoformat()
+    assert state["deadline_at"] == (NOW + MATERIAL_TTL).isoformat()
+    assert state["fallback_attempts"] == 0 and state["attempts"] == 3
+    expired = deadline + timedelta(minutes=31)
+    assert lifecycle_state(session, 1, now=expired)["reason"] == "fallback_deadline_exceeded"
+    assert sweep_materials(session, city="belgrade", now=expired,
+                           reissue_event_fallback=True).fallback_ids == ()
 
 
 def test_crashed_attempt_has_lease_and_does_not_reset_count(session):

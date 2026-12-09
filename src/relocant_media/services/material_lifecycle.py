@@ -67,6 +67,10 @@ TERMINAL_STATES = frozenset({"published", "blocked"})
 PUBLISHED_TRANSPORT_DUPLICATE = "lifecycle_published_transport_duplicate"
 _QUEUED_FALLBACK_SCOPE = "queued_fallback_reply_raw_id"
 _REVIEW_FORMAT_RECOVERY = "official_review_format_recovery"
+_MODEL_ERRORS = frozenset({
+    "StructuredOutputError", "GeminiWorkerError", "GeminiCallTimeout", "GeminiQuotaCooldown",
+    "AttemptInterrupted",
+})
 
 
 class LifecycleBlockedError(ValueError):
@@ -645,23 +649,32 @@ def _reissue_unattempted_event_fallback(
     record.finished_at = None
 
 
-def _resume_official_review_after_format_error(
+def _recover_official_review_after_format_error(
     session: Session, record: SchedulerRun, *, now: datetime,
 ) -> bool:
-    """Один повтор после технического сбоя и истечения неиспользованного резерва."""
+    """Один повтор и одно действующее окно для оставшейся попытки GPT."""
     data = record.details
     raw_id = data.get("raw_item_id")
+    recovered_at = data.get("review_format_recovered_at")
+    last_error = data.get("last_error_type")
+    first_recovery = recovered_at is None
+    error_types = {"StructuredOutputError"} if first_recovery else _MODEL_ERRORS
     if (type(raw_id) is not int or data.get("lifecycle_root_raw_id")
-            or data.get("replacement_raw_item_id") or "review_format_recovered_at" in data
-            or data.get("last_error_type") != "StructuredOutputError"
-            or data.get("attempts") != PRIMARY_ATTEMPTS or data.get("fallback_attempts") != 0
+            or data.get("replacement_raw_item_id") or "fallback_reissued_at" in data
+            or not isinstance(last_error, str) or last_error not in error_types
+            or data.get("attempts") != _primary_attempt_limit(data)
+            or data.get("fallback_attempts") != 0
             or data.get("delivery_attempts") != 0 or data.get("audit_attempts") != 0
             or data.get("attempt_records")
             or not _validate({**data, "state": "waiting_fallback", "next_action": "fallback",
                               "next_attempt_at": now.isoformat()})):
         return False
     try:
-        if not _stamp(data["fallback_deadline_at"]) <= now < _stamp(data["deadline_at"]):
+        previous_deadline = _stamp(data["fallback_deadline_at"])
+        hard_deadline = _stamp(data["deadline_at"])
+        if not previous_deadline <= now < hard_deadline:
+            return False
+        if not first_recovery and not previous_deadline <= _stamp(recovered_at) <= now:
             return False
         raw, source, run, post = _objects(session, raw_id)
         if (run is not None or post is not None or source.city != "belgrade"
@@ -682,8 +695,15 @@ def _resume_official_review_after_format_error(
         Submission.payload["raw_item_id"].as_integer() == raw_id,
     ).limit(1)) is not None:
         return False
-    _set(record, now=now, state="waiting", action="retry_prepare", next_at=now,
-         reason=_REVIEW_FORMAT_RECOVERY, review_format_recovered_at=now.isoformat())
+    if first_recovery:
+        _set(record, now=now, state="waiting", action="retry_prepare", next_at=now,
+             reason=_REVIEW_FORMAT_RECOVERY, review_format_recovered_at=now.isoformat())
+    else:
+        deadline = min(hard_deadline, now + FALLBACK_WAIT)
+        _set(record, now=now, state="waiting_fallback", action="fallback", next_at=now,
+             reason="official_review_fallback_reissued", fallback_reissued_at=now.isoformat(),
+             previous_fallback_deadline_at=previous_deadline.isoformat(),
+             fallback_deadline_at=deadline.isoformat())
     record.finished_at = None
     return True
 
@@ -902,6 +922,9 @@ def _fallback_or_block(session: Session, record: SchedulerRun, run: EditorialRun
                        reason: str = "primary_attempt_budget_exhausted") -> None:
     if record.details["fallback_attempts"] >= FALLBACK_ATTEMPTS:
         _block(session, record, run, post, now=now, reason="attempt_budget_exhausted")
+    elif (record.details.get("review_format_recovered_at") is not None
+          and _recover_official_review_after_format_error(session, record, now=now)):
+        return
     else:
         deadline = min(_stamp(record.details["deadline_at"]), now+FALLBACK_WAIT)
         if record.details.get("fallback_deadline_at"):
@@ -1633,7 +1656,7 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
             _adopt_visible_water_date(session, record, now=now)
         elif (reissue_event_fallback
                 and record.details.get("reason") == "fallback_deadline_exceeded"):
-            if not _resume_official_review_after_format_error(session, record, now=now):
+            if not _recover_official_review_after_format_error(session, record, now=now):
                 _reissue_unattempted_event_fallback(session, record, now=now)
     session.flush()
     closed_ids = {row.details["raw_item_id"] for row in records.values()
