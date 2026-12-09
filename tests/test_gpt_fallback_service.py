@@ -237,6 +237,8 @@ def test_unattempted_expired_event_fallback_reissues_only_a_fresh_request(fallba
     fresh_request = gpt_fallback.build_request(session, now=later, scheduler_run_id=cycle.id)
     assert fresh_request is not None
     assert fresh_request["candidates"][0]["respond_by"] == reissued["fallback_deadline_at"]
+    assert "fallback_reissued_at" not in early_request["candidates"][0]
+    assert fresh_request["candidates"][0]["fallback_reissued_at"] == "2026-11-22T20:45:00Z"
     place = fresh_request["candidates"][0]["presentation_by_rubric"]["weekend"]["event_place"]
     assert place["starts_at"] == "2026-11-23T18:00:00+01:00"
     with pytest.raises(gpt_fallback.FallbackValidationError, match="раньше нового окна"):

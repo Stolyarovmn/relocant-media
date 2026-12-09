@@ -105,6 +105,7 @@ class _CandidateRequest(StrictModel):
     presentation_by_rubric: dict[str, EditorialPresentation]
     flight_review_parent: PublishedPostReference | None = None
     respond_by: AwareDatetime | None = None
+    fallback_reissued_at: AwareDatetime | None = None
 
 
 class _FallbackRequest(StrictModel):
@@ -358,6 +359,8 @@ def _candidate_request(
             for rubric in profile.rubrics
         },
     }
+    if (reissued := fallback_reissued_at(session, raw_id)) is not None:
+        request["fallback_reissued_at"] = reissued.isoformat().replace("+00:00", "Z")
     parent = flight_review_reference(
         session, session.get(EditorialRun, raw_id), city=profile.city_id, now=now,
     )
@@ -702,6 +705,9 @@ def validate_fallback_candidate(
         excluded = {"respond_by"}
         if requested.flight_review_parent is None:
             excluded.add("flight_review_parent")
+        if requested.fallback_reissued_at is None:
+            excluded.add("fallback_reissued_at")
+            expected.pop("fallback_reissued_at", None)
         if requested.model_dump(mode="json", exclude=excluded) != expected:
             raise FallbackValidationError(
                 "Снимок события или оформления изменился после запроса", code="snapshot_changed",
