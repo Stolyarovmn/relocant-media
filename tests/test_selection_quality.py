@@ -26,6 +26,7 @@ from relocant_media.ai.models import (
 )
 from relocant_media.ai.package import canonical_json, context_sha256
 from relocant_media.ai.pipeline import EditorialPipeline
+from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.ai.selection import selection_reason
 from relocant_media.domain.city_profile import CityEditorialProfile, load_city_profile
 from relocant_media.domain.freshness import publication_date_context
@@ -156,6 +157,34 @@ def test_water_notice_retries_selection_with_verbatim_evidence() -> None:
     correction = json.loads(provider.requests[1]["prompt"])["correction"]
     assert "непрерывный фрагмент из его evidence.body" in correction
     assert "исходные язык, алфавит и знаки препинания" in correction
+
+
+@pytest.mark.parametrize("valid_retry", [True, False])
+def test_invalid_rank_format_gets_one_retry_with_field_names(valid_retry) -> None:
+    profile = load_city_profile("belgrade")
+    valid_selection = brief(profile)
+    invalid = _ranking().model_copy(update={
+        "selection": valid_selection.model_copy(update={"audience": "Дом"}),
+    })
+    valid = _ranking().model_copy(update={"selection": valid_selection})
+    provider = CorrectedRankingProvider(
+        {"rank": invalid, "claims": _claims(), "verify": _verification(), "draft": _draft()},
+        valid if valid_retry else invalid,
+    )
+    pipeline = EditorialPipeline(provider, city_profile=profile)
+    if valid_retry:
+        result = pipeline.run(city="belgrade", documents=(_document(),))
+        assert result.status == PublicationStatus.READY
+        assert provider.calls == ["rank", "rank", "claims", "verify", "draft"]
+    else:
+        with pytest.raises(StructuredOutputError) as error:
+            pipeline.run(city="belgrade", documents=(_document(),))
+        assert error.value.stage == "rank"
+        assert error.value.invalid_fields == ("selection",)
+        assert provider.calls == ["rank", "rank"]
+    correction = json.loads(provider.requests[1]["prompt"])["correction"]
+    assert "Поля, требующие проверки: selection." in correction
+    assert "Дом" not in correction
 
 
 @pytest.mark.parametrize("corrected", [True, False])
