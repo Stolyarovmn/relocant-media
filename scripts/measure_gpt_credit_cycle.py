@@ -8,11 +8,13 @@ from time import monotonic
 from unittest.mock import patch
 
 import httpx
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from test_gpt_fallback_service import seed_fallback
 
 from relocant_media.ai.openai_responses import MODEL, OpenAIResponsesProvider
+from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
 from relocant_media.ops.server_cycle import ServerAI, prepare_reviewed
 from relocant_media.services.editorial import _document
@@ -26,6 +28,7 @@ def main():
     now = datetime.now(UTC)
     starts = (now + timedelta(days=1)).strftime("%d.%m.%Y.")
     usage = []
+    repair_failures = []
 
     def record_usage(response):
         if response.request.url.path != "/v1/responses":
@@ -68,12 +71,24 @@ def main():
         ):
             reserve = OpenAIResponsesProvider(client, key)
             provider = ServerAI(reserve, provider_name="openai", model_id=MODEL)
+
+            def prepare(raw_id):
+                try:
+                    return prepare_reviewed(engine, raw_id, provider, output, public_only=True)
+                except StructuredOutputError as error:
+                    cause = error.__cause__
+                    repair_failures.append({
+                        "reason": str(error),
+                        "fields": [{"field": list(item["loc"]), "error": item["type"]}
+                                   for item in cause.errors(include_input=False)
+                                   ] if isinstance(cause, ValidationError) else [],
+                    })
+                    raise
+
             outcome = run_hosted_fallback(
                 engine, cycle_id, check_access=reserve.check_access,
                 can_start=reserve.can_start, clock=lambda: now,
-                prepare=lambda raw_id: prepare_reviewed(
-                    engine, raw_id, provider, output, public_only=True,
-                ),
+                prepare=prepare,
             )
     engine.dispose()
     totals = Counter()
@@ -88,6 +103,7 @@ def main():
                        if key in {"status", "reason", "error_type"}}
                       for item in outcome["materials"]],
         "responses": usage,
+        "format_errors": repair_failures,
         "totals": dict(totals),
         "wall_seconds": round(monotonic() - started, 1),
     }, ensure_ascii=False), flush=True)
