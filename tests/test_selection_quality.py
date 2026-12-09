@@ -153,7 +153,9 @@ def test_water_notice_retries_selection_with_verbatim_evidence() -> None:
     )
     assert result.status == PublicationStatus.READY
     assert provider.calls == ["rank", "rank", "claims", "verify", "draft"]
-    assert "no merged passages" in json.loads(provider.requests[1]["prompt"])["correction"]
+    correction = json.loads(provider.requests[1]["prompt"])["correction"]
+    assert "непрерывный фрагмент из его evidence.body" in correction
+    assert "исходные язык, алфавит и знаки препинания" in correction
 
 
 @pytest.mark.parametrize("corrected", [True, False])
