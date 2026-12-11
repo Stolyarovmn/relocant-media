@@ -20,7 +20,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from relocant_media.domain.attention import normalize
@@ -192,26 +192,17 @@ class _DeliveryTimes:
 
 
 def _queue_scope(
-    title: str, body: str, local_places: re.Pattern[str], outside_headlines: tuple[str, ...],
+    title: str, lead: str, local_places: re.Pattern[str] | None,
+    outside_headlines: tuple[str, ...],
 ) -> QueueScope:
     headline = f" {normalize(title)} "
-    local = bool(local_places.search(normalize(f"{title}\n{body[:500]}")))
+    local = local_places is not None and bool(
+        local_places.search(normalize(f"{title}\n{lead}")),
+    )
     outside = any(phrase in headline for phrase in outside_headlines)
     if local == outside:
         return "unknown"
     return "local" if local else "outside"
-
-
-def _fresh_on_arrival(raw: RawItem, source_type: str, zone: ZoneInfo) -> bool:
-    try:
-        arrival = evidence_freshness(
-            raw.title, raw.body, raw.published_at, raw.ingested_at,
-            precision=raw.published_at_precision, source_type=source_type,
-            verified_at=raw.ingested_at, timezone_name=zone.key,
-        )
-    except ValueError:
-        return False
-    return arrival.action == "keep"
 
 
 def editorial_flow(
@@ -254,7 +245,15 @@ def editorial_flow(
         )
         if closed_at is None or raw.id in counted or raw.ingested_at >= closed_at:
             continue
-        if not _fresh_on_arrival(raw, source_type, zone):
+        try:
+            arrival = evidence_freshness(
+                raw.title, raw.body, raw.published_at, raw.ingested_at,
+                precision=raw.published_at_precision, source_type=source_type,
+                verified_at=raw.ingested_at, timezone_name=zone.key,
+            )
+        except ValueError:
+            continue
+        if arrival.action != "keep":
             continue
         counted.add(raw.id)
         expiry[closed_at.astimezone(zone).date(), raw.source_id, reason] += 1
@@ -262,11 +261,10 @@ def editorial_flow(
     profile = load_city_profile(city, cities_root=cities_root)
     hints = load_queue_locality_hints(city, cities_root=cities_root)
     city_names = (*profile.geography.city_aliases, *hints.place_aliases)
-    local_names = (normalize(name) for name in city_names)
+    local_names = "|".join(re.escape(value) for name in city_names if (value := normalize(name)))
     local_places = re.compile(
-        r"(?<!\w)(?:" + "|".join(re.escape(name) for name in local_names if name)
-        + r")(?:[aeiu]|om|[аеёиуы]|ом)?(?!\w)",
-    )
+        rf"(?<!\w)(?:{local_names})(?:[aeiu]|om|[аеёиуы]|ом)?(?!\w)",
+    ) if local_names else None
     outside_headlines = tuple(
         f" {normalized} " for phrase in hints.outside_headline_phrases
         if (normalized := normalize(phrase))
@@ -274,20 +272,19 @@ def editorial_flow(
     received: Counter[tuple[date, QueueScope]] = Counter()
     expired_by_arrival: Counter[tuple[date, QueueScope]] = Counter()
     arrivals = session.execute(
-        select(RawItem, Source.source_type)
+        select(RawItem.id, RawItem.ingested_at, RawItem.title, func.substr(RawItem.body, 1, 500))
         .join(Source, Source.id == RawItem.source_id)
         .where(public_sources, RawItem.ingested_at.between(start, now))
         .execution_options(yield_per=100),
     )
-    for raw, source_type in arrivals:
-        if raw.id not in counted and not _fresh_on_arrival(raw, source_type, zone):
-            continue
-        key = raw.ingested_at.astimezone(zone).date(), _queue_scope(
-            raw.title, raw.body, local_places, outside_headlines,
+    for row in arrivals:
+        raw_id, ingested_at, title, lead = cast(tuple[int, datetime, str, str], row)
+        arrival_key = ingested_at.astimezone(zone).date(), _queue_scope(
+            title, lead, local_places, outside_headlines,
         )
-        received[key] += 1
-        if raw.id in counted:
-            expired_by_arrival[key] += 1
+        received[arrival_key] += 1
+        if raw_id in counted:
+            expired_by_arrival[arrival_key] += 1
 
     measured: dict[tuple[date, str], _DeliveryTimes] = defaultdict(_DeliveryTimes)
     delivered = session.execute(

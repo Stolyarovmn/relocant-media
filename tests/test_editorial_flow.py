@@ -98,7 +98,7 @@ def test_expiry_uses_confirmed_closures_and_first_attempts_by_local_day():
     }]
 
 
-def test_queue_locality_attributes_expiry_to_fresh_arrival_not_source_or_closure_day():
+def test_queue_locality_attributes_expiry_to_arrival_not_source_or_closure_day():
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     yesterday = MIDNIGHT - timedelta(minutes=30)
@@ -120,6 +120,7 @@ def test_queue_locality_attributes_expiry_to_fresh_arrival_not_source_or_closure
         unknown.title = "Saopštenje o radovima"
         stale = item(session, NATIONAL, yesterday - timedelta(days=8), yesterday)
         stale.title = local.title
+        closed(session, stale, NOW)
         private = item(session, "private", yesterday, yesterday)
         private.title = outside.title
         session.commit()
@@ -128,15 +129,41 @@ def test_queue_locality_attributes_expiry_to_fresh_arrival_not_source_or_closure
     city = saved["cities"][0]
     previous, today = city["editorial_flow"]["days"][-2:]
     assert previous["queue_locality"] == {
-        "local": {"received": 1, "expired_unreviewed": 1},
+        "local": {"received": 2, "expired_unreviewed": 1},
         "outside": {"received": 1, "expired_unreviewed": 0},
         "unknown": {"received": 2, "expired_unreviewed": 0},
     }
     assert today["expired_unreviewed"][0]["count"] == 1
     assert today["queue_locality"]["local"]["expired_unreviewed"] == 0
     daily = build_status(saved, city="belgrade", now=NOW)
-    assert "| 2026-11-21 | 1 / 1 | 1 / 0 | 2 / 0 |" in markdown(daily)
-    assert "| Последние 7 полных дней | 1 / 1 | 1 / 0 | 2 / 0 |" in markdown(daily)
+    assert "| 2026-11-21 | 2 / 1 | 1 / 0 | 2 / 0 |" in markdown(daily)
+    assert "| Последние 7 полных дней | 2 / 1 | 1 / 0 | 2 / 0 |" in markdown(daily)
+
+
+def test_queue_locality_uses_city_profile_without_optional_place_hints(tmp_path):
+    city_dir = tmp_path / "belgrade"
+    city_dir.mkdir()
+    profile = ROOT / "cities" / "belgrade" / "editorial.yaml"
+    (city_dir / profile.name).write_bytes(profile.read_bytes())
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(source(NATIONAL, "media"))
+        session.flush()
+        local = item(session, NATIONAL, MIDNIGHT, MIDNIGHT)
+        local.title = "Radovi u Beogradu"
+        unknown = item(session, NATIONAL, MIDNIGHT, MIDNIGHT)
+        unknown.title = "Radovi u Novom Sadu"
+        session.commit()
+        report = editorial_flow(
+            session, "belgrade", {NATIONAL}, now=NOW, zone=ZONE, cities_root=tmp_path,
+        )
+
+    assert report["days"][-1]["queue_locality"] == {
+        "local": {"received": 1, "expired_unreviewed": 0},
+        "outside": {"received": 0, "expired_unreviewed": 0},
+        "unknown": {"received": 1, "expired_unreviewed": 0},
+    }
 
 
 def test_daily_report_reads_measured_latency_and_allowlists_aggregate_fields(monkeypatch):
