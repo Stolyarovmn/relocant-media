@@ -13,6 +13,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from relocant_media.domain.audience import (
+    local_flight_change,
+    local_road_closure,
+    local_utility_notice,
+)
 from relocant_media.domain.event_map_policy import event_map_review_reason
 from relocant_media.domain.map_links import is_map_event_url
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START, QUIET_ZONE
@@ -23,6 +28,15 @@ from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
 _TOKEN = re.compile(r"[a-zA-Z0-9_.:-]{1,80}")
 _PRIMARY_STAGES = ("collection", "candidate_selection", "batch_preselection", "material_review",
                    "remaining_scan")
+_CITY_NAMES = ("Белград", "Београд", "Beograd", "Belgrade")
+_CITY_MENTION = re.compile(r"\b(?:" + "|".join(_CITY_NAMES) + r")\w*\b", re.I)
+_OUTSIDE_CITY_TRANSPORT = re.compile(
+    r"\b(?:пограничн\w*\s+переход\w*|авиарейс\w*|авиакомпани\w*|перел[её]т\w*)\b",
+    re.I,
+)
+_UTILITY_NOTICE_SOURCES = frozenset(
+    {"bvk_planned_works", "bvk_outage_news", "beoelektrane_network_works"},
+)
 
 
 def _token(value: object) -> str | None:
@@ -50,6 +64,47 @@ def _safe_durations(value: object, names: tuple[str, ...]) -> dict[str, float]:
         if isinstance(seconds := value.get(name), (int, float))
         and not isinstance(seconds, bool) and 0 <= seconds <= 24 * 60 * 60
     }
+
+
+def _map_applicability(
+    outcome: dict[str, Any], message_id: int, category: str, title: str, body: str,
+    source_id: str | None,
+) -> bool | None:
+    """Whether the city map applies, independently of a confirmed delivery."""
+    package = outcome.get("_package")
+    package = package if isinstance(package, dict) else {}
+    presentation = package.get("presentation")
+    if isinstance(presentation, dict) and (
+        presentation.get("event_place") or presentation.get("native_map")
+    ):
+        return True
+    receipt = outcome.get("_rich_delivery")
+    if (isinstance(receipt, dict) and receipt.get("message_ids") == [message_id]
+            and isinstance(url := receipt.get("map_url"), str) and is_map_event_url(url)):
+        return True
+    if event_map_review_reason(None, category, title, body, current_delivery=True, city="belgrade"):
+        return True
+    if category == "transport":
+        if source_id == "bgsaobracaj_notices" or local_road_closure(title, body, _CITY_MENTION):
+            return True
+        lead = body.partition("\n\n")[0]
+        if (_OUTSIDE_CITY_TRANSPORT.search(f"{title}\n{lead}")
+                or local_flight_change(title, body, _CITY_NAMES)):
+            return False
+        return None
+    if category == "utilities":
+        if source_id and (source_id in _UTILITY_NOTICE_SOURCES
+                          or source_id.startswith("eds_belgrade_outages_")):
+            return True
+        evidence = package.get("evidence")
+        if isinstance(evidence, dict) and all(isinstance(evidence.get(key), str) for key in (
+            "source_id", "url", "title", "body",
+        )):
+            if local_utility_notice(evidence["source_id"], evidence["url"], evidence["title"],
+                                    evidence["body"]):
+                return True
+        return None
+    return False
 
 
 def _map_button_evidence(outcome: dict[str, Any], message_id: int) -> str:
@@ -91,8 +146,9 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
     with closing(sqlite3.connect(uri, uri=True)) as db:
         rows = db.execute(
             """SELECT post.telegram_message_id, post.category, editorial_run.outcome,
-                      post.title, post.body, editorial_run.raw_item_id
+                      post.title, post.body, editorial_run.raw_item_id, raw_item.source_id
                FROM post JOIN editorial_run ON editorial_run.post_id = post.id
+               LEFT JOIN raw_item ON raw_item.id = editorial_run.raw_item_id
                WHERE post.city = 'belgrade' AND editorial_run.delivery_status = 'sent'
                  AND post.telegram_message_id IS NOT NULL
                  AND julianday(post.published_at) >= julianday(?)
@@ -100,20 +156,24 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                ORDER BY post.published_at, post.id""", bounds,
         ).fetchall()
         map_posts: dict[int, tuple[str, str]] = {}
+        unknown_map_posts: dict[int, tuple[str, str]] = {}
         standalone: set[int] = set()
         roundups: dict[int, int] = {}
         messages: dict[int, list[RoundupProof]] = {}
-        for message_id, category, raw, title, body, raw_id in rows:
+        for message_id, category, raw, title, body, raw_id, source_id in rows:
             outcome = json.loads(raw)
             messages.setdefault(message_id, []).append(
                 RoundupProof(raw_id, title, body, outcome),
             )
-            if category in {"transport", "utilities"} or event_map_review_reason(
-                None, category, title, body, current_delivery=True, city="belgrade",
-            ) is not None:
+            applies = _map_applicability(outcome, message_id, category, title, body, source_id)
+            if applies:
                 _, previous = map_posts.get(message_id, (category, "receipt_not_recorded"))
                 if previous != "confirmed":
                     map_posts[message_id] = (category, _map_button_evidence(outcome, message_id))
+            elif applies is None:
+                unknown_map_posts[message_id] = (
+                    category, _map_button_evidence(outcome, message_id),
+                )
         unconfirmed_roundups = []
         for message_id, members in messages.items():
             if confirmed_roundup(message_id, members):
@@ -190,6 +250,11 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         for message_id, (category, reason) in map_posts.items() if reason != "confirmed"
     ]
     unconfirmed = [row["message_id"] for row in unconfirmed_details]
+    unknown_applicability = [
+        {"message_id": message_id, "category": category, "delivery_evidence": evidence}
+        for message_id, (category, evidence) in unknown_map_posts.items()
+        if message_id not in map_posts
+    ]
     confirmed_count = len(map_posts) - len(unconfirmed)
     by_category: dict[str, dict[str, int]] = {}
     for category, reason in map_posts.values():
@@ -207,10 +272,12 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         "unconfirmed_roundups": unconfirmed_roundups,
         "map_button_delivery_unconfirmed": unconfirmed,
         "map_button_unconfirmed_details": unconfirmed_details,
+        "map_button_applicability_unknown": unknown_applicability,
         "map_button_coverage": {
             "posts": len(map_posts),
             "confirmed_at_send": confirmed_count,
             "unconfirmed": len(unconfirmed),
+            "unknown_applicability": len(unknown_applicability),
             "confirmed_percent": round(100 * confirmed_count / len(map_posts), 1)
             if map_posts else None,
             "by_category": by_category,
