@@ -13,12 +13,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from relocant_media.domain.audience import (
-    local_flight_change,
-    local_road_closure,
-    local_utility_notice,
-)
+from relocant_media.domain.audience import local_road_closure, local_utility_notice
 from relocant_media.domain.event_map_policy import event_map_review_reason
+from relocant_media.domain.flight_notices import city_carriers
 from relocant_media.domain.map_links import is_map_event_url
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START, QUIET_ZONE
 from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
@@ -31,12 +28,12 @@ _PRIMARY_STAGES = ("collection", "candidate_selection", "batch_preselection", "m
 _CITY_NAMES = ("Белград", "Београд", "Beograd", "Belgrade")
 _CITY_MENTION = re.compile(r"\b(?:" + "|".join(_CITY_NAMES) + r")\w*\b", re.I)
 _OUTSIDE_CITY_TRANSPORT = re.compile(
-    r"\b(?:пограничн\w*\s+переход\w*|авиарейс\w*|авиакомпани\w*|перел[её]т\w*)\b",
+    r"\b(?:пограничн\w*\s+переход\w*|погранпереход\w*|"
+    r"авиарейс\w*|авиакомпани\w*|перел[её]т\w*)\b",
     re.I,
 )
-_UTILITY_NOTICE_SOURCES = frozenset(
-    {"bvk_planned_works", "bvk_outage_news", "beoelektrane_network_works"},
-)
+_FLIGHT = re.compile(r"\bрейс\w*\b", re.I)
+_WATER_NOTICE_SOURCES = frozenset({"bvk_planned_works", "bvk_outage_news"})
 
 
 def _token(value: object) -> str | None:
@@ -88,12 +85,16 @@ def _map_applicability(
         if source_id == "bgsaobracaj_notices" or local_road_closure(title, body, _CITY_MENTION):
             return True
         lead = body.partition("\n\n")[0]
-        if (_OUTSIDE_CITY_TRANSPORT.search(f"{title}\n{lead}")
-                or local_flight_change(title, body, _CITY_NAMES)):
+        if _OUTSIDE_CITY_TRANSPORT.search(f"{title}\n{lead}") or (
+            _FLIGHT.search(title)
+            and any(pattern.search(title) for pattern in city_carriers("belgrade").values())
+        ):
             return False
         return None
     if category == "utilities":
-        if source_id and (source_id in _UTILITY_NOTICE_SOURCES
+        if source_id == "beoelektrane_network_works":
+            return False  # В Mini App есть слои воды и света.
+        if source_id and (source_id in _WATER_NOTICE_SOURCES
                           or source_id.startswith("eds_belgrade_outages_")):
             return True
         evidence = package.get("evidence")

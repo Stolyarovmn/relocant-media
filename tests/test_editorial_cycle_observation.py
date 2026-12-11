@@ -70,6 +70,7 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
             INSERT INTO source VALUES ('a', 'belgrade');
             INSERT INTO source VALUES ('bgsaobracaj_notices', 'belgrade');
             INSERT INTO source VALUES ('eds_belgrade_outages_today', 'belgrade');
+            INSERT INTO source VALUES ('beoelektrane_network_works', 'belgrade');
         """)
         reader = {"reader_intake": True, "text": "PRIVATE reader text",
                   "reader_publication": {"ownership": "own", "permission": "allow"}}
@@ -113,9 +114,9 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                  "presentation": {"source_map": {"url": "https://example.org/PRIVATE"}},
              }}),
             (136, "2026-11-17T15:02:00+00:00", "transport",
-             "Перевозчик отменит рейсы", "Это рейсы из Белграда в Прагу.", {}),
+             "Air Montenegro скорректирует рейсы", "Это рейсы из Белграда в Тиват.", {}),
             (137, "2026-11-17T15:03:00+00:00", "transport",
-             "Изменение графика движения", "Подробности уточняются.", {}),
+             "В Белграде изменится график рейсов", "Подробности уточняются.", {}),
             (138, "2026-11-17T15:04:00+00:00", "city",
              "Городская история", "", {"_rich_delivery": {
                  "map_url": map_url, "state": "sent", "message_ids": [138],
@@ -124,11 +125,15 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
              "В Белграде перекроют улицу Первомайскую", "", {}),
             (140, "2026-11-17T15:06:00+00:00", "utilities",
              "Изменения в работе коммунальной службы", "", {}),
+            (141, "2026-11-17T15:07:00+00:00", "utilities",
+             "В городе пройдут работы на тепловой сети", "", {}),
         ]:
             db.execute("INSERT INTO post VALUES (?, 'belgrade', ?, ?, ?, ?, ?)",
                        (number, number, category, published, title, body))
             source_id = {
-                126: "bgsaobracaj_notices", 133: "eds_belgrade_outages_today",
+                126: "bgsaobracaj_notices",
+                133: "eds_belgrade_outages_today",
+                141: "beoelektrane_network_works",
             }.get(number, "a")
             db.execute("INSERT INTO raw_item VALUES (?, ?)", (number, source_id))
             db.execute("INSERT INTO editorial_run VALUES (?, ?, 'sent', ?, ?)",
@@ -187,9 +192,9 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
             }), date, city))
     report = observe_day(snapshot, datetime(2026, 11, 17, 21, tzinfo=UTC))
     assert report["local_date"] == "2026-11-17"
-    assert report["standalone_published_count"] == 12
+    assert report["standalone_published_count"] == 13
     assert report["published_message_ids"] == [
-        126, 128, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+        126, 128, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
     ]
     assert report["map_button_delivery_unconfirmed"] == [126, 132, 133, 134, 139]
     assert report["map_button_unconfirmed_details"] == [
