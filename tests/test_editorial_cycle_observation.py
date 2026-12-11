@@ -68,6 +68,9 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
             CREATE TABLE scheduler_run(id, task_key, status, details, started_at, city, task_type);
             CREATE TABLE submission(id, kind, payload, status, created_at);
             INSERT INTO source VALUES ('a', 'belgrade');
+            INSERT INTO source VALUES ('bgsaobracaj_notices', 'belgrade');
+            INSERT INTO source VALUES ('eds_belgrade_outages_today', 'belgrade');
+            INSERT INTO source VALUES ('beoelektrane_network_works', 'belgrade');
         """)
         reader = {"reader_intake": True, "text": "PRIVATE reader text",
                   "reader_publication": {"ownership": "own", "permission": "allow"}}
@@ -106,10 +109,33 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
              "Изменение движения", "", {"_rich_delivery": {
                  "map_url": map_url, "state": "uncertain", "message_ids": [134],
              }}),
+            (135, "2026-11-17T15:01:00+00:00", "transport",
+             "Пограничный переход у Бачки работает круглосуточно", "", {"_package": {
+                 "presentation": {"source_map": {"url": "https://example.org/PRIVATE"}},
+             }}),
+            (136, "2026-11-17T15:02:00+00:00", "transport",
+             "Air Montenegro скорректирует рейсы", "Это рейсы из Белграда в Тиват.", {}),
+            (137, "2026-11-17T15:03:00+00:00", "transport",
+             "В Белграде изменится график рейсов", "Подробности уточняются.", {}),
+            (138, "2026-11-17T15:04:00+00:00", "city",
+             "Городская история", "", {"_rich_delivery": {
+                 "map_url": map_url, "state": "sent", "message_ids": [138],
+             }}),
+            (139, "2026-11-17T15:05:00+00:00", "transport",
+             "В Белграде перекроют улицу Первомайскую", "", {}),
+            (140, "2026-11-17T15:06:00+00:00", "utilities",
+             "Изменения в работе коммунальной службы", "", {}),
+            (141, "2026-11-17T15:07:00+00:00", "utilities",
+             "В городе пройдут работы на тепловой сети", "", {}),
         ]:
             db.execute("INSERT INTO post VALUES (?, 'belgrade', ?, ?, ?, ?, ?)",
                        (number, number, category, published, title, body))
-            db.execute("INSERT INTO raw_item VALUES (?, 'a')", (number,))
+            source_id = {
+                126: "bgsaobracaj_notices",
+                133: "eds_belgrade_outages_today",
+                141: "beoelektrane_network_works",
+            }.get(number, "a")
+            db.execute("INSERT INTO raw_item VALUES (?, ?)", (number, source_id))
             db.execute("INSERT INTO editorial_run VALUES (?, ?, 'sent', ?, ?)",
                        (number, number, json.dumps(outcome), published))
         db.execute("INSERT INTO raw_item VALUES (999, 'a')")
@@ -166,22 +192,31 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
             }), date, city))
     report = observe_day(snapshot, datetime(2026, 11, 17, 21, tzinfo=UTC))
     assert report["local_date"] == "2026-11-17"
-    assert report["standalone_published_count"] == 6
-    assert report["published_message_ids"] == [126, 128, 131, 132, 133, 134]
-    assert report["map_button_delivery_unconfirmed"] == [126, 132, 133, 134]
+    assert report["standalone_published_count"] == 13
+    assert report["published_message_ids"] == [
+        126, 128, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
+    ]
+    assert report["map_button_delivery_unconfirmed"] == [126, 132, 133, 134, 139]
     assert report["map_button_unconfirmed_details"] == [
         {"message_id": 126, "category": "transport", "reason": "source_map_only_in_package"},
         {"message_id": 132, "category": "culture", "reason": "receipt_message_mismatch"},
         {"message_id": 133, "category": "utilities", "reason": "invalid_map_url"},
         {"message_id": 134, "category": "transport", "reason": "receipt_not_confirmed"},
+        {"message_id": 139, "category": "transport", "reason": "receipt_not_recorded"},
+    ]
+    assert report["map_button_applicability_unknown"] == [
+        {"message_id": 137, "category": "transport", "delivery_evidence": "receipt_not_recorded"},
+        {"message_id": 140, "category": "utilities", "delivery_evidence": "receipt_not_recorded"},
     ]
     assert report["map_button_coverage"] == {
-        "posts": 5, "confirmed_at_send": 1, "unconfirmed": 4, "confirmed_percent": 20.0,
+        "posts": 7, "confirmed_at_send": 2, "unconfirmed": 5, "confirmed_percent": 28.6,
+        "unknown_applicability": 2,
         "by_category": {
-            "transport": {"posts": 2, "confirmed_at_send": 0},
+            "transport": {"posts": 3, "confirmed_at_send": 0},
             "events": {"posts": 1, "confirmed_at_send": 1},
             "culture": {"posts": 1, "confirmed_at_send": 0},
             "utilities": {"posts": 1, "confirmed_at_send": 0},
+            "city": {"posts": 1, "confirmed_at_send": 1},
         },
     }
     assert observe_day(snapshot, datetime(2026, 11, 16, 2, tzinfo=UTC))[
