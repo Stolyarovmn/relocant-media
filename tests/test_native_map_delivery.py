@@ -50,7 +50,8 @@ def session(monkeypatch, tmp_path):
     engine.dispose()
 
 
-def payload(session, *, city="belgrade", map_enabled=True, country_value=None, timed=False):
+def payload(session, *, city="belgrade", map_enabled=True, country_value=None, timed=False,
+            presentation_version=None):
     profile = load_city_profile("belgrade")
     locality, country, latitude, longitude = "Belgrade", "RS", "44.8101", "20.4602"
     if city == "lisbon":
@@ -101,6 +102,8 @@ def payload(session, *, city="belgrade", map_enabled=True, country_value=None, t
                                 published_at=published)
     presentation = build_presentation(session, raw.id, (document,), document_ids=[raw.id],
                                       profile=profile, rubric_id="weekend", source_url=url)
+    if presentation_version is not None:
+        presentation = presentation.model_copy(update={"version": presentation_version})
     draft = present_draft(
         RussianDraft(title=title, body=body, claim_ids=("c1",)), presentation, category="events",
     )
@@ -259,8 +262,15 @@ async def test_full_reviewed_package_uses_rich_api_and_durable_single_receipt(se
 
 
 @pytest.mark.asyncio
-async def test_afisha_button_uses_the_reviewed_event_id_after_the_delivery_claim(session):
-    data, _, document, _ = payload(session, timed=True)
+@pytest.mark.parametrize(("presentation_version", "heading"), [
+    (6, "Выставка графики"),
+    (7, "🎭 Выставка графики"),
+])
+async def test_afisha_button_uses_the_reviewed_event_id_after_the_delivery_claim(
+    session, presentation_version, heading,
+):
+    data, _, document, _ = payload(session, timed=True,
+                                   presentation_version=presentation_version)
     run = import_package(session, parse(data))
     requests = []
     place = data["presentation"]["event_place"]
@@ -277,6 +287,7 @@ async def test_afisha_button_uses_the_reviewed_event_id_after_the_delivery_claim
                                         target_channel_id=APPROVED_CHANNEL_ID, enabled=True)
     assert result.message_id == 314 and len(requests) == 1
     sent = requests[0]
+    assert sent["text"].startswith(f"<b>{heading}</b>")
     assert sent["link_preview_options"]["url"] == document.url
     button = sent["reply_markup"]["inline_keyboard"][0][0]
     assert button["url"].endswith(f"?mode=places&event={place['id']}")
@@ -355,14 +366,20 @@ def test_repair_rebinds_exact_html_before_both_new_reviews(session):
     provider.responses = [*first, repaired, *provider.responses]
     result = review_with_repairs(original, provider, lambda: (document,))
     assert len(provider.calls) == 5
+    assert original.outcome.draft.title == "🎭 Выставка графики"
+    assert result.outcome.draft.title == "🎭 Открывается бесплатная выставка графики"
     native = result.presentation.native_map
-    assert repaired["title"] in native["message_html"]
+    assert result.outcome.draft.title in native["message_html"]
     assert native["message_html_sha256"] != original.presentation.native_map["message_html_sha256"]
     assert all(review.context_sha256 == context_sha256(result) for review in result.reviews)
+    reviewed_draft_hash = draft_sha256(result.outcome.draft)
+    assert all(review.draft_sha256 == reviewed_draft_hash for review in result.reviews)
     assert all(review.verdict == "approve" for review in result.reviews)
     for call in provider.calls[-2:]:
-        reviewed_native = json.loads(call["prompt"])["package"]["presentation"]["native_map"]
-        assert reviewed_native == native
+        reviewed = json.loads(call["prompt"])["package"]
+        assert reviewed["presentation"]["native_map"] == native
+        assert reviewed["outcome"]["draft"]["title"] == result.outcome.draft.title
+        assert "эмодзи рубрики" in call["system_instruction"]
 
 
 def test_draft_html_is_escaped_and_not_interpreted_as_markup(session):
