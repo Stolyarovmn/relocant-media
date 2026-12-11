@@ -1,8 +1,8 @@
 """Deterministic "same story" check between a new Russian draft and recent posts (#333).
 
 Разные источники могут пересказать одно событие разными словами. Здесь сравниваем
-только явные признаки сообщения о транспорте, результате матча и эвакуации
-учреждения. Новые факты остаются на редакционном разборе.
+только явные признаки сообщения о транспорте, расписании погранперехода,
+результате матча и эвакуации учреждения. Новые факты остаются на редакционном разборе.
 """
 import re
 from collections.abc import Sequence
@@ -45,6 +45,25 @@ _SCOPE_CHANGE = re.compile(
     r"\b(?:продл\w*|сократ\w*|перенес\w*|перенёс\w*|расшир\w*|отмен\w*|"
     r"возобнов\w*|восстанов\w*|обратн\w*\s+направлен\w*)\b",
     re.IGNORECASE,
+)
+_BORDER_CROSSING = re.compile(
+    r"\b(?i:переход\w*|погранпереход\w*)[ \t]+[«\"]?" + _PLACE_NAME
+)
+_BORDER_DAYS = re.compile(
+    r"\b(\d{1,2})\s*(?:[-–—]|до|по)\s*(\d{1,2})\s+[а-яё]+"
+    r"(?:\s+\d{4}\b)?", re.I,
+)
+_BORDER_REGULAR_HOURS = re.compile(
+    r"\bв остальные дни[^.\n]{0,80}?\bс\s+(\d{1,2}:\d{2})\s+до\s+(\d{1,2}:\d{2})\b",
+    re.I,
+)
+_BORDER_CLOCK = re.compile(r"\b\d{1,2}:\d{2}\b")
+_BORDER_SCOPE = re.compile(
+    r"\b(?:только|кроме|исключ\w*|огранич\w*|грузов\w*|легков\w*|"
+    r"пассажир\w*|пешеход\w*|велосипед\w*|автобус\w*|ремонт\w*|"
+    r"объедин\w*|досмотр\w*|документ\w*|пошлин\w*|закрыт(?:а|о|ы)?|"
+    r"не\s+(?:будет\s+)?(?:откры\w*|работа\w*|действ\w*|пропуска\w*|круглосуточ\w*|с\s+\d)|"
+    r"(?:въезд|выезд)\w*|(?:в|из)\s+(?:сторон\w*|направлен\w*))\b", re.I,
 )
 _EVACUATION = re.compile(r"\bэваку\w*\b", re.I)
 _FACILITY = {
@@ -136,6 +155,37 @@ def _routes(text: str) -> frozenset[str]:
     return frozenset(routes)
 
 
+def _border_schedule(
+    text: str, year: int,
+) -> tuple[str, frozenset[tuple[str, str]], tuple[str, str], frozenset[str]] | None:
+    # Применяем только к объявлению о круглосуточных периодах с обычным
+    # расписанием. Уточнения ограничений и неполные графики требуют разбора.
+    text = text.translate(str.maketrans("", "", "*_`"))
+    names = {re.sub(r"[-–—\s]+", " ", name).casefold()
+             for name in _BORDER_CROSSING.findall(text)}
+    hours = _BORDER_REGULAR_HOURS.findall(text)
+    if (len(names) != 1 or len(hours) != 1 or len(_BORDER_CLOCK.findall(text)) != 2
+            or not re.search(r"\bкруглосуточ\w*\b", text, re.I)
+            or _SCOPE_CHANGE.search(text) or _BORDER_SCOPE.search(text)):
+        return None
+    dates = set()
+    for period in _BORDER_DAYS.finditer(text):
+        start, end = (int(day) for day in period.groups())
+        normalized = re.sub(r"\s*(?:[-–—]|до|по)\s*", " до ", period[0], count=1, flags=re.I)
+        pair = sorted(event_dates(normalized, year))
+        if start >= end or len(pair) != 2:
+            return None
+        dates.add((pair[0], pair[1]))
+    normalized_text = _DAY_RANGE.sub(r"\1 до ", text).replace("—", "–")
+    if not dates or event_dates(normalized_text, year) != {day for pair in dates for day in pair}:
+        return None
+    start_time, end_time = hours[0]
+    return (
+        next(iter(names)), frozenset(dates), (start_time.zfill(5), end_time.zfill(5)),
+        numeric_facts(normalized_text, year),
+    )
+
+
 def _scores(text: str) -> frozenset[tuple[int, int]]:
     if not _SCORE_CONTEXT.search(text):
         return frozenset()
@@ -162,10 +212,13 @@ def same_story(
     new, old = f"{new_title}\n{new_body}", f"{old_title}\n{old_body}"
     if _same_evacuation(new_title, new, old_title, old, year):
         return "facility_evacuation"
+    reference_year = year if year is not None else date.today().year
+    border = _border_schedule(new, reference_year)
+    if border is not None and border == _border_schedule(old, reference_year):
+        return "transport"
     routes = _routes(new)
     if (routes and routes == _routes(old)
             and not (_SCOPE_CHANGE.search(new) or _SCOPE_CHANGE.search(old))):
-        reference_year = year if year is not None else date.today().year
         new_normalized = _transport_facts_text(new, reference_year)
         old_normalized = _transport_facts_text(old, reference_year)
         if (event_dates(new_normalized, reference_year)
