@@ -8,6 +8,7 @@ from test_source_enrichment import session as source_session
 
 from relocant_media.ai.models import RussianDraft
 from relocant_media.domain.city_profile import load_city_profile
+from relocant_media.domain.editorial_products import EditorialPresentation
 from relocant_media.domain.freshness import freshness_decision
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.domain.topic_tags import is_topic_footer, topic_tag_spans, topic_tags
@@ -19,6 +20,9 @@ from relocant_media.services.editorial_products import (
     verify_live_map,
     verify_stored_presentation,
 )
+from relocant_media.services.native_map import SECRETARIAT_MAP_MODE
+from relocant_media.services.transport_map import MAP_MODE
+from relocant_media.services.utility_map import UTILITY_MAP_MODE
 from relocant_media.storage.media_models import RawItemMediaSnapshot
 
 session = source_session
@@ -92,6 +96,45 @@ def test_city_story_rendered_with_v2_tag_is_idempotent(session):
     assert present_draft(rendered, presentation, category="city") == rendered
 
 
+@pytest.mark.parametrize(("category", "point", "marker"), [
+    ("events", {"mode": "point_map_review"}, "🎭"),
+    ("transport", {"mode": MAP_MODE}, "🚋"),
+    ("transport", {"mode": SECRETARIAT_MAP_MODE}, "🚧"),
+    ("utilities", {"mode": UTILITY_MAP_MODE, "addresses": [{"number": "12"}]}, "⚡"),
+    ("utilities", {"mode": UTILITY_MAP_MODE, "repair_sites": {"points": [1]}}, "💧"),
+    ("utilities", {"mode": UTILITY_MAP_MODE, "addresses": [], "segments": []}, ""),
+    ("transport", None, ""),
+    ("culture", None, ""),
+    ("crime", {"mode": "point_map_review"}, ""),
+])
+def test_one_heading_marker_needs_a_matching_verified_presentation(category, point, marker):
+    style = EditorialPresentation(
+        version=7, profile_sha256="0" * 64, rubric_id="city_changes", rubric_name="Город",
+        illustration={}, native_map={"point": point} if point is not None else None,
+    )
+    draft = RussianDraft(title="[тестовый запуск] Городская новость",
+                         body="Текст.", claim_ids=("c1",))
+    expected = "[тестовый запуск] " + (marker + " " if marker else "") + "Городская новость"
+    rendered = present_draft(draft, style, category=category)
+    assert rendered.title == expected
+    assert present_draft(rendered, style, category=category) == rendered
+
+    legacy = style.model_copy(update={"version": 6})
+    assert present_draft(draft, legacy, category=category).title == draft.title
+
+
+def test_flight_heading_does_not_keep_unverified_ground_transport_marker():
+    style = EditorialPresentation(
+        version=7, profile_sha256="0" * 64, rubric_id="city_changes", rubric_name="Город",
+        illustration={},
+    )
+    draft = RussianDraft(title="🚋 🚧 Air Montenegro изменит расписание рейсов",
+                         body="Текст.", claim_ids=("c1",))
+    assert present_draft(draft, style, category="transport").title == (
+        "Air Montenegro изменит расписание рейсов"
+    )
+
+
 def test_maps_and_rubrics_are_bound_before_review_and_rechecked_from_snapshot(session):
     raw_id, doc = _record(session, "belgrade", "Knez Mihailova 6", "Serbia")
     profile = load_city_profile("belgrade")
@@ -106,7 +149,7 @@ def test_maps_and_rubrics_are_bound_before_review_and_rechecked_from_snapshot(se
         claim_ids=("c1",),
     )
     rendered = present_draft(draft, presentation, category="events")
-    assert presentation.version == 6
+    assert presentation.version == 7
     assert present_draft(rendered, presentation, category="events") == rendered
     assert rendered.title == "Городское событие Белград"
     assert rendered.body == (

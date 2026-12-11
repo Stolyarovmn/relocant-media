@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.models import EvidenceDocument, RussianDraft
 from relocant_media.domain.city_profile import CityEditorialProfile, load_city_profile
-from relocant_media.domain.editorial_products import EditorialPresentation
+from relocant_media.domain.editorial_products import TITLE_MARKER_VERSION, EditorialPresentation
+from relocant_media.domain.presentation import NEWS_SECTION_MARKERS, title_with_section_marker
 from relocant_media.domain.source_locations import extract_source_maps
 from relocant_media.domain.story_fingerprint import StoryKind, find_same_story
 from relocant_media.domain.topic_tags import (
@@ -21,6 +22,7 @@ from relocant_media.domain.topic_tags import (
 from relocant_media.services.event_place import resolve_event_place, resolve_saved_event_place
 from relocant_media.services.native_map import (
     NOTICE_LAYOUT,
+    SECRETARIAT_MAP_MODE,
     build_native_map,
     validate_native_map_draft,
     verify_live_native_map,
@@ -34,6 +36,8 @@ from relocant_media.services.source_enrichment import (
     validate_against_documents,
     validate_source_map,
 )
+from relocant_media.services.transport_map import MAP_MODE
+from relocant_media.services.utility_map import UTILITY_MAP_MODE
 from relocant_media.storage.models import EditorialRun, Post
 
 
@@ -134,7 +138,7 @@ def build_presentation(
     source_map = (select_source_map(enrichment, source_url=source_url)
                   if native_map is None and event_place is None else None)
     return EditorialPresentation(
-        version=6,
+        version=TITLE_MARKER_VERSION,
         profile_sha256=profile.sha256, rubric_id=rubric.id, rubric_name=rubric.name,
         source_map=source_map,
         illustration=plan_illustration(
@@ -143,6 +147,27 @@ def build_presentation(
         native_map=native_map,
         event_place=event_place,
     )
+
+
+def _heading_marker(presentation: EditorialPresentation, category: str) -> str:
+    point = (presentation.native_map or {}).get("point")
+    point = point if isinstance(point, dict) else {}
+    mode = point.get("mode")
+    if category in {"events", "culture"} and (
+        presentation.event_place or mode == "point_map_review"
+    ):
+        return NEWS_SECTION_MARKERS["event"]
+    if category == "transport":
+        if mode == MAP_MODE:
+            return NEWS_SECTION_MARKERS["route"]
+        if mode == SECRETARIAT_MAP_MODE:
+            return NEWS_SECTION_MARKERS["road"]
+    if category == "utilities" and mode == UTILITY_MAP_MODE:
+        water = any(point.get(key) for key in ("segments", "official_map_url", "repair_sites"))
+        power = bool(point.get("addresses"))  # Только из extract_power_addresses.
+        if water != power:
+            return NEWS_SECTION_MARKERS["water" if water else "power"]
+    return ""
 
 
 def present_draft(
@@ -162,6 +187,10 @@ def present_draft(
     if presentation.version >= 4:
         title = strip_draft_tags(title)
         body = strip_draft_tags(body)
+    if presentation.version >= TITLE_MARKER_VERSION and category in {
+        "transport", "utilities", "events", "culture",
+    }:
+        title = title_with_section_marker(title, _heading_marker(presentation, category))
     if presentation.source_map:
         body += f"\n\nКарта из источника: {presentation.source_map['url']}"
     body += f"\n\n{label}"
@@ -185,6 +214,7 @@ def validate_presentation(
         raise ValueError("Редакционный профиль или рубрика изменились после проверки")
     if presentation.source_map is not None:
         validate_source_map(presentation.source_map, documents)
+    validate_native_map_draft(presentation, draft, documents, profile=profile)
     if present_draft(draft, presentation, category=category) != draft:
         raise ValueError("Оформление не совпадает с проверенным текстом")
     if presentation.illustration.get("illustration_mode") not in {"source_preview", "text"}:
@@ -198,7 +228,6 @@ def validate_presentation(
                 or place.get("timezone") != profile.timezone
                 or place.get("source_url") != _primary_url(documents)):
             raise ValueError("Площадка афиши не соответствует городу и первоисточнику")
-    validate_native_map_draft(presentation, draft, documents, profile=profile)
 
 
 def verify_stored_presentation(

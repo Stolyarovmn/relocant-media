@@ -41,6 +41,7 @@ from relocant_media.ai.road_work_context import (
 )
 from relocant_media.ai.selection import selection_reason
 from relocant_media.domain.city_profile import CityEditorialProfile, load_city_profile
+from relocant_media.domain.editorial_products import TITLE_MARKER_VERSION
 from relocant_media.domain.freshness import publication_date_context
 from relocant_media.domain.presentation import title_instruction
 from relocant_media.services.native_map import (
@@ -205,6 +206,9 @@ def reviewed_package(
         )
 
     reviews: list[ReviewVerdict] = []
+    marked_titles = (
+        package.presentation is not None and package.presentation.version >= TITLE_MARKER_VERSION
+    )
     for role in ("facts", "utility"):
         require_unchanged_review_sources(documents, live_documents())
         response_model = _FactsResponse if role == "facts" else _UtilityResponse
@@ -214,6 +218,8 @@ def reviewed_package(
             "Не изменяй текст. Проверь даты, часовой пояс, срок действия события относительно "
             "now_utc; прошедшие события и неясные сроки требуют hold/reject и flags. "
             + title_instruction()
+            + ("Шаблон может добавить один начальный эмодзи рубрики как элемент оформления. "
+               if marked_titles else "")
             + "Остальной заголовок проверяй по фактам. "
             "В flags включай только блокирующие замечания; ограничения и пояснения пиши "
             "в reason. При approve без блокирующих замечаний flags должен быть пустым. "
@@ -325,6 +331,11 @@ def reviewed_package(
         if role == "facts":
             instructions += PROCEDURAL_GUIDANCE_POLICY
             instructions += FACTS_COVERAGE_INSTRUCTION
+            if marked_titles:
+                instructions += (
+                    "Если в начале заголовка есть эмодзи рубрики, включи его в тот же "
+                    "точный фрагмент title с первым подтверждённым утверждением. "
+                )
             instructions += (
                 "Роль facts: проверь каждое утверждение, цитаты и полный комплект источников, "
                 "Сначала найди подтверждённый claim в package.outcome.claims.claims. "

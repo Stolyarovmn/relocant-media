@@ -1,8 +1,18 @@
 """Owner-selected title presentation, fixed before independent review."""
 
 import os
+import re
 
 TEST_PREFIX = "[тестовый запуск]"
+NEWS_SECTION_MARKERS = {
+    "road": "🚧",
+    "route": "🚋",
+    "weather": "🌦",
+    "water": "💧",
+    "power": "⚡",
+    "event": "🎭",
+}
+_LEADING_EMOJI = re.compile(r"^(?:[\U0001F000-\U0001FAFF\u2600-\u27BF\u200D\uFE0F]+\s*)+")
 
 
 def channel_mode() -> str:
@@ -15,6 +25,14 @@ def channel_mode() -> str:
 def presentation_title(title: str) -> str:
     bare = title.removeprefix(TEST_PREFIX).strip()
     return f"{TEST_PREFIX} {bare}" if channel_mode() == "test" else bare
+
+
+def title_with_section_marker(title: str, marker: str) -> str:
+    prefix = f"{TEST_PREFIX} " if title.startswith(TEST_PREFIX) else ""
+    words = _LEADING_EMOJI.sub("", title.removeprefix(TEST_PREFIX).strip())
+    if not words:
+        return title
+    return f"{prefix}{marker + ' ' if marker else ''}{words}"
 
 
 def valid_title_presentation(title: str) -> bool:

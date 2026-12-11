@@ -35,6 +35,7 @@ from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.draft_language import serbian_cyrillic_words
 from relocant_media.domain.flight_notices import flight_cancellation_key
 from relocant_media.domain.map_links import map_digest_url, map_event_url
+from relocant_media.domain.presentation import NEWS_SECTION_MARKERS
 from relocant_media.domain.roundup_receipt import MAX_MEMBERS
 from relocant_media.domain.topic_tags import strip_draft_tags
 from relocant_media.ops.events_export import export_events
@@ -85,9 +86,13 @@ _PERIOD = re.compile(r"Период измене: (\d{2}\.\d{2}\.\d{4})–(\d{2}
 _MONTHS = ("января февраля марта апреля мая июня июля августа сентября октября ноября декабря"
            .split())
 _PRIORITY = {"transport": 0, "utilities": 1, "immigration": 2, "city": 3, "events": 5}
-_LABELS = {"road": "🚧 Перекрытия", "route": "🚋 Транспорт", "weather": "🌦 Погода",
-           "water": "💧 Отключения воды", "power": "⚡ Отключения света",
-           "event": "🎭 Событие"}
+_LABELS = {
+    key: f"{NEWS_SECTION_MARKERS[key]} {label}"
+    for key, label in {
+        "road": "Перекрытия", "route": "Транспорт", "weather": "Погода",
+        "water": "Отключения воды", "power": "Отключения света", "event": "Событие",
+    }.items()
+}
 _TITLE = {"morning": "Белград сегодня", "evening": "Главное за день",
           "reminder": "Напоминание на завтра"}
 _EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u200D\uFE0F\u20E3]+")
