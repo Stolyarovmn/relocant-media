@@ -52,8 +52,9 @@ class QueueLocalityHints(ProfileModel):
     schema_version: Literal[1] = 1
     city_id: str = Field(pattern=r"^[a-z][a-z0-9_]{1,63}$")
     place_aliases: tuple[str, ...] = Field(default=(), max_length=30)
+    outside_headline_phrases: tuple[str, ...] = Field(default=(), max_length=50)
 
-    @field_validator("place_aliases")
+    @field_validator("place_aliases", "outside_headline_phrases")
     @classmethod
     def specific_places(cls, values: tuple[str, ...]) -> tuple[str, ...]:
         if any(not 5 <= len(value.strip()) <= 150 for value in values):
@@ -146,8 +147,8 @@ def load_city_profile(
     return profile
 
 
-def load_queue_place_aliases(city: str, *, cities_root: Path | None = None) -> tuple[str, ...]:
-    """Прочитать необязательные местные ориентиры; правила допуска не изменяются."""
+def load_queue_locality_hints(city: str, *, cities_root: Path | None = None) -> QueueLocalityHints:
+    """Прочитать необязательные ориентиры без изменения правил допуска."""
     if not _CITY_ID.fullmatch(city):
         raise ValueError("Недопустимый идентификатор города")
     root = (cities_root or DEFAULT_CITIES_ROOT).resolve()
@@ -155,10 +156,14 @@ def load_queue_place_aliases(city: str, *, cities_root: Path | None = None) -> t
     if not path.is_relative_to(root):
         raise ValueError("Ориентиры находятся вне каталога городов")
     if not path.is_file():
-        return ()
+        return QueueLocalityHints(city_id=city)
     if path.stat().st_size > 16 * 1024:
         raise ValueError("Список ориентиров превышает допустимый размер")
     hints = QueueLocalityHints.model_validate_json(path.read_text(encoding="utf-8"))
     if hints.city_id != city:
         raise ValueError("Город ориентиров не совпадает с запрошенным")
-    return hints.place_aliases
+    return hints
+
+
+def load_queue_place_aliases(city: str, *, cities_root: Path | None = None) -> tuple[str, ...]:
+    return load_queue_locality_hints(city, cities_root=cities_root).place_aliases

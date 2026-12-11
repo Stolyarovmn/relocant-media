@@ -98,6 +98,47 @@ def test_expiry_uses_confirmed_closures_and_first_attempts_by_local_day():
     }]
 
 
+def test_queue_locality_attributes_expiry_to_fresh_arrival_not_source_or_closure_day():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    yesterday = MIDNIGHT - timedelta(minutes=30)
+    with Session(engine) as session:
+        session.add_all([source(OFFICIAL), source(NATIONAL, "media"), source("private", "reader")])
+        session.flush()
+        local = item(session, NATIONAL, yesterday, yesterday)
+        local.title = "Radovi u Beogradu počinju u ponedeljak"
+        closed(session, local, NOW - timedelta(minutes=1))
+        # Повторная запись не увеличивает числитель.
+        closed(session, local, NOW)
+        outside = item(session, NATIONAL, yesterday, yesterday)
+        outside.title = "Radovi u Novom Sadu počinju u ponedeljak"
+        closed(session, outside, NOW, attempts=1)
+        mixed = item(session, NATIONAL, yesterday, yesterday)
+        mixed.title = "Radovi u Novom Sadu"
+        mixed.body = "Izmena saobraćaja utiče i na putnike u Beogradu."
+        unknown = item(session, OFFICIAL, yesterday, yesterday)
+        unknown.title = "Saopštenje o radovima"
+        stale = item(session, NATIONAL, yesterday - timedelta(days=8), yesterday)
+        stale.title = local.title
+        private = item(session, "private", yesterday, yesterday)
+        private.title = outside.title
+        session.commit()
+        saved = newsroom_export.snapshot(ROOT, session, observed_at=NOW)
+
+    city = saved["cities"][0]
+    previous, today = city["editorial_flow"]["days"][-2:]
+    assert previous["queue_locality"] == {
+        "local": {"received": 1, "expired_unreviewed": 1},
+        "outside": {"received": 1, "expired_unreviewed": 0},
+        "unknown": {"received": 2, "expired_unreviewed": 0},
+    }
+    assert today["expired_unreviewed"][0]["count"] == 1
+    assert today["queue_locality"]["local"]["expired_unreviewed"] == 0
+    daily = build_status(saved, city="belgrade", now=NOW)
+    assert "| 2026-11-21 | 1 / 1 | 1 / 0 | 2 / 0 |" in markdown(daily)
+    assert "| Последние 7 полных дней | 1 / 1 | 1 / 0 | 2 / 0 |" in markdown(daily)
+
+
 def test_daily_report_reads_measured_latency_and_allowlists_aggregate_fields(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)

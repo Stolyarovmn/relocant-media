@@ -148,7 +148,7 @@ def city_snapshot(
         zone = ZoneInfo(profile.timezone)
         result["editorial_flow"] = editorial_flow(
             session, city, {row["id"] for row in result["sources"]},
-            now=observed, zone=zone,
+            now=observed, zone=zone, cities_root=cities_root,
         )
         result["daily_brief"] = collect_daily_brief(session, city, now=observed, zone=zone)
     result["runs"] = [
