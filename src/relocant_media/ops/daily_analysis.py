@@ -342,6 +342,35 @@ def markdown(report: dict[str, Any]) -> str:
             if date_label == measured_at.date().isoformat():
                 date_label += " (неполный)"
             lines.append(f"| {date_label} | {sum(row['count'] for row in expired)} | {breakdown} |")
+        locality_rows = [
+            (day["local_date"], day["queue_locality"])
+            for day in flow["days"] if day.get("queue_locality") is not None
+        ]
+        if locality_rows:
+            lines.extend([
+                "", "Публичные поступления по дню сбора. "
+                "В ячейке — поступило / истекло без разбора.",
+                "В число истёкших входят только актуальные на момент поступления материалы.",
+                "", "| День | Местные | Другой город | Место неясно |",
+                "| --- | ---: | ---: | ---: |",
+            ])
+            scopes = ("local", "outside", "unknown")
+            today = measured_at.date().isoformat()
+            for day, locality in locality_rows:
+                label = day + " (неполный)" if day == today else day
+                counts = [
+                    f"{locality[scope]['received']} / {locality[scope]['expired_unreviewed']}"
+                    for scope in scopes
+                ]
+                lines.append(f"| {label} | " + " | ".join(counts) + " |")
+            complete = [locality for day, locality in locality_rows if day < today]
+            if len(complete) == 7:
+                totals = [
+                    f"{sum(row[scope]['received'] for row in complete)} / "
+                    f"{sum(row[scope]['expired_unreviewed'] for row in complete)}"
+                    for scope in scopes
+                ]
+                lines.append("| Последние 7 полных дней | " + " | ".join(totals) + " |")
         lines.extend(["", "| День | Рубрика | Медиана, мин | С точным временем | Без времени |",
                       "| --- | --- | ---: | ---: | ---: |"])
         for day in flow["days"]:

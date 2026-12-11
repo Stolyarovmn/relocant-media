@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from itertools import pairwise
+from pathlib import Path
 from statistics import median
 from typing import Annotated, Any, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import and_, select
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
+from relocant_media.domain.attention import normalize
+from relocant_media.domain.city_profile import load_city_profile, load_queue_locality_hints
 from relocant_media.domain.freshness import evidence_freshness
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START
 from relocant_media.domain.topic_tags import TOPIC_CATEGORIES
@@ -34,6 +45,7 @@ _EXPIRY_REASONS: tuple[ExpiryReason, ...] = (
     "disruption_already_resolved",
 )
 Count = Annotated[int, Field(strict=True, ge=0)]
+QueueScope = Literal["local", "outside", "unknown"]
 PUBLICATION_DAY_END = time(21)
 
 
@@ -74,11 +86,29 @@ class PublicationCadence(BaseModel):
     max_daytime_gap_minutes: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None
 
 
+class QueueScopeCounts(BaseModel):
+    received: Count
+    expired_unreviewed: Count
+
+    @model_validator(mode="after")
+    def expiry_is_subset(self) -> QueueScopeCounts:
+        if self.expired_unreviewed > self.received:
+            raise ValueError("Число истечений превышает число поступлений")
+        return self
+
+
+class QueueLocality(BaseModel):
+    local: QueueScopeCounts
+    outside: QueueScopeCounts
+    unknown: QueueScopeCounts
+
+
 class Day(BaseModel):
     local_date: date
     expired_unreviewed: list[Expiry]
     delivery_latency: list[Latency]
     publication_cadence: PublicationCadence | None = None
+    queue_locality: QueueLocality | None = None
 
 
 class EditorialFlow(BaseModel):
@@ -161,8 +191,23 @@ class _DeliveryTimes:
         )
 
 
+def _queue_scope(
+    title: str, lead: str, local_places: re.Pattern[str] | None,
+    outside_headlines: tuple[str, ...],
+) -> QueueScope:
+    headline = f" {normalize(title)} "
+    local = local_places is not None and bool(
+        local_places.search(normalize(f"{title}\n{lead}")),
+    )
+    outside = any(phrase in headline for phrase in outside_headlines)
+    if local == outside:
+        return "unknown"
+    return "local" if local else "outside"
+
+
 def editorial_flow(
     session: Session, city: str, source_ids: set[str], *, now: datetime, zone: ZoneInfo,
+    cities_root: Path | None = None,
 ) -> dict[str, Any]:
     if now.tzinfo is None:
         raise ValueError("Для отчёта нужна часовая зона")
@@ -212,6 +257,34 @@ def editorial_flow(
             continue
         counted.add(raw.id)
         expiry[closed_at.astimezone(zone).date(), raw.source_id, reason] += 1
+
+    profile = load_city_profile(city, cities_root=cities_root)
+    hints = load_queue_locality_hints(city, cities_root=cities_root)
+    city_names = (*profile.geography.city_aliases, *hints.place_aliases)
+    local_names = "|".join(re.escape(value) for name in city_names if (value := normalize(name)))
+    local_places = re.compile(
+        rf"(?<!\w)(?:{local_names})(?:[aeiu]|om|[аеёиуы]|ом)?(?!\w)",
+    ) if local_names else None
+    outside_headlines = tuple(
+        f" {normalized} " for phrase in hints.outside_headline_phrases
+        if (normalized := normalize(phrase))
+    )
+    received: Counter[tuple[date, QueueScope]] = Counter()
+    expired_by_arrival: Counter[tuple[date, QueueScope]] = Counter()
+    arrivals = session.execute(
+        select(RawItem.id, RawItem.ingested_at, RawItem.title, func.substr(RawItem.body, 1, 500))
+        .join(Source, Source.id == RawItem.source_id)
+        .where(public_sources, RawItem.ingested_at.between(start, now))
+        .execution_options(yield_per=100),
+    )
+    for row in arrivals:
+        raw_id, ingested_at, title, lead = cast(tuple[int, datetime, str, str], row)
+        arrival_key = ingested_at.astimezone(zone).date(), _queue_scope(
+            title, lead, local_places, outside_headlines,
+        )
+        received[arrival_key] += 1
+        if raw_id in counted:
+            expired_by_arrival[arrival_key] += 1
 
     measured: dict[tuple[date, str], _DeliveryTimes] = defaultdict(_DeliveryTimes)
     delivered = session.execute(
@@ -267,6 +340,7 @@ def editorial_flow(
         delivered_by_day[local.date()].append(local)
 
     days = []
+    scopes: tuple[QueueScope, ...] = ("local", "outside", "unknown")
     for offset in range(_DAYS):
         day = first_day + timedelta(days=offset)
         days.append(Day(
@@ -278,5 +352,12 @@ def editorial_flow(
             ],
             delivery_latency=latency_by_day[day],
             publication_cadence=_publication_cadence(day, delivered_by_day[day], now, zone),
+            queue_locality=QueueLocality.model_validate({
+                scope: {
+                    "received": received[day, scope],
+                    "expired_unreviewed": expired_by_arrival[day, scope],
+                }
+                for scope in scopes
+            }),
         ))
     return EditorialFlow(observed_at=now, timezone=zone.key, days=days).model_dump(mode="json")
