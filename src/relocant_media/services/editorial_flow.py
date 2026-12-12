@@ -19,7 +19,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from relocant_media.domain.city_profile import load_city_profile, load_queue_locality_hints
@@ -194,6 +194,27 @@ class _DeliveryTimes:
         )
 
 
+def _late_freshness_triage(outcome: dict[str, Any], closed_at: datetime) -> bool:
+    """Служебная проверка после закрытия не отменяет истечение без попытки."""
+    checked = outcome.get("checked_at")
+    reason = outcome.get("reason")
+    if (not isinstance(checked, str) or type(outcome.get("ai_calls")) is not int
+            or reason not in _EXPIRY_REASONS or reason == "material_deadline_exceeded"):
+        return False
+    # Требуем точное совпадение со служебной отметкой, чтобы не пропустить
+    # предыдущее решение (previous_decision), черновик или следы проверки.
+    if outcome != {
+        "status": "skipped", "reason": reason, "triage_version": "freshness-v1",
+        "ai_calls": 0, "checked_at": checked, "autonomous_resolution": "rejected",
+    }:
+        return False
+    try:
+        checked_at = datetime.fromisoformat(checked)
+    except ValueError:
+        return False
+    return checked_at.tzinfo is not None and checked_at > closed_at
+
+
 def editorial_flow(
     session: Session, city: str, source_ids: set[str], *, now: datetime, zone: ZoneInfo,
     cities_root: Path | None = None,
@@ -210,7 +231,7 @@ def editorial_flow(
     details = SchedulerRun.details
     expired = session.execute(
         select(RawItem, Source.source_type, SchedulerRun.finished_at,
-               details["reason"].as_string())
+               details["reason"].as_string(), EditorialRun.outcome)
         .select_from(SchedulerRun)
         .join(RawItem, RawItem.id == details["raw_item_id"].as_integer())
         .join(Source, Source.id == RawItem.source_id)
@@ -224,15 +245,22 @@ def editorial_flow(
             details["audit_attempts"].as_integer() == 0,
             details["lifecycle_root_raw_id"].as_integer().is_(None),
             details["replacement_raw_item_id"].as_integer().is_(None),
-            EditorialRun.raw_item_id.is_(None),
+            or_(
+                EditorialRun.raw_item_id.is_(None),
+                and_(EditorialRun.post_id.is_(None), EditorialRun.staging_message_id.is_(None),
+                     EditorialRun.delivery_status == "pending",
+                     EditorialRun.outcome["triage_version"].as_string().is_not(None)),
+            ),
         )
         .order_by(SchedulerRun.finished_at, SchedulerRun.id)
     )
     for row in expired:
-        raw, source_type, closed_at, reason = cast(
-            tuple[RawItem, str, datetime | None, ExpiryReason], row,
+        raw, source_type, closed_at, reason, outcome = cast(
+            tuple[RawItem, str, datetime | None, ExpiryReason, dict[str, Any] | None], row,
         )
         if closed_at is None or raw.id in counted or raw.ingested_at >= closed_at:
+            continue
+        if outcome is not None and not _late_freshness_triage(outcome, closed_at):
             continue
         try:
             arrival = evidence_freshness(

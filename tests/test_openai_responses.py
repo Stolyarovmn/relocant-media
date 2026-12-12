@@ -1,8 +1,10 @@
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from relocant_media.ai import openai_responses
 from relocant_media.ai.models import RankingResult
 from relocant_media.ai.openai_responses import MODEL, OpenAIReserveError, OpenAIResponsesProvider
 from relocant_media.ai.package import PackageDraft
@@ -103,9 +105,27 @@ def test_provider_failure_stops_extra_calls_and_omits_response_details(status):
         with pytest.raises(OpenAIReserveError, match=f"^OpenAI HTTP {status}$"):
             reserve.check_access()
         assert not reserve.can_start()
+        assert reserve.stop_reason == "provider_unavailable"
         with pytest.raises(OpenAIReserveError, match="исчерпаны"):
             reserve.check_access()
     assert len(seen) == 1
+
+
+@pytest.mark.parametrize("calls,elapsed,reason", [
+    (18, 379, None), (19, 379, "call_budget"), (22, 0, "call_budget"),
+    (18, 380, "time_budget"),
+])
+def test_reserve_preserves_six_calls_and_forty_seconds(monkeypatch, calls, elapsed, reason):
+    now = 0
+    monkeypatch.setattr(openai_responses, "time", SimpleNamespace(monotonic=lambda: now))
+    transport = httpx.MockTransport(lambda _: pytest.fail("Лишний запрос"))
+    with httpx.Client(transport=transport) as client:
+        reserve = OpenAIResponsesProvider(client, "test-key")
+        reserve.calls = calls
+        now = elapsed
+        assert reserve.can_start() is (reason is None)
+        assert reserve.stop_reason == reason
+        assert reserve.calls == calls
 
 
 @pytest.mark.parametrize("body", [

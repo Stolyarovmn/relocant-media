@@ -9,6 +9,16 @@ class TelegramAPIError(RuntimeError):
     pass
 
 
+DELIVERY_FAILURES = {
+    "timeout": "истекло время ожидания",
+    "telegram_response": "ошибка ответа Telegram",
+    "transport": "ошибка соединения",
+    "invalid_receipt": "некорректная квитанция",
+    "interrupted": "отправка прервана",
+    "other": "причина не определена",
+}
+
+
 class _TelegramRequestLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args

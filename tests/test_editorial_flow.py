@@ -10,8 +10,10 @@ from sqlalchemy.orm import Session
 from relocant_media.ops import newsroom_export
 from relocant_media.ops.daily_analysis import build_status, markdown
 from relocant_media.ops.newsroom_merge import merge
+from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial_flow import editorial_flow, public_editorial_flow
+from relocant_media.services.material_lifecycle import sweep_materials
 from relocant_media.storage.models import Base, EditorialRun, Post, RawItem, Source
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +98,75 @@ def test_expiry_uses_confirmed_closures_and_first_attempts_by_local_day():
     assert current["expired_unreviewed"] == [{
         "source_id": NATIONAL, "reason": "publication_older_than_seven_days", "count": 1,
     }]
+
+
+def test_late_freshness_triage_preserves_expiry_on_both_arrival_and_closure_days():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    arrival = MIDNIGHT - timedelta(days=2, hours=3)
+    with Session(engine) as session:
+        media = source(NATIONAL, "media")
+        media.source_type = "news_media"
+        media.enabled, media.auto_publish, media.high_risk = True, True, False
+        session.add(media)
+        session.flush()
+        raw = item(session, NATIONAL, arrival, arrival)
+        raw.title = "Radovi u Beogradu počinju u ponedeljak"
+        session.commit()
+        for at in (arrival, arrival + timedelta(hours=7), NOW):
+            sweep_materials(session, city="belgrade", now=at)
+            session.commit()
+        before = editorial_flow(session, "belgrade", {NATIONAL}, now=NOW, zone=ZONE)["days"]
+
+    assert triage_queue(engine, now=NOW)["discarded"] == 1
+    assert triage_queue(engine, now=NOW)["discarded"] == 0
+    with Session(engine) as session:
+        sweep_materials(session, city="belgrade", now=NOW)
+        session.commit()
+        after = editorial_flow(session, "belgrade", {NATIONAL}, now=NOW, zone=ZONE)["days"]
+
+    expiry = [{"source_id": NATIONAL, "reason": "material_deadline_exceeded", "count": 1}]
+    assert before[-4]["local_expired_unreviewed"] == expiry
+    assert before[-4]["queue_locality"]["local"] == {"received": 1, "expired_unreviewed": 1}
+    assert before[-3]["expired_unreviewed"] == expiry
+    assert after == before
+
+
+def test_only_confirmed_late_freshness_triage_is_exempt_from_editorial_result_check():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    arrival = NOW - timedelta(days=3)
+    closure = NOW - timedelta(days=2)
+    triage = {
+        "status": "skipped", "reason": "publication_outside_news_window",
+        "triage_version": "freshness-v1", "ai_calls": 0, "checked_at": NOW.isoformat(),
+        "autonomous_resolution": "rejected",
+    }
+    with Session(engine) as session:
+        session.add(source(NATIONAL, "media"))
+        session.flush()
+        for changes in (
+            {"checked_at": (closure - timedelta(seconds=1)).isoformat()},
+            {"checked_at": closure.isoformat()}, {"checked_at": "invalid"},
+            {"checked_at": NOW.replace(tzinfo=None).isoformat()}, {"checked_at": None},
+            {"ai_calls": 1}, {"ai_calls": False}, {"reason": "ranking_rejected"},
+            {"previous_decision": {"reason": "source_auto_publish_disabled"}},
+            {"_package": {}}, {"triage_version": "unknown"},
+        ):
+            raw = item(session, NATIONAL, arrival, arrival)
+            closed(session, raw, closure)
+            session.add(EditorialRun(raw_item_id=raw.id, evidence={}, outcome=triage | changes))
+        for delivery in ({"delivery_status": "sending"}, {"staging_message_id": 21}):
+            raw = item(session, NATIONAL, arrival, arrival)
+            closed(session, raw, closure)
+            session.add(EditorialRun(raw_item_id=raw.id, evidence={}, outcome=triage, **delivery))
+        raw = item(session, NATIONAL, arrival, arrival)
+        closed(session, raw, closure)
+        sent(session, raw, NOW, 22, status="pending", outcome=triage)
+        session.commit()
+        days = editorial_flow(session, "belgrade", {NATIONAL}, now=NOW, zone=ZONE)["days"]
+
+    assert not any(day["expired_unreviewed"] for day in days)
 
 
 def test_queue_locality_attributes_expiry_to_arrival_not_source_or_closure_day():

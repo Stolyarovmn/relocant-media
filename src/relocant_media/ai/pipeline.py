@@ -236,16 +236,19 @@ class EditorialPipeline:
                 response_model=RankingResult,
             )
 
+        retried_rank = False
         try:
             ranking = rank()
         except StructuredOutputError as error:
             if error.stage != "rank":
                 raise
+            retried_rank = True
             ranking = rank(
                 "Предыдущий ответ не прошёл проверку формата. Верни объект RankingResult "
                 "с обязательными полями и допустимыми значениями. Поля, требующие проверки: "
                 + (", ".join(error.invalid_fields) or "весь JSON")
-                + ". Если отклоняешь материал, верни selection: null. "
+                + ". При отборе по профилю заполни selection. "
+                  "Если отклоняешь материал, верни selection: null. "
                   "Сохрани тему, исходные источники и правила отбора."
             )
         if profile is not None:
@@ -288,6 +291,14 @@ class EditorialPipeline:
                     "Дубликат, истёкший повод и отсутствие существенного интереса по-прежнему "
                     "могут обосновывать отказ. Не выдумывай пользу и не меняй категорию риска."
                 )
+            if reason == "selection_brief_missing":
+                corrections.append(
+                    "В принятом материале отсутствует обоснование отбора. При "
+                    "should_process=true верни полный объект selection с policy_version "
+                    "из city_profile и переданным profile_sha256. Сохрани тему и категорию. "
+                    "Для evidence_refs укажи точные source_id и url и дословную непрерывную "
+                    "цитату из соответствующего evidence.body. Не выдумывай пользу или факты."
+                )
             if reason == "selection_ungrounded_evidence":
                 corrections.append(
                     "Предыдущая цитата отбора не найдена в указанном документе. "
@@ -299,13 +310,24 @@ class EditorialPipeline:
             if expected_category and (not ranking.should_process
                                       or ranking.category != expected_category):
                 corrections.append(UTILITY_RETRY_NOTE if utility_notice else FLIGHT_RETRY_NOTE)
-            if corrections:
-                corrected = rank(" ".join(corrections))
-                # A rejected retry cannot erase an accepted topic's review requirement.
-                if corrected.should_process or not ranking.should_process:
+            if corrections and not retried_rank:
+                try:
+                    corrected = rank(" ".join(corrections))
+                except StructuredOutputError as error:
+                    if error.stage != "rank" or reason != "selection_brief_missing":
+                        raise
+                    corrected = ranking
+                # При дополнении обоснования нельзя снизить риск или повысить уверенность.
+                if reason == "selection_brief_missing":
+                    if corrected.should_process and corrected.category == ranking.category:
+                        ranking = ranking.model_copy(update={
+                            "selection": corrected.selection,
+                            "confidence": min(ranking.confidence, corrected.confidence),
+                        })
+                elif corrected.should_process or not ranking.should_process:
                     ranking = corrected
-                    reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)
-                              if ranking.should_process else None)
+                reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)
+                          if ranking.should_process else None)
             if expected_category and (not ranking.should_process
                                       or ranking.category != expected_category):
                 reason = ("local_utility_notice_requires_review" if utility_notice
