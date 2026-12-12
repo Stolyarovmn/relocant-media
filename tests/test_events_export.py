@@ -12,7 +12,7 @@ from test_editorial_package import bind_context, event_payload, parse
 from test_event_place import PROFILE, document, html
 from test_event_place_adapters import _source, gallery_article
 
-from relocant_media.ai.models import RussianDraft
+from relocant_media.ai.models import EvidenceDocument, RussianDraft
 from relocant_media.ai.package import canonical_json, draft_sha256
 from relocant_media.collectors.base import RawItem as CollectedItem
 from relocant_media.domain.map_links import map_event_id
@@ -22,6 +22,7 @@ from relocant_media.ops.events_export import export_events, export_events_snapsh
 from relocant_media.ops.map_backfill import plan_event_buttons
 from relocant_media.ops.newsroom_publish import EVENTS_PATH, _publish_events
 from relocant_media.ops.pages_assets import copy_assets
+from relocant_media.services.editorial import _reviewed_event_match
 from relocant_media.services.event_place import resolve_saved_event_place
 from relocant_media.storage.media_models import RawItemMediaSnapshot
 from relocant_media.storage.models import Base, EditorialRun, Post, RawItem, Source, Submission
@@ -186,6 +187,113 @@ def test_new_event_card_and_button_link_to_the_same_published_event(session):
     }
     with pytest.raises(ValueError, match="confirmed afisha card"):
         plan_event_buttons(session, {643: event.id}, feed, app, observed_at=NOW)
+
+
+@pytest.fixture
+def late_official_event(session, monkeypatch):
+    text = (
+        "U ponedeljak, 16. novembra u 19 časova, u Galeriji Umetničkog centra "
+        "(Studentski trg 5, Beograd) biće otvorena izložba „Granice svetla“."
+    )
+    media_doc = EvidenceDocument(
+        source_id="media_test", url="https://media.example/vest/festival",
+        title="Autorka na fotografskom festivalu", body=text,
+        published_at=NOW - timedelta(hours=1),
+    )
+    media, run, post, payload = seed(session, doc=media_doc, attested=False)
+    media_source = session.get(Source, media.source_id)
+    media_source.ownership = "media"
+    media_source.source_type = "news_media"
+    draft = RussianDraft(
+        title="В Белграде откроется выставка «Granice svetla»",
+        body=("16 ноября в 18:00 — разговор с художницей, а в 19:00 — открытие выставки.\n"
+              "Где: Studentski trg 5, Белград."),
+        claim_ids=("date",),
+    )
+    post.title, post.body = draft.title, draft.body
+    payload["outcome"]["draft"] = draft.model_dump(mode="json")
+    for review in payload["reviews"]:
+        review["draft_sha256"] = draft_sha256(draft)
+    persist_package(run, payload)
+    official_source = Source(
+        id="venue_test", city="belgrade", name="Official test venue",
+        url="https://venue.example/", ownership="official", enabled=True,
+        trust=1, source_type="official_venue_events",
+    )
+    session.add(official_source)
+    session.flush()
+    official = RawItem(
+        source_id=official_source.id, external_id="official-exhibition",
+        url="https://venue.example/galerija/granice-svetla/",
+        title="Autorka „Granice svetla“", body="Zvanicna objava.",
+        ingested_at=NOW + timedelta(minutes=1), published_at=NOW,
+    )
+    session.add(official)
+    session.commit()
+    venue = {
+        "name": "Umetnički centar · Galerija", "address": "Studentski trg 5, Beograd",
+        "latitude": 44.8193, "longitude": 20.4566,
+    }
+    place = {
+        "version": 1, "id": map_event_id(official.url), "event_name": "Granice svetla",
+        "starts_at": "2026-11-16T19:00:00+01:00", "ends_at": None,
+        "expires_at": "2026-11-17T00:00:00+01:00", "timezone": "Europe/Belgrade",
+        "venue": venue, "coordinate_source_url": official.url, "venue_source_url": official.url,
+    }
+    monkeypatch.setattr(event_projection, "registered_event_venues", lambda profile: [
+        {"venue": venue, "aliases": ["Galeriji Umetničkog centra"]},
+    ])
+    monkeypatch.setattr(
+        event_projection, "resolve_saved_event_place",
+        lambda session, document, ids, *, profile: place if document.url == official.url else None,
+    )
+    return official, official_source, media, run, post, payload, place
+
+
+def test_late_official_event_uses_existing_post_and_suppresses_duplicate(
+    session, late_official_event,
+):
+    official, source, media, run, post, _, place = late_official_event
+    moment = NOW + timedelta(minutes=2)
+    old_outcome = run.outcome.copy()
+    event, = export_events(session, observed_at=moment).events
+    assert event.post_url == f"https://t.me/eduvbelgrad/{post.telegram_message_id}"
+    assert (event.source_url, event.id) == (official.url, place["id"])
+    assert plan_event_buttons(
+        session, {post.telegram_message_id: event.id}, export_events(session, observed_at=moment),
+        "https://t.me/relocant_media_belgrade_bot", observed_at=moment,
+    ) == {post.telegram_message_id: f"https://t.me/relocant_media_belgrade_bot"
+                                  f"?startapp=places_{event.id}"}
+    duplicate = _reviewed_event_match(session, anchor=official, anchor_source=source, now=moment)
+    assert duplicate is not None and duplicate[0] is media and duplicate[1].kind == "published"
+    assert run.outcome == old_outcome and not session.dirty
+
+
+@pytest.mark.parametrize("conflict", [
+    "hour", "title", "room", "changed_media", "unconfirmed", "bad_evidence",
+])
+def test_late_official_event_requires_the_same_independently_reviewed_event(
+    session, late_official_event, conflict,
+):
+    official, source, _, run, post, payload, place = late_official_event
+    if conflict == "hour":
+        place["starts_at"] = "2026-11-16T18:00:00+01:00"
+    elif conflict == "title":
+        place["event_name"] = "Mračna soba"
+    elif conflict == "room":
+        place["venue"] = {**place["venue"], "name": "Druga galerija"}
+    elif conflict == "changed_media":
+        post.body = post.body.replace("19:00", "18:00")
+    elif conflict == "unconfirmed":
+        run.delivery_status = "uncertain"
+    else:
+        quote = payload["outcome"]["claims"]["claims"][0]["citations"][0]
+        quote["quote"] = "biće otvorena izložba „Granice svetla“."
+        persist_package(run, payload)
+    session.commit()
+    moment = NOW + timedelta(minutes=2)
+    assert export_events(session, observed_at=moment).events == ()
+    assert _reviewed_event_match(session, anchor=official, anchor_source=source, now=moment) is None
 
 
 def test_feed_exports_both_attested_courses_and_ignores_changed_geometry(session, monkeypatch):
