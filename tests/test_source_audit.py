@@ -118,6 +118,25 @@ def _audit_with_response(monkeypatch, source_id, handler):
 
 
 @pytest.mark.asyncio
+async def test_euprava_portal_notice_retains_error_and_adds_separate_diagnostic(monkeypatch):
+    page = "<h1>Страница коју сте тражили не може бити приказана.</h1>"
+    client = httpx.AsyncClient
+    monkeypatch.setattr(source_audit.httpx, "AsyncClient", lambda **kwargs: client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, text=page)), **kwargs,
+    ))
+    result = await source_audit.audit_sources(
+        Path("cities/belgrade/sources"), online=True,
+        source_ids=("euprava_foreigner_registration",),
+    )
+    [row] = result["sources"]
+    assert row["status"] == "error" and row["error_type"] == "ValueError"
+    assert row["error_message"] == "eUprava service title missing"
+    assert row["provider_reason"] == "service_unavailable_page"
+    assert "страницу недоступности" in render_source_health_markdown(result)
+    assert source_health_exit_code(result, fail_on_error=True) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [500, 503])
 async def test_guidance_http_failures_remain_fatal(monkeypatch, status):
     client = httpx.AsyncClient

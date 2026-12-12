@@ -79,10 +79,14 @@ def test_unavailable_page_is_distinct_from_an_unrecognized_service_template() ->
         "<h1>Страница коју сте тражили не може бити приказана. "
         "Могуће је да је обрисана, преименована или привремено недоступна.</h1>"
     )
-    with pytest.raises(EupravaServiceUnavailable):
+    with pytest.raises(ValueError, match="title missing") as missing:
         parse_euprava_service(unavailable, _source())
-    with pytest.raises(ValueError, match="title missing"):
+    assert isinstance(missing.value.__cause__, EupravaServiceUnavailable)
+    with pytest.raises(EupravaServiceUnavailable):
+        parse_euprava_service(unavailable + _html(), _source())
+    with pytest.raises(ValueError, match="title missing") as changed:
         parse_euprava_service("<h1>Друга услуга</h1>", _source())
+    assert not isinstance(changed.value.__cause__, EupravaServiceUnavailable)
 
 
 def test_missing_required_section_fails_closed() -> None:

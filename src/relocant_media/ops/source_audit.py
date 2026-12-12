@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from relocant_media.collectors.base import ArticleBatchError, RawItem
+from relocant_media.collectors.euprava_service import EupravaServiceUnavailable
 from relocant_media.collectors.factory import build_collector
 from relocant_media.collectors.news_discovery import (
     NEWS_DISCOVERY_REGISTRY,
@@ -151,6 +152,10 @@ async def audit_sources(
                         error_type=type(error).__name__,
                         error_message=_error_message(error),
                     )
+                    if isinstance(error, EupravaServiceUnavailable) or isinstance(
+                        error.__cause__, EupravaServiceUnavailable
+                    ):
+                        row["provider_reason"] = "service_unavailable_page"
                     if isinstance(error, ArticleBatchError):
                         row["item_failures"] = error.item_failures
                     if isinstance(error, httpx.HTTPStatusError):
@@ -252,6 +257,8 @@ def render_source_health_markdown(result: dict[str, Any]) -> str:
                 details += f": {message}"
             if row.get("attempts", 1) > 1:
                 details += f" after {row['attempts']} attempts"
+            if row.get("provider_reason") == "service_unavailable_page":
+                details += " (портал вернул страницу недоступности услуги)"
             if row.get("tls_hint"):
                 details += f" ({row['tls_hint']})"
         elif row.get("status") == "partial":
