@@ -36,27 +36,41 @@ def test_only_same_error_from_unchanged_config_can_pass():
     ))
 
 
-@pytest.mark.parametrize("baseline", [None, report(row("flight", "ok")), report(row("flight"))])
-def test_new_transport_failure_is_blocking(baseline):
+def test_transport_failure_keeps_strict_gate_for_changed_source():
     head = report(row("flight", "transport_error", error_type="ConnectError"))
-    assert compare_health(head, baseline, set()) == ((), ("flight",))
+    assert baseline_targets(head, set()) == ()
+    assert compare_health(head, None, set()) == ((), ())
+    assert compare_health(head, None, {"flight"}) == ((), ("flight",))
 
 
-def test_partial_worsening_and_changed_endpoint_are_blocking():
+def test_temporary_429_stays_visible_without_new_gate_for_unchanged_source():
+    head = report(row("traffic", "partial", item_failures=[{
+        "url": "https://example.test/update",
+        "error_type": "HTTPStatusError",
+        "error_message": "429 Too Many Requests",
+    }]))
+    base = report(row("traffic", "empty"))
+    assert baseline_targets(head, set()) == ()
+    assert compare_health(head, base, set()) == ((), ())
+    assert compare_health(head, base, {"traffic"}) == ((), ("traffic",))
+    assert head["sources"][0]["item_failures"][0]["error_message"] == "429 Too Many Requests"
+
+
+def test_batch_error_worsening_and_changed_endpoint_are_blocking():
     old_item = {"url": "https://example.test/old", "error_type": "ValueError",
                 "error_message": "invalid date"}
     new_item = {**old_item, "url": "https://example.test/new"}
-    old = row("partial", "partial", item_failures=[old_item])
-    head = row("partial", "partial", item_failures=[old_item, new_item])
-    assert compare_health(report(old), report(old), set()) == (("partial",), ())
-    assert compare_health(report(head), report(old), set()) == ((), ("partial",))
+    old = row("batch", item_failures=[old_item])
+    head = row("batch", item_failures=[old_item, new_item])
+    assert compare_health(report(old), report(old), set()) == (("batch",), ())
+    assert compare_health(report(head), report(old), set()) == ((), ("batch",))
     moved = row("endpoint", url="https://moved.example.test/")
     assert compare_health(report(moved), report(row("endpoint")), set()) == ((), ("endpoint",))
 
 
 def test_missing_signature_or_invalid_report_cannot_exempt_bad_source():
-    malformed = row("partial", "partial", item_failures=[])
-    assert compare_health(report(malformed), report(malformed), set()) == ((), ("partial",))
+    malformed = row("bad", error_message="")
+    assert compare_health(report(malformed), report(malformed), set()) == ((), ("bad",))
     with pytest.raises(ValueError, match="сетевой проверки"):
         compare_health(report(row("known")), {"online": False, "sources": []}, set())
     with pytest.raises(ValueError, match="Некорректная строка"):

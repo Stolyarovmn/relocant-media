@@ -33,23 +33,17 @@ def _failure_signature(row: dict[str, Any]) -> tuple[str, ...] | None:
         ) for item in items
     ):
         return None
-    status = row["status"]
-    fields = [row.get(key) for key in ("url", "strategy", "type")]
-    if status == "partial":
-        if not items:
-            return None
-    else:
-        fields.extend((row.get("error_type"), row.get("error_message")))
+    fields = [row.get(key) for key in ("url", "strategy", "type", "error_type", "error_message")]
     if not all(isinstance(field, str) and field for field in fields):
         return None
-    return (status, *fields, *sorted(json.dumps(item, sort_keys=True) for item in items))
+    return (*fields, *sorted(json.dumps(item, sort_keys=True) for item in items))
 
 
 def baseline_targets(head: dict[str, Any], changed: set[str]) -> tuple[str, ...]:
     """Только проблемные источники, чья конфигурация не изменялась в PR."""
     return tuple(
         source_id for source_id, row in _rows(head).items()
-        if source_id not in changed and row["status"] in _DEGRADED
+        if source_id not in changed and row["status"] == "error"
     )
 
 
@@ -60,10 +54,11 @@ def compare_health(
     previous = _rows(baseline) if baseline is not None else {}
     inherited, blocked = [], []
     for source_id, row in current.items():
-        if row["status"] not in _DEGRADED:
+        status = row["status"]
+        if status != "error" and not (source_id in changed and status in _DEGRADED):
             continue
         old = previous.get(source_id)
-        if (source_id not in changed and old is not None and old["status"] in _DEGRADED
+        if (source_id not in changed and old is not None and old["status"] == "error"
                 and (signature := _failure_signature(row)) is not None
                 and signature == _failure_signature(old)):
             inherited.append(source_id)
@@ -93,7 +88,7 @@ def main() -> None:
     for source_id in blocked:
         print(f"- `{source_id}`: ошибка изменённого источника или регрессия относительно базы.")
     if not inherited and not blocked:
-        print("- Проблемы у зарегистрированных источников не обнаружены.")
+        print("- Блокирующих ошибок нет. Остальные статусы видны в полном отчёте.")
     if blocked:
         raise SystemExit(1)
 
