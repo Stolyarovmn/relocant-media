@@ -95,6 +95,8 @@ def run_cycle(
     defer_failed_batch: bool = False,
     lifecycle_due: Callable[[], tuple[list[int], set[int]]] | None = None,
     lifecycle_fallback_items: Callable[[], set[int]] | None = None,
+    first_attempt_deadlines: Callable[[], dict[int, datetime]] | None = None,
+    outside_headline_phrases: tuple[str, ...] = (),
     lifecycle_retry_slots: int = 2,
     close_window: bool = True,
 ) -> dict[str, Any]:
@@ -168,12 +170,16 @@ def run_cycle(
                     locality_aliases=locality_aliases,
                     local_place_aliases=local_place_aliases,
                     local_sports_club_aliases=local_sports_club_aliases,
+                    first_attempt_deadlines=(first_attempt_deadlines()
+                                             if first_attempt_deadlines and preselect else None),
+                    outside_headline_phrases=outside_headline_phrases,
                     freshness_timezone=freshness_timezone,
                     source_priorities=candidate_priorities() if candidate_priorities else None)
             if discarded := manifest.get("freshness_discarded"):
                 heartbeat["queue_freshness_discarded"] = discarded
             gpt_waiting = False
             gpt_candidate_ids: list[int] = []
+            protected_count = 0
             if preselect is not None:
                 next_stage("batch_preselection")
                 candidates = manifest["candidates"]
@@ -187,6 +193,19 @@ def run_cycle(
                 )][:normal_limit]
                 protected_ids = {item["raw_item_id"] for item in protected}
                 pool = [item for item in candidates if item["raw_item_id"] not in protected_ids]
+                local_due = next((item for item in candidates
+                                  if item.get("local_deadline_first_attempt") is True), None)
+                # Срочное местное перекрытие из СМИ сохраняет последний свободный слот.
+                if (local_due is not None and local_due in pool and len(protected) < normal_limit
+                        and (normal_limit - len(protected) > 1
+                             or not any(item.get("local_road_closure") is True for item in pool))):
+                    protected.append(local_due)
+                    pool.remove(local_due)
+                prioritized_local_id = (
+                    local_due["raw_item_id"] if local_due is not None and local_due in protected
+                    else None
+                )
+                protected_count = len(protected) if prioritized_local_id is not None else 0
                 batch_slots = normal_limit - len(protected)
                 selected, audit = preselect(pool, batch_slots)
                 if (len(selected) > batch_slots
@@ -217,7 +236,9 @@ def run_cycle(
                         selected = []
                         heartbeat["fallback_required"] = True
                 manifest["batch_preselection"] = {**audit,
-                    "protected_ids": [item["raw_item_id"] for item in protected]}
+                    "protected_ids": [item["raw_item_id"] for item in protected],
+                    **({"local_deadline_first_attempt_id": prioritized_local_id}
+                       if prioritized_local_id is not None else {})}
                 manifest["candidates"] = [*protected, *selected]
                 manifest["candidate_count"] = len(manifest["candidates"])
                 heartbeat["batch_preselection"] = manifest["batch_preselection"]
@@ -228,7 +249,7 @@ def run_cycle(
                 policy_holds = [i for i in policy_holds
                                 if i not in selected_ids and i not in deferred]
                 # Repair one previously stalled decision even if the fresh queue is full.
-                if corrections:
+                if corrections and protected_count < normal_limit:
                     manifest["candidates"].insert(0, {
                         "raw_item_id": corrections[0], "reassessment": True,
                     })

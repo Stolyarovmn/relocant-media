@@ -363,6 +363,8 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
             })
         batch = details.get("batch_preselection")
         waiting_for_gpt = isinstance(batch, dict) and batch.get("status") == "gpt_waiting"
+        local_due = (batch.get("local_deadline_first_attempt_id")
+                     if isinstance(batch, dict) else None)
         stage_seconds = _safe_durations(details.get("stage_seconds"), _PRIMARY_STAGES)
         collection_seconds = _safe_durations(details.get("collection_seconds"), COLLECTION_GROUPS)
         discarded = details.get("queue_freshness_discarded")
@@ -375,6 +377,9 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         }
         return {"scheduler_run_id": cycle_id, "status": _token(status),
                 "gpt_batch_waiting": waiting_for_gpt,
+                **({"local_deadline_first_attempt_completed":
+                    local_due in details.get("processed_raw_item_ids", [])}
+                   if type(local_due) is int else {}),
                 **({"stage_seconds": stage_seconds} if stage_seconds else {}),
                 **({"collection_seconds": collection_seconds} if collection_seconds else {}),
                 **({"queue_freshness_discarded": freshness_counts} if freshness_counts else {}),
