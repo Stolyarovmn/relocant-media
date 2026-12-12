@@ -10,8 +10,11 @@ from sqlalchemy.orm import Session
 from test_editorial_integration import editorial_session as _editorial_session
 
 from relocant_media.ai.batch_preselection import preselect_candidates
+from relocant_media.ai.independent_reviews import _ask_review, _FactsResponse
+from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.domain.city_profile import load_city_profile, load_queue_place_aliases
 from relocant_media.ingestion.persistence import sync_source
+from relocant_media.ops.actions_runtime import _queue_decision
 from relocant_media.ops.primary_cycle import begin_window, run_cycle
 from relocant_media.ops.server_cycle import queue_priorities
 from relocant_media.scheduler.models import SchedulerRun
@@ -402,6 +405,64 @@ def test_server_isolates_failed_item_and_keeps_checkpoint_open(queue, tmp_path):
     assert "Не сохранять сообщение исключения" not in json.dumps(report, ensure_ascii=False)
     assert report["processed_raw_item_ids"] == attempted[1:]
     assert report["remaining_count"] == 11
+
+
+def test_only_the_next_queue_pass_skips_the_invalid_review(queue, tmp_path):
+    engine, process = queue
+    attempted = []
+
+    class InvalidReview:
+        def generate_json(self, **kwargs):
+            return '{"score":"PRIVATE"}'
+
+    def review(raw_id):
+        attempted.append(raw_id)
+        if len(attempted) == 1:
+            _ask_review(InvalidReview(), "facts", "", {}, _FactsResponse)
+        return process(raw_id)
+
+    first = tmp_path / "full"
+    report = run_cycle(engine, city="belgrade", output=first, now=NOW,
+                       ingest=ingest_ok, process=review, continue_on_error=True)
+    bad = attempted[0]
+    assert len(attempted) == 5 and report["processed_raw_item_ids"] == attempted[1:]
+    assert "PRIVATE" not in json.dumps(report)
+    assert report["processing_errors"][0]["error_site"].startswith("independent_reviews.py:")
+    (first / "server-report.json").write_text(json.dumps(report))
+    assert _queue_decision(first) == (True, "isolated_format_error")
+    # Обращения между двумя запусками используют собственное окно.
+    with Session(engine) as session:
+        begin_window(session, city="belgrade", now=NOW + timedelta(minutes=5),
+                     submissions_only=True)
+    extra = run_cycle(engine, city="belgrade", output=tmp_path / "extra",
+                      now=NOW + timedelta(minutes=12), refresh_until=True, close_window=False,
+                      ingest=lambda: {"queue_only": True, "failures": 0}, process=process,
+                      lifecycle_due=lambda: ([bad], set()), priority_items=lambda: {bad},
+                      reassessment_ids=lambda: ([bad], [bad]))
+    assert len(extra["processed_raw_item_ids"]) == 5
+    assert set(extra["processed_raw_item_ids"]).isdisjoint(attempted)
+    assert not extra["window_complete"]
+    full = run_cycle(engine, city="belgrade", output=tmp_path / "next",
+                     now=NOW + timedelta(minutes=30), refresh_until=True,
+                     ingest=ingest_ok, process=process, lifecycle_due=lambda: ([bad], set()))
+    assert full["processed_raw_item_ids"][0] == bad
+
+
+def test_incomplete_provider_response_is_not_a_local_validation_error(queue, tmp_path):
+    engine, process = queue
+    attempted = []
+
+    def incomplete(raw_id):
+        attempted.append(raw_id)
+        if len(attempted) == 1:
+            raise StructuredOutputError("incomplete")
+        return process(raw_id)
+
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "provider", now=NOW,
+                       ingest=ingest_ok, process=incomplete, continue_on_error=True)
+    assert "scope" not in report["processing_errors"][0]
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert _queue_decision(tmp_path) == (False, "processing_error")
 
 
 def test_cycle_keeps_gpt_deferred_item_pending_and_processes_other_candidates(queue, tmp_path):

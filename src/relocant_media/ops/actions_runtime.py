@@ -30,6 +30,7 @@ from google.auth.transport.requests import Request
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from relocant_media.ai.batch_preselection import provider_handoff
 from relocant_media.ai.package import EditorialPackage, canonical_json
 from relocant_media.ai.quota_diagnostics import safe_quota
 from relocant_media.ops.belgrade_digests import (
@@ -59,6 +60,7 @@ from relocant_media.ops.map_republication import apply as apply_map_republicatio
 from relocant_media.ops.map_republication import resolve_previous as resolve_map_republication
 from relocant_media.ops.map_republication import review_request as map_review_request
 from relocant_media.ops.newsroom_merge import merge
+from relocant_media.ops.primary_cycle import isolated_format_error
 from relocant_media.ops.serverless_snapshot import open_draft_routes
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.ops.sqlite_restore import restore
@@ -1026,22 +1028,44 @@ def queue_pass_due(state: dict[str, Any], now: datetime) -> bool:
             and timedelta(minutes=10) <= now - full < timedelta(minutes=20))
 
 
-def _has_queue_batch(directory: Path) -> bool:
-    """Консервативная оценка без отложенных GPT и повторов жизненного цикла."""
+def _queue_decision(directory: Path) -> tuple[bool, str]:
+    """Причина для журнала не содержит идентификаторов и данных материалов."""
     try:
         report = json.loads((directory / "server-report.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return False, "invalid_report"
     if not isinstance(report, dict) or report.get("status") != "PRIMARY_PARTIAL":
-        return False
+        return False, "no_partial_queue"
+    if report.get("queue_only"):
+        return False, "queue_pass_complete"
+    batch = report.get("batch_preselection", {})
+    if not isinstance(batch, dict) or provider_handoff(batch):
+        return False, "preselection_unavailable"
+    hosted = report.get("hosted_gpt_fallback", {})
+    if not isinstance(hosted, dict) or hosted.get("status") not in (
+        None, "not_configured", "processed", "no_valid_candidates", "no_pending_candidates",
+    ):
+        return False, "fallback_unavailable"
+    materials = hosted.get("materials", [])
+    if not isinstance(materials, list) or any(
+        not isinstance(row, dict) or row.get("status") == "failed" for row in materials
+    ):
+        return False, "fallback_error"
     remaining = report.get("remaining_eligible_count")
     deferred = report.get("gpt_deferred_count")
-    hosted = report.get("hosted_gpt_fallback", {})
-    return (report.get("processing_errors") == [] and not report.get("queue_only")
-            and type(remaining) is int and type(deferred) is int and deferred >= 0
-            and remaining - deferred >= 5 and isinstance(hosted, dict)
-            and hosted.get("status") in (None, "not_configured", "processed",
-                                         "no_valid_candidates", "no_pending_candidates"))
+    if type(remaining) is not int or type(deferred) is not int or min(remaining, deferred) < 0:
+        return False, "invalid_counts"
+    available = remaining - deferred
+    reason = "backlog"
+    if report.get("processing_errors") != []:
+        if isolated_format_error(report) is None:
+            return False, "processing_error"
+        if report["processing_errors"][0].get("excluded_from_queue") is not True:
+            available -= 1
+        reason = "isolated_format_error"
+    if available < 5:
+        return False, "insufficient_backlog"
+    return True, reason
 
 
 def private_quota_observation(directory: Path) -> dict[str, Any] | None:
@@ -1455,15 +1479,23 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
         finally:
             engine.dispose()
     quota_observation = private_quota_observation(run_dir)
+    queue_reason = "cycle_unavailable"
+    calls = last_cycle.get("ai_calls") if isinstance(last_cycle, dict) else None
+    model_failure = (observation_failed or not isinstance(calls, list)
+                     or any(not isinstance(call, dict) or call.get("status") == "failed"
+                            or call.get("error_phase") for call in calls))
     if mode == "editorial":
-        ready["queue_pass_pending"] = (
-            not queue_only and code == 0 and quota_observation is None
-            and not observation_failed and isinstance(last_cycle, dict)
-            and not any(call.get("error_phase") == "http_error_429"
-                        for call in last_cycle.get("ai_calls", []))
-            and _has_queue_batch(run_dir))
+        ready["queue_pass_pending"] = False
+        if queue_only:
+            queue_reason = "queue_pass_complete"
+        elif quota_observation is not None or model_failure:
+            queue_reason = "model_or_observation_failure"
+        elif code == 0:
+            ready["queue_pass_pending"], queue_reason = _queue_decision(run_dir)
     elif mode == "intake":
         ready["last_intake_ok_at"] = ready["finished_at"] if code == 0 else None
+        if quota_observation is not None or (observed_run is not None and model_failure):
+            ready["queue_pass_pending"] = False
     if quota_observation is not None:
         ready["last_quota_observation"] = {
             **quota_observation, "run_id": environment.get("GITHUB_RUN_ID")}
@@ -1485,6 +1517,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     store.write(ready, busy_sha)
     _runtime_phase("state_committed")
     if mode == "editorial":
+        print(json.dumps({"queue_pass": {"pending": ready["queue_pass_pending"],
+                                        "reason": queue_reason}}), flush=True)
         _report_hosted_gpt(run_dir)
     if (mode in {"editorial", "drain"} and code == 0
             and environment.get("GITHUB_ACTIONS") == "true"

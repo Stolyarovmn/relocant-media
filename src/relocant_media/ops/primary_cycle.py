@@ -11,12 +11,14 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.batch_preselection import provider_handoff
 from relocant_media.ai.jev import jev_enabled, rank_shadow
+from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.domain.freshness import GUIDE_SOURCE_TYPE
 from relocant_media.ops.candidates_cli import aware_datetime, select_candidates
 from relocant_media.scheduler.models import SchedulerRun
@@ -70,6 +72,23 @@ def begin_window(
     session.add(run)
     session.commit()
     return run
+
+
+def isolated_format_error(report: dict[str, Any]) -> int | None:
+    """Только одна локальная ошибка разбора при завершённой обработке других тем."""
+    errors = report.get("processing_errors")
+    processed = report.get("processed_raw_item_ids")
+    if (not isinstance(errors, list) or len(errors) != 1 or not isinstance(errors[0], dict)
+            or not isinstance(processed, list) or not processed
+            or not all(type(i) is int and i > 0 for i in processed)):
+        return None
+    error = errors[0]
+    raw_id = error.get("raw_item_id")
+    if (error.get("error_type") == "StructuredOutputError"
+            and error.get("scope") == "material_format"
+            and type(raw_id) is int and raw_id > 0 and raw_id not in processed):
+        return raw_id
+    return None
 
 
 def run_cycle(
@@ -139,8 +158,17 @@ def run_cycle(
         try:
             collection = ingest()
             (output / "ingest.json").write_text(json.dumps(collection), encoding="utf-8")
+            isolated: set[int] = set()
             if collection.get("queue_only") is True:
                 heartbeat["queue_only"] = True
+                # У приёма обращений другой ключ. Следующий полный сбор не наследует запрет.
+                with Session(engine) as session:
+                    previous = session.scalar(select(SchedulerRun.details).where(
+                        SchedulerRun.task_key == f"editorial-primary:{city}",
+                        SchedulerRun.id < run_id,
+                    ).order_by(SchedulerRun.id.desc()).limit(1))
+                if previous and (failed := isolated_format_error(previous)) is not None:
+                    isolated.add(failed)
             else:
                 heartbeat["collection_failures"] = collection["failures"]
             if collection_seconds := collection.get("collection_seconds"):
@@ -153,7 +181,7 @@ def run_cycle(
             due_ids, lifecycle_excluded = lifecycle_due() if lifecycle_due else ([], set())
             allowed = allowed_items() if allowed_items else None
             retry_ids = [raw_id for raw_id in dict.fromkeys(due_ids)
-                         if allowed is None or raw_id in allowed][
+                         if raw_id not in isolated and (allowed is None or raw_id in allowed)][
                              :min(lifecycle_retry_slots, limit)]
             normal_limit = limit - len(retry_ids)
             with Session(engine) as session:
@@ -161,7 +189,7 @@ def run_cycle(
                 gpt_deferred = gpt_pending - set(due_ids)
                 # Просроченные/закрытые материалы и ещё не наступившие повторы
                 # исключаются независимо от наличия резервного обработчика.
-                deferred = gpt_deferred | lifecycle_excluded
+                deferred = gpt_deferred | lifecycle_excluded | isolated
                 manifest = select_candidates(session, city=city,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]),
@@ -305,7 +333,14 @@ def run_cycle(
                         frame = frame.tb_next
                     with Session(engine) as session:
                         failed_id = source_replacement_target(session, raw_id) or raw_id
+                    # Незавершённый вызов модели тоже даёт StructuredOutputError,
+                    # но без локальной ошибки проверки схемы ответа.
+                    local_format = (
+                        type(error) is StructuredOutputError
+                        and isinstance(error.__cause__, (ValidationError, json.JSONDecodeError))
+                    )
                     processing_errors.append({"raw_item_id": failed_id,
+                        **({"scope": "material_format"} if local_format else {}),
                         "error_type": type(error).__name__,
                         "error_site": (f"{Path(frame.tb_frame.f_code.co_filename).name}:"
                                        f"{frame.tb_lineno}" if frame is not None else "unknown")})
@@ -334,6 +369,10 @@ def run_cycle(
                     SourceRevision).join(RawItem).join(Source).where(Source.city == city))
             additional_remaining = (len(remaining_due) if lifecycle_due else
                 sum(map(len, reassessment_ids())) if reassessment_ids else 0)
+            if len(processing_errors) == 1 and processing_errors[0].get("scope"):
+                failed_id = processing_errors[0]["raw_item_id"]
+                if failed_id in lifecycle_excluded or failed_id in gpt_deferred:
+                    processing_errors[0]["excluded_from_queue"] = True
             fallback_ids = sorted(lifecycle_fallback_items())[:limit] if (
                 lifecycle_fallback_items) else []
             if fallback_ids:
