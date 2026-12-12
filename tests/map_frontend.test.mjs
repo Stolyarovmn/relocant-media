@@ -712,6 +712,14 @@ test("отсчёт афиши использует только подтверж
   assert.equal(placeStatus(unknown, now("23:59")), "active");
   assert.equal(placeCountdown(unknown, now("23:59")), "Началось");
   assert.equal(placeCountdown(unknown, unknown.expires), "Прошедшая дата");
+  const [exhibition] = readPlaces({ version: 1, events: [{
+    ...sample, title: "Выставка", ends_at: null, ends_on: "2026-11-18",
+    expires_at: "2026-11-19T00:00:00+01:00",
+  }] });
+  assert.match(placeCountdown(exhibition, now("20:00")), /^До 18 нояб/);
+  assert.equal(placeOnDay(exhibition, "2026-11-18"), true);
+  assert.equal(placeOnDay(exhibition, "2026-11-19"), false);
+  assert.equal(placeCountdown(exhibition, exhibition.expires), "Завершилось");
   assert.equal(placeStatus({ ...known, archived: true }, now("20:00")), "closed");
   const [uncertain] = readPlaces({ version: 1, events: [
     { ...sample, schedule_note: "В СМИ 24 ноября, в билетах 25 ноября. Уточните дату." },

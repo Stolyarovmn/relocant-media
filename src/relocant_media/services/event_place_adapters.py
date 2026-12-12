@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup, Tag
 
 from relocant_media.ai.models import EvidenceDocument
 from relocant_media.collectors.base import RawItem as Collected
+from relocant_media.collectors.kolarac_gallery import gallery_url, parse_gallery_announcement
 from relocant_media.collectors.kolarac_program import saved_linked_program
 from relocant_media.collectors.linked_tour_map import SOURCE_ID as TOUR_MAP_SOURCE
 from relocant_media.collectors.linked_tour_map import parse_tour_place
@@ -292,6 +293,28 @@ def _cukarica_facts(document: EvidenceDocument) -> dict[str, Any] | None:
 def _kolarac_facts(
     document: EvidenceDocument, source_html: str, profile: CityEditorialProfile,
 ) -> dict[str, Any] | None:
+    if gallery_url(document.url):
+        try:
+            gallery = parse_gallery_announcement(source_html, document.url)
+            venue = next(row for row in registered_event_venues(profile)
+                         if row["id"] == "kolarac-gallery")
+            if (gallery.title, gallery.body, gallery.published_at) != (
+                document.title, document.body, document.published_at,
+            ):
+                return None
+            return {
+                "event_name": gallery.event_name,
+                "venue": venue["venue"],
+                "starts_at": gallery.opening.isoformat(),
+                "ends_at": None,
+                "ends_on": gallery.last_day.isoformat(),
+                "time_basis": "source_kolarac_gallery",
+                "schedule_source_url": document.url,
+                "coordinate_source_url": venue["coordinate_source_url"],
+                "venue_source_url": venue["venue_source_url"],
+            }
+        except (OSError, ValueError, TypeError, KeyError, StopIteration):
+            return None
     program = saved_linked_program(source_html, document.url, document.title, document.body)
     if program is None:
         return None
