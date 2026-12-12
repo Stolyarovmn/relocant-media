@@ -73,6 +73,29 @@ def test_detail_extracts_full_program_without_inventing_publication_date() -> No
     assert item.external_id == item.canonical_url == item.url
 
 
+def test_museum_room_link_supplies_location_from_its_label() -> None:
+    html = _detail().replace(
+        "/rs/lokacija/muzej-25-maj-bioskopska-sala/",
+        "https://muzej-jugoslavije.org/rs/posetite-nas/?building=2&amp;room=1",
+    ).replace("Музеј 25. мај - Биоскопска сала", "Кућа цвећа - Изложбени простор десно")
+    item = parse_yugoslavia_program(html, DETAIL_URL, _source())
+    assert "Место: Кућа цвећа - Изложбени простор десно" in item.body
+    assert item.published_at is None
+
+
+@pytest.mark.parametrize("href", [
+    "https://foreign.example/rs/posetite-nas/?building=2&room=1",
+    "/rs/posetite-nas/?building=2",
+    "/rs/posetite-nas/?building=2&room=abc",
+    "/rs/posetite-nas/?building=2&room=1&other=3",
+    "/rs/posetite-nas/?building=2&room=1#section",
+    "/rs/lokacija/example/?building=2&room=1",
+])
+def test_unverified_museum_room_link_is_not_location_evidence(href: str) -> None:
+    html = _detail().replace("/rs/lokacija/muzej-25-maj-bioskopska-sala/", href)
+    assert "Место:" not in parse_yugoslavia_program(html, DETAIL_URL, _source()).body
+
+
 def test_time_is_optional_but_day_range_is_required() -> None:
     source = _source()
     item = parse_yugoslavia_program(

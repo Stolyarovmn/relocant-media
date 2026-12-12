@@ -159,6 +159,20 @@ async def test_teaser_article_is_not_full_evidence(source: SourceConfig) -> None
             await VenueFeedCollector(source, client).collect_url("https://museum.example/event/")
 
 
+@pytest.mark.parametrize("body, category", [
+    ("", "Обавештења"), ("Кратка вест", "Видеогалерија"),
+])
+def test_short_children_announcement_is_still_an_extraction_failure(body, category):
+    source = load_source_file(Path("cities/belgrade/sources/venue_children_centre.yaml"))
+    html = (
+        '<h1>АНИМАПОЛИС 2026 – ВИДЕО</h1><div class="entry-content">'
+        f'<iframe src="https://www.youtube.com/embed/AhrVYw4h0OE"></iframe>{body}</div>'
+        f'<a rel="category tag">{category}</a>'
+    )
+    with pytest.raises(ValueError, match="body shorter than 120 characters"):
+        _article(html, "https://www.dkcb.rs/video/", source, datetime.now(UTC))
+
+
 def test_short_kolarac_concert_uses_date_from_heading(source):
     from relocant_media.collectors.venue_feed import _article
 
