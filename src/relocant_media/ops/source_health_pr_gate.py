@@ -34,9 +34,10 @@ def _failure_signature(row: dict[str, Any]) -> tuple[str, ...] | None:
     ):
         return None
     fields = [row.get(key) for key in ("url", "strategy", "type", "error_type", "error_message")]
-    if not all(isinstance(field, str) and field for field in fields):
+    valid = tuple(field for field in fields if isinstance(field, str) and field)
+    if len(valid) != len(fields):
         return None
-    return (*fields, *sorted(json.dumps(item, sort_keys=True) for item in items))
+    return (*valid, *sorted(json.dumps(item, sort_keys=True) for item in items))
 
 
 def baseline_targets(head: dict[str, Any], changed: set[str]) -> tuple[str, ...]:
