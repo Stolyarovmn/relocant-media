@@ -424,6 +424,7 @@ def _confirmed_opening(text: str, start: datetime) -> bool:
 
 def _published_media_matches(
     package: EditorialPackage, place: dict[str, Any], profile: CityEditorialProfile,
+    *, require_citations: bool = True,
 ) -> bool:
     if package.evidence.published_at is None or place.get("version") != 1:
         return False
@@ -446,6 +447,19 @@ def _published_media_matches(
     ]
     if len(rooms) != 1:
         return False
+    # Проверенный текст и исходный документ могут подтвердить риск дубля,
+    # даже если цитаты пакета не покрывают все поля для публикации карты.
+    for match in re.finditer(r'[«„“"]([^«»„“”"]+)[»“”"]', package.evidence.body[:6000]):
+        if _phrase(match[1]) != name:
+            continue
+        statement = package.evidence.body[max(0, match.start() - 180):match.end() + 55]
+        if (_contains_phrase(statement, address) and _confirmed_opening(statement, start)
+                and any(_contains_phrase(statement, _phrase(alias)) for alias in rooms[0])):
+            break
+    else:
+        return False
+    if not require_citations:
+        return True
     supported = {
         row.claim_id for row in package.outcome.verification.claims
         if row.supported and row.confidence >= 0.8
@@ -459,23 +473,12 @@ def _published_media_matches(
     # Записи хеша подтверждают старый текст. Связь новой карточки допускается
     # только когда собственное имя, помещение, адрес и начало есть в старых цитатах.
     cited = " ".join(quotes)
-    if (not _contains_phrase(cited, name) or not _contains_phrase(cited, address)
-            or not any(_contains_phrase(cited, _phrase(alias)) for alias in rooms[0])
-            or start.date().isoformat() not in event_dates(cited, start.year)
-            or (start.hour, start.minute) not in {
+    return (_contains_phrase(cited, name) and _contains_phrase(cited, address)
+            and any(_contains_phrase(cited, _phrase(alias)) for alias in rooms[0])
+            and start.date().isoformat() in event_dates(cited, start.year)
+            and (start.hour, start.minute) in {
                 (int(clock[1]), int(clock[2] or "0")) for clock in _HOUR.finditer(folded(cited))
-            }):
-        return False
-    # Даже если модель процитировала поля по отдельности, открытие и помещение
-    # должны быть одним объявлением в связанном неизменном первичном документе.
-    for match in re.finditer(r'[«„“"]([^«»„“”"]+)[»“”"]', package.evidence.body[:6000]):
-        if _phrase(match[1]) != name:
-            continue
-        statement = package.evidence.body[max(0, match.start() - 180):match.end() + 55]
-        if (_contains_phrase(statement, address)
-                and _confirmed_opening(statement, start)):
-            return True
-    return False
+            })
 
 
 def _open_official_place(
@@ -493,8 +496,8 @@ def _open_official_place(
 def published_media_event_proof(
     session: Session, official: RawItem, official_source: Source,
     media: RawItem, run: EditorialRun, post: Post,
-) -> dict[str, Any] | None:
-    """Одна проверка основания для карты и закрытия повторной публикации."""
+) -> tuple[dict[str, Any], bool] | None:
+    """Вернуть совпадение и признак достаточности цитат для подтверждённого дубля."""
     if (post.category not in ("events", "culture") or post.published_at is None
             or abs(post.published_at - official.ingested_at) > MEDIA_LINK_AGE):
         return None
@@ -507,7 +510,9 @@ def published_media_event_proof(
         profile = load_city_profile(post.city)
         place = _open_official_place(session, official, official_source, profile)
         if place and _published_media_matches(package, place, profile):
-            return place
+            return place, True
+        if place and _published_media_matches(package, place, profile, require_citations=False):
+            return place, False
     except (KeyError, OSError, TypeError, ValueError):
         pass
     return None

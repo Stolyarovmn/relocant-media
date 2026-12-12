@@ -24,6 +24,7 @@ from relocant_media.ops.newsroom_publish import EVENTS_PATH, _publish_events
 from relocant_media.ops.pages_assets import copy_assets
 from relocant_media.services.editorial import _reviewed_event_match
 from relocant_media.services.event_place import resolve_saved_event_place
+from relocant_media.services.material_lifecycle import authorize_retry, lifecycle_state
 from relocant_media.storage.media_models import RawItemMediaSnapshot
 from relocant_media.storage.models import Base, EditorialRun, Post, RawItem, Source, Submission
 
@@ -218,7 +219,7 @@ def late_official_event(session, monkeypatch):
     official_source = Source(
         id="venue_test", city="belgrade", name="Official test venue",
         url="https://venue.example/", ownership="official", enabled=True,
-        trust=1, source_type="official_venue_events",
+        trust=1, source_type="official_venue_events", auto_publish=True,
     )
     session.add(official_source)
     session.flush()
@@ -270,12 +271,12 @@ def test_late_official_event_uses_existing_post_and_suppresses_duplicate(
 
 
 @pytest.mark.parametrize("conflict", [
-    "hour", "title", "room", "changed_media", "unconfirmed", "bad_evidence",
+    "hour", "title", "room", "changed_media", "unconfirmed",
 ])
 def test_late_official_event_requires_the_same_independently_reviewed_event(
     session, late_official_event, conflict,
 ):
-    official, source, _, run, post, payload, place = late_official_event
+    official, source, _, run, post, _, place = late_official_event
     if conflict == "hour":
         place["starts_at"] = "2026-11-16T18:00:00+01:00"
     elif conflict == "title":
@@ -286,14 +287,31 @@ def test_late_official_event_requires_the_same_independently_reviewed_event(
         post.body = post.body.replace("19:00", "18:00")
     elif conflict == "unconfirmed":
         run.delivery_status = "uncertain"
-    else:
-        quote = payload["outcome"]["claims"]["claims"][0]["citations"][0]
-        quote["quote"] = "biće otvorena izložba „Granice svetla“."
-        persist_package(run, payload)
     session.commit()
     moment = NOW + timedelta(minutes=2)
     assert export_events(session, observed_at=moment).events == ()
     assert _reviewed_event_match(session, anchor=official, anchor_source=source, now=moment) is None
+
+
+def test_missing_map_citation_stops_duplicate_without_allowing_map_or_retry(
+    session, late_official_event,
+):
+    official, source, media, run, _, payload, _ = late_official_event
+    quote = payload["outcome"]["claims"]["claims"][0]["citations"][0]
+    quote["quote"] = "biće otvorena izložba „Granice svetla“."
+    persist_package(run, payload)
+    session.commit()
+    moment = NOW + timedelta(minutes=2)
+    assert export_events(session, observed_at=moment).events == ()
+    match = _reviewed_event_match(session, anchor=official, anchor_source=source, now=moment)
+    assert match is not None and match[0] is media and match[1].kind == "delivery_reconciliation"
+    lifecycle = lifecycle_state(session, official.id, now=moment)
+    assert lifecycle["state"] == "blocked"
+    assert lifecycle["reason"] == "related_delivery_reconciliation_required"
+    assert lifecycle["rejection_review"]["context_sha256"] == match[1].context_sha256
+    session.commit()
+    assert not authorize_retry(session, official.id, now=moment + timedelta(hours=12))
+    assert export_events(session, observed_at=moment + timedelta(hours=12)).events == ()
 
 
 def test_feed_exports_both_attested_courses_and_ignores_changed_geometry(session, monkeypatch):
