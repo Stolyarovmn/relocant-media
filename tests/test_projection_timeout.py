@@ -95,7 +95,7 @@ def test_projection_timeout_commits_verified_snapshot_without_publishing_partial
     def timeout(database, output, observed_at, run_dir):
         # Even an incomplete file must not reach Pages after the subprocess deadline.
         output.write_text('{"private": "UNPUBLISHABLE-PARTIAL"}', encoding="utf-8")
-        assert store.state["status"] == "busy"
+        assert store.state["status"] == "ready"
         if storage == "ssh":
             assert len(checkpoints) == 1
         raise subprocess.TimeoutExpired(["private-command", "PRIVATE-TOKEN"], 180,
@@ -137,7 +137,7 @@ def test_projection_timeout_commits_verified_snapshot_without_publishing_partial
         "snapshot_started", "snapshot_local_verified",
         *(checkpoint_phases if storage == "ssh" else []),
         "snapshot_storage_reused", "snapshot_verified",
-        "projection_started", "projection_failed", "state_commit_started", "state_committed",
+        "state_commit_started", "state_committed", "projection_started", "projection_failed",
     ]
     assert [record["runtime_phase"] for record in records if "runtime_phase" in record] == expected
     assert ({"recovery_checkpoint_sha256": "a" * 64} in records) == (storage == "ssh")

@@ -21,6 +21,7 @@ _LIST_PATH = "/rs/kalendar"
 _PROGRAM_LIST_PATH = "/rs/lista-programa"
 _DETAIL_SLUG = re.compile(r"[a-z0-9\u0400-\u04ff][a-z0-9\u0400-\u04ff-]*")
 _LOCATION_PATH = re.compile(r"^/rs/lokacija/[a-z0-9][a-z0-9-]*/?$")
+_ROOM_QUERY = re.compile(r"building=[0-9]+&room=[0-9]+")
 _CALENDAR_HEADING = "ИЗЛОЖБЕ И ПРОГРАМИ"
 _PROGRAM_LIST_HEADING = "Актуелни програми"
 _DAY = re.compile(
@@ -168,8 +169,19 @@ def _program_location(title: Tag, day: Tag, source_url: str) -> str | None:
                 and parsed.hostname == urlsplit(source_url).hostname
                 and parsed.username is None and parsed.password is None
                 and parsed.port in {None, 443}
-                and not parsed.query and not parsed.fragment
-                and _LOCATION_PATH.fullmatch(parsed.path) is not None
+                and (
+                    (not parsed.query and not parsed.fragment
+                     and _LOCATION_PATH.fullmatch(parsed.path) is not None)
+                    or (
+                        parsed.path == "/rs/posetite-nas/"
+                        and _ROOM_QUERY.fullmatch(parsed.query) is not None
+                        and (not parsed.fragment or (
+                            parsed.fragment == "map"
+                            and node.find_parent("div", class_="program-details__quick-info")
+                            is not None
+                        ))
+                    )
+                )
             )
         except ValueError:
             valid = False

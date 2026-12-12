@@ -5,6 +5,7 @@ import pytest
 
 from relocant_media.collectors.euprava_service import (
     EupravaServiceCollector,
+    EupravaServiceUnavailable,
     parse_euprava_service,
 )
 from relocant_media.collectors.factory import build_collector
@@ -71,6 +72,21 @@ def test_service_content_change_changes_revision_identity() -> None:
 
     assert before.external_id != after.external_id
     assert before.canonical_url == after.canonical_url == str(source.url)
+
+
+def test_unavailable_page_is_distinct_from_an_unrecognized_service_template() -> None:
+    unavailable = (
+        "<h1>Страница коју сте тражили не може бити приказана. "
+        "Могуће је да је обрисана, преименована или привремено недоступна.</h1>"
+    )
+    with pytest.raises(ValueError, match="title missing") as missing:
+        parse_euprava_service(unavailable, _source())
+    assert isinstance(missing.value.__cause__, EupravaServiceUnavailable)
+    with pytest.raises(EupravaServiceUnavailable):
+        parse_euprava_service(unavailable + _html(), _source())
+    with pytest.raises(ValueError, match="title missing") as changed:
+        parse_euprava_service("<h1>Друга услуга</h1>", _source())
+    assert not isinstance(changed.value.__cause__, EupravaServiceUnavailable)
 
 
 def test_missing_required_section_fails_closed() -> None:

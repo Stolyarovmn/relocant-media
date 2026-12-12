@@ -117,6 +117,86 @@ def _audit_with_response(monkeypatch, source_id, handler):
     return report["sources"][0]
 
 
+@pytest.mark.asyncio
+async def test_euprava_portal_notice_retains_error_and_adds_separate_diagnostic(monkeypatch):
+    page = "<h1>Страница коју сте тражили не може бити приказана.</h1>"
+    client = httpx.AsyncClient
+    monkeypatch.setattr(source_audit.httpx, "AsyncClient", lambda **kwargs: client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, text=page)), **kwargs,
+    ))
+    result = await source_audit.audit_sources(
+        Path("cities/belgrade/sources"), online=True,
+        source_ids=("euprava_foreigner_registration",),
+    )
+    [row] = result["sources"]
+    assert row["status"] == "error" and row["error_type"] == "ValueError"
+    assert row["error_message"] == "eUprava service title missing"
+    assert row["provider_reason"] == "service_unavailable_page"
+    assert "страницу недоступности" in render_source_health_markdown(result)
+    assert source_health_exit_code(result, fail_on_error=True) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [500, 503])
+async def test_guidance_http_failures_remain_fatal(monkeypatch, status):
+    client = httpx.AsyncClient
+    monkeypatch.setattr(source_audit.httpx, "AsyncClient", lambda **kwargs: client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(status)),
+        **kwargs,
+    ))
+    result = await source_audit.audit_sources(
+        Path("cities/belgrade/sources"), online=True,
+        source_ids=("welcome_serbia_temporary_residence",),
+    )
+    [row] = result["sources"]
+    assert row["status"] == "error" and row["http_status"] == status
+    assert row["error_type"] == "HTTPStatusError"
+    assert source_health_exit_code(result, fail_on_error=True) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_article", [False, True])
+async def test_children_video_gallery_is_counted_but_never_used_as_evidence(
+    monkeypatch, with_article,
+):
+    stamp = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    entries = ["video", "event"] if with_article else ["video"]
+    feed = "<rss><channel>" + "".join(
+        f"<item><title>{name}</title><link>https://www.dkcb.rs/{name}/</link>"
+        f"<pubDate>{stamp}</pubDate></item>" for name in entries
+    ) + "</channel></rss>"
+    pages = {
+        "/feed/": feed,
+        "/video/": (
+            '<h1>АНИМАПОЛИС 2026 – ВИДЕО</h1><div class="entry-content">'
+            '<iframe src="https://www.youtube.com/embed/AhrVYw4h0OE"></iframe></div>'
+            '<a rel="category tag">Видеогалерија</a>'
+        ),
+        "/event/": (
+            '<h1>Представа</h1><div class="entry-content">' + "Програм представе. " * 12 + "</div>"
+        ),
+    }
+
+    def handler(request):
+        assert request.url.host == "www.dkcb.rs"
+        return httpx.Response(200, text=pages[request.url.path])
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(source_audit.httpx, "AsyncClient", lambda **kwargs: client(
+        transport=httpx.MockTransport(handler), **kwargs,
+    ))
+    result = await source_audit.audit_sources(
+        Path("cities/belgrade/sources"), online=True, source_ids=("venue_children_centre",),
+    )
+    [row] = result["sources"]
+    assert row["skipped_video_only"] == 1
+    assert not row["item_failures"]
+    assert row["fetched_items"] == int(with_article)
+    if not with_article:
+        assert row["status"] == "empty" and row["fresh_items"] == 0
+    assert "пропущено видео без анонса: 1" in render_source_health_markdown(result)
+
+
 def test_weather_sources_are_visible_in_audit_without_changing_news_counts(monkeypatch):
     client = httpx.AsyncClient
 

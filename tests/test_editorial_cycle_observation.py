@@ -264,10 +264,13 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
                 "PRIVATE source": 3,
             }, "collection_seconds": {
                 "city_pages": 10.12345, "reader_links": None, "channel_previews": True,
+                "sports": 0.72346, "cited_tickets": 1.5,
                 "transport_map": -1, "news_feeds": float("inf"), "media": "6",
                 "https://example.org/private": 14,
             }}), start,
         ))
     report = observe_cycle(snapshot, start)
     assert report["stage_seconds"] == {"collection": 12.7, "material_review": 0}
-    assert report["collection_seconds"] == {"city_pages": 10.123}
+    assert report["collection_seconds"] == {
+        "city_pages": 10.123, "sports": 0.723, "cited_tickets": 1.5,
+    }

@@ -21,6 +21,11 @@ _REQUIRED_SECTIONS = (
     "Правни основ",
 )
 _END_MARKERS = ("Промените", "Избор локације")
+_UNAVAILABLE = "Страница коју сте тражили не може бити приказана."
+
+
+class EupravaServiceUnavailable(ValueError):
+    """Портал вернул собственную страницу недоступности вместо услуги."""
 
 
 def _allowed_url(value: str, source: SourceConfig) -> str:
@@ -50,10 +55,17 @@ def _scoped_service_text(html: str) -> str:
         raise ValueError("eUprava service response too large")
 
     lines = normalize_visible_text(html).splitlines()
+    unavailable = any(line.startswith(_UNAVAILABLE) for line in lines)
     try:
         start = lines.index(SERVICE_TITLE)
     except ValueError as error:
+        # Сохраняем тип ошибки разметки и отдельно фиксируем причину портала.
+        if unavailable:
+            raise ValueError("eUprava service title missing") from EupravaServiceUnavailable(
+                "eUprava returned a service unavailable page")
         raise ValueError("eUprava service title missing") from error
+    if unavailable:
+        raise EupravaServiceUnavailable("eUprava returned a service unavailable page")
 
     end = len(lines)
     for index in range(start + 1, len(lines)):

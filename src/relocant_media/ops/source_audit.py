@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from relocant_media.collectors.base import ArticleBatchError, RawItem
+from relocant_media.collectors.euprava_service import EupravaServiceUnavailable
 from relocant_media.collectors.factory import build_collector
 from relocant_media.collectors.news_discovery import (
     NEWS_DISCOVERY_REGISTRY,
@@ -40,14 +41,17 @@ def _error_message(error: BaseException) -> str:
 async def _collect_with_transport_retry(
     source: SourceConfig,
     client: httpx.AsyncClient,
-) -> tuple[list[RawItem], list[dict[str, str]], int, str | None]:
+) -> tuple[list[RawItem], list[dict[str, str]], int, str | None, int]:
     """Retry bounded transport failures; extraction/data errors remain immediate."""
     for attempt in range(1, _TRANSPORT_ATTEMPTS + 1):
         collector = build_collector(source, client)
         try:
             items = await collector.collect()
             failures = getattr(collector, "item_failures", [])
-            return items, failures, attempt, getattr(collector, "empty_reason", None)
+            return (
+                items, failures, attempt, getattr(collector, "empty_reason", None),
+                getattr(collector, "skipped_video_only", 0),
+            )
         except httpx.TransportError:
             if attempt >= _TRANSPORT_ATTEMPTS:
                 raise
@@ -90,7 +94,7 @@ async def audit_sources(
                 row["inactive_reason"] = source.extraction.inactive_reason
             if row["status"] == "configured" and online:
                 try:
-                    items, item_failures, attempts, empty_reason = (
+                    items, item_failures, attempts, empty_reason, skipped_video_only = (
                         await _collect_with_transport_retry(source, client)
                     )
                     now = datetime.now(UTC)
@@ -123,6 +127,8 @@ async def audit_sources(
                         ],
                     )
                     row["item_failures"] = item_failures
+                    if skipped_video_only:
+                        row["skipped_video_only"] = skipped_video_only
                     if item_failures:
                         row["status"] = "partial"
                     elif not fresh:
@@ -146,8 +152,14 @@ async def audit_sources(
                         error_type=type(error).__name__,
                         error_message=_error_message(error),
                     )
+                    if isinstance(error, EupravaServiceUnavailable) or isinstance(
+                        error.__cause__, EupravaServiceUnavailable
+                    ):
+                        row["provider_reason"] = "service_unavailable_page"
                     if isinstance(error, ArticleBatchError):
                         row["item_failures"] = error.item_failures
+                    if isinstance(error, httpx.HTTPStatusError):
+                        row["http_status"] = error.response.status_code
             rows.append(row)
         weather = (await collect_weather(client, datetime.now(UTC))).statuses() if (
             online and check_belgrade_weather
@@ -245,6 +257,8 @@ def render_source_health_markdown(result: dict[str, Any]) -> str:
                 details += f": {message}"
             if row.get("attempts", 1) > 1:
                 details += f" after {row['attempts']} attempts"
+            if row.get("provider_reason") == "service_unavailable_page":
+                details += " (портал вернул страницу недоступности услуги)"
             if row.get("tls_hint"):
                 details += f" ({row['tls_hint']})"
         elif row.get("status") == "partial":
@@ -261,6 +275,8 @@ def render_source_health_markdown(result: dict[str, Any]) -> str:
             if row.get("attempts", 1) > 1:
                 parts.append(f"attempts={row['attempts']}")
             details = ", ".join(parts)
+        if skipped := row.get("skipped_video_only"):
+            details += (", " if details else "") + f"пропущено видео без анонса: {skipped}"
         if "silence_hours" in row:
             details += (f", тишина {row['silence_hours']} ч с `{row['silence_since']}`"
                         f", порог {row['silence_warning_days']} дн.")

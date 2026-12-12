@@ -42,6 +42,7 @@ class OpenAIResponsesProvider:
         self._deadline = time.monotonic() + MAX_SECONDS
         self.calls = 0
         self.unavailable = False
+        self.stop_reason: str | None = None
 
     def _request(
         self, method: str, path: str, *, payload: dict[str, Any] | None = None,
@@ -76,8 +77,16 @@ class OpenAIResponsesProvider:
         self._request("GET", "models/" + MODEL)
 
     def can_start(self) -> bool:
-        return (not self.unavailable and self.calls + 6 <= MAX_CALLS
-                and time.monotonic() + 40 < self._deadline)
+        """Запомнить причину отказа в момент проверки, до следующего обращения к часам."""
+        if self.unavailable:
+            self.stop_reason = "provider_unavailable"
+        elif self.calls + 6 > MAX_CALLS:
+            self.stop_reason = "call_budget"
+        elif time.monotonic() + 40 >= self._deadline:
+            self.stop_reason = "time_budget"
+        else:
+            self.stop_reason = None
+        return self.stop_reason is None
 
     def generate_json(self, *, task: str, system_instruction: str, prompt: str,
                       response_schema: dict[str, Any]) -> str:

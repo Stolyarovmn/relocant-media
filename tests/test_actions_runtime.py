@@ -880,7 +880,7 @@ def test_projection_is_not_publishable_before_ready_checkpoint(
                             'GITHUB_REPOSITORY': runtime.REPO, 'GITHUB_REF': 'refs/heads/main'})
     assert not output.exists()
     assert store.state['status'] == 'busy'
-    assert (tmp_path / 'work/public-projection.json').is_file()
+    assert not (tmp_path / 'work/public-projection.json').exists()
 
 
 def test_workflow_never_uploads_private_database_or_runs_on_pr():
@@ -1084,12 +1084,12 @@ def test_private_checkpoint_precedes_projection_and_receipt_requires_committed_s
     receipt = work / 'observation-receipt.json'
     def projection(database, destination, *args):
         assert len(checkpoints) == 1
-        assert checkpoints[0]['sha'] == store.sha
+        assert store.state['status'] == 'ready'
+        assert checkpoints[0]['state'] == store.state
+        assert checkpoints[0]['sha'] != store.sha
         assert checkpoints[0]['state']['intake_state'] == {'attempts': 2}
         assert checkpoints[0]['state']['last_exit_code'] == 0
         assert not receipt.exists()
-        if fail_commit:
-            raise ValueError('PRIVATE projection diagnostic')
         destination.write_text(json.dumps(snapshot(ROOT)), encoding="utf-8")
     monkeypatch.setattr(runtime, 'export_public', projection)
     store.state['intake_state'] = {'attempts': 2}
@@ -1186,3 +1186,96 @@ def test_failure_processing_coordinates_are_bounded_and_keep_private_fields_hidd
         'processing_errors': [{'stage': 'reject', 'error_type': 'ValueError',
                                'error_site': 'gpt_fallback.py:123'}] * 3,
     }
+
+
+@pytest.mark.parametrize(("minutes", "due"), [
+    (9, False), (10, True), (19, True), (20, False), (30, False),
+])
+def test_queue_pass_requires_intake_and_time_for_next_collection(minutes, due):
+    now = datetime.now(UTC)
+    state = {"last_editorial_at": (now - timedelta(minutes=minutes)).isoformat(),
+             "queue_pass_pending": True}
+    assert not runtime.queue_pass_due(state, now)
+    state["last_intake_ok_at"] = (now - timedelta(minutes=40)).isoformat()
+    assert not runtime.queue_pass_due(state, now)
+    state["last_intake_ok_at"] = (now - timedelta(minutes=2)).isoformat()
+    assert runtime.queue_pass_due(state, now) is due
+
+
+@pytest.mark.parametrize(("updates", "pending"), [
+    ({}, True),
+    ({"remaining_eligible_count": 5}, False),
+    ({"remaining_eligible_count": True}, False),
+    ({"processing_errors": [{"error_type": "GeminiQuotaCooldown"}]}, False),
+    ({"hosted_gpt_fallback": {"status": "budget_or_provider_unavailable"}}, False),
+    ({"queue_only": True}, False),
+])
+def test_queue_pressure_excludes_deferred_work_and_model_errors(tmp_path, updates, pending):
+    report = {"status": "PRIMARY_PARTIAL", "processing_errors": [],
+              "remaining_eligible_count": 6, "gpt_deferred_count": 1, **updates}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._has_queue_batch(tmp_path) is pending
+
+
+@pytest.mark.parametrize("quota", [True, False])
+def test_auto_queue_pass_is_bounded_and_does_not_move_full_collection(
+        context, tmp_path, monkeypatch, quota):
+    store, _ = context
+    commands = []
+
+    def child(command, env):
+        commands.append((command[2].rsplit(".", 1)[-1], "--queue-only" in command))
+        if "--output" in command:
+            path = Path(command[command.index("--output") + 1])
+            path.mkdir()
+            (path / "server-report.json").write_text(json.dumps({
+                "status": "PRIMARY_PARTIAL", "processing_errors": [], "run_id": 213,
+                "remaining_eligible_count": 10, "gpt_deferred_count": 0,
+                "private_body": "DO_NOT_EXPORT",
+            }))
+            if quota:
+                (path / "ai-calls.jsonl").write_text(json.dumps({"error_phase": "http_error_429"}))
+        return 0
+
+    monkeypatch.setattr(runtime, "run_child", child)
+    assert execute(context, tmp_path / "full", monkeypatch, mode="auto") == 0
+    assert store.state["queue_pass_pending"] is not quota
+    assert store.state["last_cycle"]["run_id"] == 213
+    assert "DO_NOT_EXPORT" not in json.dumps(store.state)
+    full = (datetime.now(UTC) - timedelta(minutes=12)).isoformat()
+    store.state["last_editorial_at"] = full
+    for step in ("intake", "queue", "again"):
+        assert execute(context, tmp_path / step, monkeypatch, mode="auto") == 0
+        assert store.state["last_editorial_at"] == full
+    assert commands == [("server_runtime", False), ("intake_batch", False),
+                        ("intake_batch", False) if quota else ("server_runtime", True),
+                        ("intake_batch", False)]
+    assert store.state["queue_pass_pending"] is False
+
+
+def test_interrupted_projection_has_already_released_writer(context, tmp_path, monkeypatch):
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runtime, "run_child", lambda *args: 0)
+    monkeypatch.setattr(runtime, "export_public", stop)
+    with pytest.raises(KeyboardInterrupt):
+        runtime.execute(*context, work=tmp_path / "work", output=tmp_path / "public.json",
+                        folder="folder_id_1", mode="intake", environment={
+                            "ACTIONS_CUTOVER_CONFIRMED": "true", "GITHUB_REPOSITORY": runtime.REPO,
+                            "GITHUB_REF": "refs/heads/main"})
+    assert context[0].state["status"] == "ready"
+    assert context[0].state["generation"] == context[0].state["attempt"]
+    assert not (tmp_path / "public.json").exists()
+
+
+def test_hosted_gpt_stop_coordinates_do_not_export_provider_data(tmp_path, capsys):
+    (tmp_path / "server-report.json").write_text(json.dumps({"hosted_gpt_fallback": {
+        "status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+        "not_started_count": 2, "model_calls": 22, "details": "PRIVATE",
+    }}))
+    runtime._report_hosted_gpt(tmp_path)
+    result = json.loads(capsys.readouterr().out)["hosted_gpt_fallback"]
+    assert result["stop_reason"] == "call_budget"
+    assert result["not_started_count"] == 2
+    assert "PRIVATE" not in str(result)

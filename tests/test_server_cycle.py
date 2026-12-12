@@ -721,3 +721,41 @@ async def test_live_check_works_inside_a_running_event_loop(monkeypatch):
     documents = server_cycle.fetch_documents(package)  # called synchronously from async code
 
     assert [d.title for d in documents] == ["Guide"]
+
+
+def test_queue_only_runs_real_selection_without_collection_or_closing_window(
+        seeded, tmp_path, monkeypatch):
+    engine, _, _ = seeded
+    output = tmp_path / "queue"
+    monkeypatch.setenv("DATABASE_URL", str(engine.url))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setenv("GEMINI_MODEL", "fake-model")
+    monkeypatch.setenv("EDITORIAL_INTAKE_MODE", "batch")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    monkeypatch.setenv("EDITORIAL_SEND_ENABLED", "false")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["server-cycle", "--output", str(output), "--queue-only"])
+    original = server_cycle.run_cycle
+
+    def run(*args, **kwargs):
+        assert kwargs["limit"] == 5 and kwargs["close_window"] is False
+        assert kwargs["preselect"] and kwargs["lifecycle_due"] and kwargs["first_attempt_deadlines"]
+        kwargs["preselect"] = lambda items, limit: ([], {})
+        kwargs["process"] = lambda _: {"status": "skipped"}
+        return original(*args, **kwargs)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Повторный сбор источников запрещён")
+
+    monkeypatch.setattr(server_cycle, "run_cycle", run)
+    monkeypatch.setattr(server_cycle, "collect_sources", forbidden)
+    monkeypatch.setattr(server_cycle, "publish_pending", lambda *a, **kw: _empty_delivery())
+
+    async def _empty_delivery():
+        return []
+
+    server_cycle.main()
+    report = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
+    assert report["queue_only"] is True
+    assert "collection_failures" not in report
+    assert report["status"] == "PRIMARY_PARTIAL" and not report["window_complete"]

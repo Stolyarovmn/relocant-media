@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from relocant_media.bot.transport import DELIVERY_FAILURES
 from relocant_media.ops.newsroom_export import CITIES
 from relocant_media.ops.newsroom_export import snapshot as public_catalog
-from relocant_media.ops.newsroom_merge import merge
+from relocant_media.ops.newsroom_merge import merge, public_hosted_fallback
 from relocant_media.services.daily_brief import public_daily_brief
 from relocant_media.services.editorial_flow import PUBLICATION_DAY_END, public_editorial_flow
 from relocant_media.services.kpi import public_kpi
@@ -33,6 +34,18 @@ _DELIVERY_LABEL = {"uncertain_send": "исход отправки неизвес
                    "sent_without_receipt": "статус «отправлено» без квитанции",
                    "receipt_conflict": "расхождение в записях доставки",
                    "sending": "незавершённая отправка"}
+_GPT_STATUS = {
+    "not_configured": "не настроен", "no_pending_candidates": "нет кандидатов для прохода",
+    "provider_unavailable": "провайдер недоступен", "provider_quota_exceeded": "исчерпана квота",
+    "budget_or_provider_unavailable": "исчерпан лимит или недоступен провайдер",
+    "no_valid_candidates": "нет подходящих кандидатов", "failed": "сбой прохода",
+    "processed": "нет разбивки результатов",
+}
+_GPT_STOP = {"call_budget": "лимит вызовов", "time_budget": "лимит времени",
+             "provider_unavailable": "провайдер недоступен"}
+_GPT_DECISION = {"ready": "готово", "human_review": "на проверку", "blocked": "заблокировано",
+                 "skipped": "пропущено", "failed": "ошибок", "waiting": "в ожидании",
+                 "unknown": "исход неизвестен"}
 
 
 def _time(value: Any) -> datetime | None:
@@ -102,11 +115,18 @@ def build_status(
     safe_counts = {key: counts[key] for key in STATES
                    if type(counts.get(key)) is int and counts[key] >= 0}
     reasons: Counter[str] = Counter()
+    delivery_posts: dict[int, str | None] = {}
     items = recorded.get("items")
     if available and isinstance(items, list):
         for item in items:
             if not isinstance(item, dict) or item.get("state") == "sent":
                 continue
+            post_id = item.get("post_id")
+            if (item.get("state") in ("uncertain", "sending") and type(post_id) is int
+                    and post_id > 0 and len(delivery_posts) < 5):
+                code = item.get("delivery_failure")
+                delivery_posts[post_id] = (code if isinstance(code, str)
+                                           and code in DELIVERY_FAILURES else None)
             reason = item.get("reason_code")
             if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_:-]{0,159}", reason):
                 reasons[reason] += 1
@@ -123,10 +143,15 @@ def build_status(
     cycle = recorded.get("last_cycle") if available else None
     cycle = cycle if isinstance(cycle, dict) else {}
     cycle_time = _time(cycle.get("observed_at"))
-    same_day = (
-        cycle_time is not None and cycle_time <= now
-        and cycle_time.astimezone(zone).date().isoformat() == local_date
-    )
+    has_journal = day_snapshot is not None and "primary_cycles" in day_snapshot
+    primary = day_snapshot.pop("primary_cycles", None) if day_snapshot else None
+    # Дату запуска определяем по журналу. В старом снимке доступна лишь дата наблюдения.
+    matched = False
+    if cycle_time is not None and cycle_time <= now and observed is not None and observed <= now:
+        if primary:
+            matched = _count(cycle.get("run_id")) == primary["last_run_id"]
+        elif not has_journal:
+            matched = cycle_time.astimezone(zone).date().isoformat() == local_date
     attempt = (snapshot or {}).get("last_attempt")
     attempt = attempt if isinstance(attempt, dict) else {}
     attempted = _time(attempt.get("observed_at"))
@@ -135,9 +160,14 @@ def build_status(
         and attempt.get("status") == "failure" and attempted is not None and attempted <= now
         and attempted.astimezone(zone).date().isoformat() == local_date
     )
+    last_errors = _count(cycle.get("processing_error_count")) if matched else None
     cycle_health = {
-        "errors": _count(cycle.get("processing_error_count")) if same_day else None,
-        "fallback_needed": same_day and cycle.get("fallback_required") is True,
+        "day": primary,
+        "errors": primary["last_errors"] if primary else last_errors,
+        "fallback_needed": matched and cycle.get("fallback_required") is True,
+        "hosted_gpt_fallback": (
+            public_hosted_fallback(cycle.get("hosted_gpt_fallback")) if matched else None
+        ),
         "workflow_failed": workflow_failed,
     }
     actions = []
@@ -190,6 +220,8 @@ def build_status(
                           "incoming_submissions": None},
         "owner_brief": {"local_date": local_date, "timezone": zone.key,
                         "publications": day_snapshot, "cycle": cycle_health,
+                        "delivery_posts": [{"post_id": key, "failure": value}
+                                           for key, value in delivery_posts.items()],
                         "delivery_checks": (public_delivery_checks(recorded.get("delivery_checks"))
                                             if available else None)},
         "quality": {"scope": "returned_snapshot_items_only",
@@ -240,6 +272,12 @@ def _delivery_line(report: dict[str, Any]) -> str:
         pending = [f"{label} — {checks[key]}" for key, label in _DELIVERY_LABEL.items()
                    if checks[key]]
         if pending:
+            records = []
+            for row in report["owner_brief"].get("delivery_posts", []):
+                reason = DELIVERY_FAILURES.get(row["failure"])
+                records.append(f"№{row['post_id']}" + (f" ({reason})" if reason else ""))
+            if records:
+                pending.append("внутренние номера " + ", ".join(records))
             return "Сверка доставки · " + " · ".join(pending) + "."
     else:
         counts = report["snapshot"]["queue_counts"] or {}
@@ -247,6 +285,51 @@ def _delivery_line(report: dict[str, Any]) -> str:
         if unchecked:
             return f"Записей для сверки с Telegram — {unchecked}. Снимок без разбивки по статусам."
     return "Отдельные решения владельца в снимке не отражены."
+
+
+def _publications_line(day: dict[str, Any]) -> str:
+    text = f"Сообщений за день — {_shown(day.get('post_count'))}"
+    if mix := day.get("composition"):
+        text += f", одиночных — {mix['standalone']}, подборок — {mix['roundups']}"
+        if mix["unclassified"]:
+            text += f", состав не подтверждён — {mix['unclassified']}"
+        text += f". Подтверждено материалов — {mix['materials']}"
+    return text + "."
+
+
+def _cycle_line(health: dict[str, Any]) -> str:
+    primary = health.get("day")
+    text = "Ошибки обработки за день — "
+    if primary:
+        measured = primary["runs"] - primary["missing_counts"]
+        text += (f"{primary['processing_errors']} (в {primary['runs_with_errors']} из "
+                 f"{measured} основных циклов)" if measured else "нет данных")
+        if primary["missing_counts"]:
+            text += f", без данных — {primary['missing_counts']}"
+        if primary["failed_runs"]:
+            text += f", сбоев запуска — {primary['failed_runs']}"
+    else:
+        text += "нет данных"
+    text += f". В последнем цикле — {_shown(health['errors'])}."
+    if health["workflow_failed"]:
+        text += " Последний запуск завершился ошибкой."
+    if health["fallback_needed"]:
+        text += " Цикл запросил резервную проверку."
+    if hosted := health.get("hosted_gpt_fallback"):
+        results = [f"{_GPT_DECISION[key]} {count}"
+                   for key, count in hosted.get("decisions", {}).items()]
+        if hosted["status"] != "processed" or not results:
+            results.insert(0, _GPT_STOP.get(hosted.get("stop_reason"),
+                                            _GPT_STATUS[hosted["status"]]))
+        if hosted.get("not_started_count"):
+            results.append(f"не начато {hosted['not_started_count']}")
+            if until := _time(hosted.get("first_respond_by")):
+                stamp = until.astimezone(_CITY_ZONE).strftime("%d.%m %H:%M")
+                results.append(f"ближайший срок ответа по пакету {stamp} по Белграду")
+        text += " GPT — " + ", ".join(results) + "."
+    elif health["fallback_needed"]:
+        text += " Результат GPT неизвестен."
+    return text
 
 
 def owner_markdown(report: dict[str, Any]) -> str:
@@ -273,7 +356,7 @@ def owner_markdown(report: dict[str, Any]) -> str:
     links = ", ".join(post_link(number, f"№{number}") for number in message_ids)
     if links and day["post_count"] > len(message_ids):
         links = f"Последние — {links}"
-    publications = f"Отдельных постов за день — {_shown(day.get('post_count'))}."
+    publications = _publications_line(day)
     lines.append(f"{publications} {links}" if links else publications)
     editions = []
     for kind, title in _EDITIONS.items():
@@ -291,11 +374,7 @@ def owner_markdown(report: dict[str, Any]) -> str:
                 if day.get("views") is not None else "нет данных")
     subscribers = _shown(kpi.get("subscribers"))
     lines.append(f"Подписчики — {subscribers} ({label}). Просмотры — {coverage}.")
-    health = brief["cycle"]
-    health_text = _shown(health["errors"])
-    failure = " Последний запуск завершился ошибкой." if health["workflow_failed"] else ""
-    fallback = " Цикл запросил резервную проверку." if health["fallback_needed"] else ""
-    lines.append(f"Ошибки обработки в последнем цикле дня — {health_text}.{failure}{fallback}")
+    lines.append(_cycle_line(brief["cycle"]))
     lines.append(_delivery_line(report))
     return "  \n".join(lines) + "\n"
 
@@ -311,7 +390,11 @@ def markdown(report: dict[str, Any]) -> str:
     lines = [f"# Ежедневный статус · {report['report_date']} · {report['city']}", "",
              f"Состояние снимка: {report['snapshot']['status']}. Наблюдение БД: {stamp}.", "",
              *_kpi_lines(report.get("rolling_kpi"))]
-    if not cadence_rows:
+    brief = report["owner_brief"]
+    if brief["publications"]:
+        lines.extend(["", f"За {brief['local_date']} ({brief['timezone']}).",
+                      _publications_line(brief["publications"]), _cycle_line(brief["cycle"])])
+    elif not cadence_rows:
         lines.append("Публикации за календарные сутки: неизвестно.")
     lines.extend(["Продвижение: недоступно.",
                   "Сигналы комментариев и входящих обращений: недоступны.", ""])
@@ -405,7 +488,7 @@ def markdown(report: dict[str, Any]) -> str:
         if cadence_rows:
             lines.extend([
                 "", "## Ритм выпуска", "",
-                "Отдельные редакционные посты по подтверждённым квитанциям Telegram.",
+                "Редакционные сообщения по квитанциям Telegram. Подборка считается один раз.",
                 "Пауза считается в окне 08:00–21:00, для текущего дня — до времени среза.",
                 "", "| День | Посты | Наибольшая пауза, мин | В тихие часы (23:00–08:00) |",
                 "| --- | ---: | ---: | ---: |",

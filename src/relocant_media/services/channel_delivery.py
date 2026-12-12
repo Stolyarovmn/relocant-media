@@ -5,6 +5,7 @@ import json
 from datetime import UTC, datetime
 from typing import cast
 
+import httpx
 from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
@@ -13,6 +14,7 @@ from relocant_media.ai.package import EditorialPackage, canonical_json
 from relocant_media.ai.pipeline import EditorialPipeline
 from relocant_media.bot.media_publisher import MediaBot, publish_media
 from relocant_media.bot.publisher import Publisher
+from relocant_media.bot.transport import TelegramAPIError
 from relocant_media.domain.channel_targets import APPROVED_CHANNEL_ID as APPROVED_CHANNEL_ID
 from relocant_media.domain.channel_targets import (
     APPROVED_CHANNELS_BY_CITY as APPROVED_CHANNELS_BY_CITY,
@@ -48,6 +50,19 @@ from relocant_media.storage.locks import lock_editorial_city
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source, Submission
 
 CHANNEL_RESERVATION = "_channel_delivery_started_at"
+
+
+def _failure_kind(error: BaseException) -> str:
+    # Сообщение исключения и адрес Bot API могут содержать секреты.
+    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    if isinstance(error, (httpx.HTTPStatusError, TelegramAPIError)):
+        return "telegram_response"
+    if isinstance(error, httpx.RequestError):
+        return "transport"
+    if isinstance(error, DeliveryBlockedError):
+        return "invalid_receipt"
+    return "other" if isinstance(error, Exception) else "interrupted"
 
 
 def recent_channel_reservation(session: Session, city: str, now: datetime) -> bool:
@@ -276,10 +291,11 @@ async def deliver_reviewed(
             ):
                 raise DeliveryBlockedError("media publisher returned an invalid receipt")
             message_id = message_ids[0]
-    except BaseException:
+    except BaseException as error:
         current = session.get(EditorialRun, raw_item_id, populate_existing=True)
         if current is not None:
             current.delivery_status = "uncertain"
+            current.outcome = {**current.outcome, "_delivery_failure": _failure_kind(error)}
             if rich_message is not None:
                 current.outcome = {**current.outcome,
                                    "_rich_delivery": rich_receipt(rich_message, state="uncertain")}

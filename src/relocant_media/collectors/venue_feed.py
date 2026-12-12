@@ -51,6 +51,10 @@ class OutsideArticleScope(ValueError):
     """У карточки нет заявленной привязки к городу источника."""
 
 
+class VideoOnlyEvidence(ValueError):
+    """В видеогалерее центра опубликован ролик без текстового анонса."""
+
+
 def _item_error_message(error: BaseException) -> str:
     """Return bounded single-line diagnostics without page content or response bodies."""
     return " ".join(str(error).split())[:MAX_ITEM_ERROR_MESSAGE]
@@ -330,6 +334,12 @@ def _article(
     if not title:
         raise ValueError("venue article title missing")
     if len(body) < 120 and not complete_schedule:
+        if (source.id == "venue_children_centre" and not body
+                and heading_text.casefold().endswith(" видео")
+                and soup.select_one('.entry-content iframe[src^="https://www.youtube.com/embed/"]')
+                and any(link.get_text(strip=True).casefold() == "видеогалерија"
+                        for link in soup.select('a[rel~="category"]'))):
+            raise VideoOnlyEvidence("children's centre video gallery without an announcement")
         if (kolarac_path.startswith(("/koncerti/", "/predavanja/"))
                 and body.casefold() in _POSTER_STUBS
                 and soup.select_one(".entry-content img[src]")):
@@ -353,6 +363,7 @@ class VenueFeedCollector:
         self._source = source
         self._client = client
         self.item_failures: list[dict[str, str]] = []
+        self.skipped_video_only = 0
 
     async def _fetch(self, url: str) -> str:
         for _ in range(5):
@@ -453,6 +464,7 @@ class VenueFeedCollector:
 
     async def collect(self) -> list[RawItem]:
         self.item_failures = []
+        self.skipped_video_only = 0
         now = datetime.now(UTC)
         calendar_url = self._source.extraction.gallery_calendar_url
         try:
@@ -482,6 +494,8 @@ class VenueFeedCollector:
                     items.append(item)
             except OutsideArticleScope:
                 continue
+            except VideoOnlyEvidence:
+                self.skipped_video_only += 1
             except (ValueError, httpx.HTTPError) as error:
                 self._record_failure(url, error)
         if self.item_failures and not items:

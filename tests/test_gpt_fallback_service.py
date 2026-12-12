@@ -216,6 +216,34 @@ def test_hosted_fallback_uses_reserved_attempt_and_keeps_saved_decision(fallback
     assert calls == [raw_id]
 
 
+def test_hosted_gpt_reports_call_budget_before_claiming(fallback_session, tmp_path, monkeypatch):
+    from functools import partial
+
+    from relocant_media.ai.openai_responses import OpenAIResponsesProvider
+    from relocant_media.ops import hosted_gpt_fallback, server_cycle
+
+    session, raw, run = fallback_session
+    monkeypatch.setattr(
+        hosted_gpt_fallback, "run_hosted_fallback",
+        partial(hosted_gpt_fallback.run_hosted_fallback, clock=lambda: NOW),
+    )
+    monkeypatch.setattr(
+        OpenAIResponsesProvider, "check_access", lambda reserve: setattr(reserve, "calls", 22),
+    )
+    monkeypatch.setattr(
+        server_cycle, "prepare_reviewed", lambda *a, **kw: pytest.fail("Лишний вызов модели"),
+    )
+    report = server_cycle._process_hosted_gpt(session.get_bind(), run.id, tmp_path, "test-key")
+    first_deadline = datetime.fromisoformat(report.pop("first_respond_by"))
+    assert first_deadline >= NOW + timedelta(minutes=5)
+    assert report == {
+        "status": "budget_or_provider_unavailable", "materials": [], "model_calls": 22,
+        "stop_reason": "call_budget", "not_started_count": 1,
+    }
+    assert session.get(EditorialRun, raw.id) is None
+    assert lifecycle_state(session, raw.id, now=NOW)["fallback_attempts"] == 0
+
+
 def test_hosted_fallback_does_not_claim_candidate_if_provider_access_fails(fallback_session):
     from relocant_media.ai.openai_responses import OpenAIReserveError
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback

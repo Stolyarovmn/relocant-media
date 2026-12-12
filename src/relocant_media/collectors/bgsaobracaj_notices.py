@@ -18,6 +18,10 @@ _ARTICLE = re.compile(r"/(?:index\.php/)?vest/([1-9][0-9]{0,11})/([\w-]+)/?")
 _DEPARTMENT = re.compile(r"/(?:index\.php/)?vesti/16/[\w-]+/?")
 _ZONE = ZoneInfo("Europe/Belgrade")
 _MAX_ARTICLES = 16
+# Внешний предел этапа в server_cycle — 35 с вместе с загрузкой индекса.
+_COLLECTION_SECONDS = 32.0
+_ARTICLE_SECONDS = 15.0
+_ARTICLE_CONCURRENCY = 2
 _PARAGRAPH_TAGS = ["p", "li", "tr"]
 
 
@@ -131,6 +135,8 @@ class TrafficSecretariatCollector:
     async def collect(self) -> list[RawItem]:
         self.item_failures.clear()
         self.empty_reason = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _COLLECTION_SECONDS
         response = await self._client.get(str(self._source.url), follow_redirects=False)
         response.raise_for_status()
         entries = parse_notice_index(response.text, self._source)
@@ -142,12 +148,17 @@ class TrafficSecretariatCollector:
         earliest = datetime.combine(cutoff, time.min, tzinfo=_ZONE)
         recent.sort(key=lambda item: (item.published_at or earliest, int(item.external_id)),
                     reverse=True)
-        concurrency = asyncio.Semaphore(6)
+        concurrency = asyncio.Semaphore(_ARTICLE_CONCURRENCY)
 
         async def read_entry(entry: RawItem) -> RawItem | None:
             try:
-                async with concurrency, asyncio.timeout(9):
-                    return await self.collect_url(entry.url)
+                async with concurrency:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise TimeoutError("traffic collection budget exhausted before fetch")
+                    # Не отменяем весь gather с уже полученными свежими объявлениями.
+                    async with asyncio.timeout(min(remaining, _ARTICLE_SECONDS)):
+                        return await self.collect_url(entry.url)
             except (httpx.HTTPError, TimeoutError, ValueError) as error:
                 self.item_failures.append(article_failure(entry.url, error))
                 return None

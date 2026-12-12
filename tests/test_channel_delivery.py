@@ -218,6 +218,10 @@ async def test_unknown_outcome_never_retries(reviewed, failure):
         await send(session, run, publisher)
     session.refresh(run)
     assert run.delivery_status == "uncertain"
+    assert run.outcome["_delivery_failure"] == (
+        "timeout" if isinstance(failure, TimeoutError) else
+        "interrupted" if isinstance(failure, KeyboardInterrupt) else "invalid_receipt")
+    assert "secret" not in str(run.outcome["_delivery_failure"])
     assert session.get(Post, run.post_id).telegram_message_id is None
     with pytest.raises(DeliveryBlockedError, match="reconciliation"):
         await send(session, run, publisher)

@@ -863,6 +863,22 @@ def _report_hosted_gpt(run_dir: Path) -> None:
     summary = {"status": result["status"], **_counters(result, ("model_calls",)),
                "decisions": {status: count for status, count in counts.items() if count},
                "materials": rows}
+    if result["status"] == "budget_or_provider_unavailable" and result.get("stop_reason") in (
+        "call_budget", "time_budget", "provider_unavailable",
+    ):
+        summary["stop_reason"] = result["stop_reason"]
+        pending = result.get("not_started_count")
+        if type(pending) is int and pending >= 0:
+            summary["not_started_count"] = pending
+        deadline = result.get("first_respond_by")
+        if isinstance(deadline, str):
+            try:
+                expiry = datetime.fromisoformat(deadline)
+            except ValueError:
+                pass
+            else:
+                if expiry.tzinfo is not None:
+                    summary["first_respond_by"] = expiry.astimezone(UTC).isoformat()
     print(json.dumps({"hosted_gpt_fallback": summary}), flush=True)
 
 
@@ -1001,6 +1017,33 @@ def editorial_due(state: dict[str, Any], now: datetime) -> bool:
     return last is None or now - last >= EDITORIAL_INTERVAL
 
 
+def queue_pass_due(state: dict[str, Any], now: datetime) -> bool:
+    """Один добавочный проход между сборами, только после успешного приёма заявок."""
+    full = parse_state_timestamp(state.get("last_editorial_at"), now)
+    intake = parse_state_timestamp(state.get("last_intake_ok_at"), now)
+    return (state.get("queue_pass_pending") is True
+            and full is not None and intake is not None and full < intake <= now
+            and timedelta(minutes=10) <= now - full < timedelta(minutes=20))
+
+
+def _has_queue_batch(directory: Path) -> bool:
+    """Консервативная оценка без отложенных GPT и повторов жизненного цикла."""
+    try:
+        report = json.loads((directory / "server-report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(report, dict) or report.get("status") != "PRIMARY_PARTIAL":
+        return False
+    remaining = report.get("remaining_eligible_count")
+    deferred = report.get("gpt_deferred_count")
+    hosted = report.get("hosted_gpt_fallback", {})
+    return (report.get("processing_errors") == [] and not report.get("queue_only")
+            and type(remaining) is int and type(deferred) is int and deferred >= 0
+            and remaining - deferred >= 5 and isinstance(hosted, dict)
+            and hosted.get("status") in (None, "not_configured", "processed",
+                                         "no_valid_candidates", "no_pending_candidates"))
+
+
 def private_quota_observation(directory: Path) -> dict[str, Any] | None:
     path = directory / "ai-calls.jsonl"
     if not path.is_file():
@@ -1093,8 +1136,13 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     validate_ready(state)
     ingress_config(state.get("intake_state", {}))
     _runtime_phase("state_read_verified")
+    queue_only = False
     if mode == "auto":
-        mode = "editorial" if editorial_due(state, datetime.now(UTC)) else "intake"
+        now = datetime.now(UTC)
+        queue_only = queue_pass_due(state, now)
+        mode = "editorial" if editorial_due(state, now) or queue_only else "intake"
+        if queue_only:
+            _runtime_phase("queue_pass_selected")
     slot = (due_digest_slot(datetime.now(UTC)) if mode in {"digest", "editorial", "intake"}
             and environment.get("GITHUB_ACTIONS") == "true"
             and environment.get("EDITORIAL_SEND_ENABLED") == "true"
@@ -1298,6 +1346,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             env["EDITORIAL_GPT_FALLBACK_ENABLED"] = "true"
         command = [sys.executable, "-m", "relocant_media.ops.server_runtime",
                    "--output", str(run_dir)]
+        if queue_only:
+            command.append("--queue-only")
         if mode == "discovery":
             command.append("--submissions-only")
             env["EDITORIAL_PRIVATE_FEEDBACK_ENABLED"] = "false"
@@ -1371,12 +1421,24 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     if timings := private_intake_report.get("reader_response_seconds"):
         print(json.dumps({"reader_response_seconds": timings}), flush=True)
     last_cycle = state.get("last_cycle")
+    observation_failed = False
+    if observed_run is not None:
+        try:
+            from relocant_media.ops.newsroom_export import catalog, public_cycle
+
+            sources = (catalog(Path.cwd(), "belgrade")
+                       if (observed_run / "messenger-coverage.json").is_file() else [])
+            last_cycle = public_cycle(observed_run, sources)
+        except Exception as error:
+            observation_failed = True
+            print(json.dumps({"observation_error_type": type(error).__name__}), file=sys.stderr)
     ready = {**busy, "status": "ready", "generation": attempt, "snapshot": manifest,
              "intake_state": budget, "finished_at": datetime.now(UTC).isoformat(),
              "last_exit_code": code, "last_cycle": last_cycle,
              "last_intake": private_intake_report or state.get("last_intake") or {},
              "last_editorial_at": (
-                 datetime.now(UTC).isoformat() if mode == "editorial" and code == 0
+                 datetime.now(UTC).isoformat()
+                 if mode == "editorial" and not queue_only and code == 0
                  else state.get("last_editorial_at"))}
     ready.update(digest_attempt)
     if batch is not None:
@@ -1393,6 +1455,15 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
         finally:
             engine.dispose()
     quota_observation = private_quota_observation(run_dir)
+    if mode == "editorial":
+        ready["queue_pass_pending"] = (
+            not queue_only and code == 0 and quota_observation is None
+            and not observation_failed and isinstance(last_cycle, dict)
+            and not any(call.get("error_phase") == "http_error_429"
+                        for call in last_cycle.get("ai_calls", []))
+            and _has_queue_batch(run_dir))
+    elif mode == "intake":
+        ready["last_intake_ok_at"] = ready["finished_at"] if code == 0 else None
     if quota_observation is not None:
         ready["last_quota_observation"] = {
             **quota_observation, "run_id": environment.get("GITHUB_RUN_ID")}
@@ -1408,16 +1479,31 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     written = _write_prepared_snapshot(drive, pending_snapshot, folder, manifest)
     _runtime_phase("snapshot_storage_written" if written else "snapshot_storage_reused")
     _runtime_phase("snapshot_verified")
-    # Preserve the prepared fix from fix/pages-failed-runtime-observation: an
-    # uncommitted queue must never appear in the directory uploaded by Actions,
-    # even if a hard termination bypasses main's exception cleanup.
+    # Сначала фиксируем квитанции и очередь. Панель читает локальную копию
+    # уже подтверждённого состояния и не удерживает канонический статус busy.
+    _runtime_phase("state_commit_started")
+    store.write(ready, busy_sha)
+    _runtime_phase("state_committed")
+    if mode == "editorial":
+        _report_hosted_gpt(run_dir)
+    if (mode in {"editorial", "drain"} and code == 0
+            and environment.get("GITHUB_ACTIONS") == "true"
+            and environment.get("EDITORIAL_STORAGE_BACKEND") == "ssh"
+            and isinstance(drive, SSHStateClient)):
+        try:
+            _export_committed_fallback(drive, work / "saved" / "editorial.sqlite3", work,
+                                       ready=ready, mode=mode, environment=environment)
+        except Exception as error:
+            # Канонический commit уже завершён. Optional export не меняет его исход.
+            print(json.dumps({"gpt_fallback_export_error_type": type(error).__name__}),
+                  file=sys.stderr, flush=True)
     provisional = work / "public-projection.json"
     projection_failed = False
-    last_cycle = state.get("last_cycle")
     try:
         _runtime_phase("projection_started")
-        export_public(database, provisional, manifest["created_at"], observed_run)
-        last_cycle = state.get("last_cycle")
+        if observation_failed:
+            raise ValueError("invalid cycle observation")
+        export_public(database, provisional, manifest["created_at"], None)
         if provisional.is_file():
             projection = json.loads(provisional.read_text())
             city = projection["cities"][0]
@@ -1428,7 +1514,6 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                 for day in brief["days"]:
                     day.update(editions.get(day["local_date"], {}))
             projection = merge(projection, projection)
-            last_cycle = projection["cities"][0].get("last_cycle")
             provisional.write_text(json.dumps(projection, ensure_ascii=False), encoding="utf-8")
         _runtime_phase("projection_completed")
     except Exception as error:
@@ -1437,12 +1522,6 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
         projection_failed = True
         _runtime_phase("projection_failed")
         print(json.dumps({"projection_error_type": type(error).__name__}), file=sys.stderr)
-    ready["last_cycle"] = last_cycle
-    _runtime_phase("state_commit_started")
-    store.write(ready, busy_sha)
-    _runtime_phase("state_committed")
-    if mode == "editorial":
-        _report_hosted_gpt(run_dir)
     if mode in {"editorial", "intake"} and isinstance(drive, SSHStateClient):
         if code == 0 and not projection_failed:
             try:
@@ -1456,17 +1535,6 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                 print(json.dumps({"observation_receipt_error_type": type(error).__name__}),
                       file=sys.stderr)
         _write_digest_watch(ready, environment, now=datetime.now(UTC))
-    if (mode in {"editorial", "drain"} and code == 0
-            and environment.get("GITHUB_ACTIONS") == "true"
-            and environment.get("EDITORIAL_STORAGE_BACKEND") == "ssh"
-            and isinstance(drive, SSHStateClient)):
-        try:
-            _export_committed_fallback(drive, work / "saved" / "editorial.sqlite3", work,
-                                       ready=ready, mode=mode, environment=environment)
-        except Exception as error:
-            # Канонический commit уже завершён. Optional export не меняет его исход.
-            print(json.dumps({"gpt_fallback_export_error_type": type(error).__name__}),
-                  file=sys.stderr, flush=True)
     if drain is not None:
         _write_drain_control(environment, drain_control)
     refreshed_request = run_dir / "gpt-refreshed-request.json"

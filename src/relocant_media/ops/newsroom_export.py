@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,10 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 
+from relocant_media.bot.transport import DELIVERY_FAILURES
 from relocant_media.collectors.telegram_topics import DEFAULT_CHANNELS_BY_CITY
 from relocant_media.domain.city_profile import load_city_profile
-from relocant_media.ops.newsroom_merge import safe_ai_phase
+from relocant_media.ops.newsroom_merge import GPT_DECISIONS, public_hosted_fallback, safe_ai_phase
 from relocant_media.ops.public_observations import public_coverage
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.daily_brief import collect_daily_brief
@@ -135,6 +137,10 @@ def city_snapshot(
                             "role", "verdict", "score", "reviewed_at", "live_source_checked",
                         )
                     })
+        if run is not None and run.delivery_status == "uncertain":
+            failure = run.outcome.get("_delivery_failure")
+            if isinstance(failure, str) and failure in DELIVERY_FAILURES:
+                public["delivery_failure"] = failure
         public_items.append(public)
     observed = observed_at or datetime.now(UTC)
     result.update(runtime_status="available", observed_at=observed.isoformat(),
@@ -182,6 +188,64 @@ def snapshot(
                              "Облачные ответы чата не попадают в БД автоматически."]}
 
 
+def public_cycle(directory: Path, sources: list[dict[str, Any]]) -> dict[str, Any]:
+    report_path = directory / "server-report.json"
+    manifest_path = directory / "manifest.json"
+    report = json.loads(report_path.read_text()) if report_path.is_file() else {}
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+    # This server entrypoint currently operates on Belgrade only. Do not attribute
+    # its errors, model observations or publication receipts to Novi Sad.
+    cycle: dict[str, Any] = {
+        "status": report.get("status"), "observed_at": datetime.now(UTC).isoformat(),
+        "error_type": report.get("error_type"), "jev": None,
+    }
+    if report.get("queue_only") is True:
+        cycle["queue_only"] = True
+    errors = report.get("processing_errors")
+    cycle["processing_error_count"] = len(errors) if isinstance(errors, list) else None
+    fallback = report.get("fallback_required")
+    cycle["fallback_required"] = fallback if isinstance(fallback, bool) else None
+    run_id = report.get("run_id")
+    if type(run_id) is int and run_id > 0:
+        cycle["run_id"] = run_id
+    raw = report.get("hosted_gpt_fallback")
+    if isinstance(raw, dict):
+        materials = raw.get("materials")
+        counts = Counter(
+            row["status"] if isinstance(row, dict) and row.get("status") in GPT_DECISIONS
+            else "unknown" for row in (materials if isinstance(materials, list) else [])
+        )
+        if hosted := public_hosted_fallback({**raw, "decisions": counts}):
+            cycle["hosted_gpt_fallback"] = hosted
+    shadow = manifest.get("jev_shadow")
+    if isinstance(shadow, dict):
+        cycle["jev"] = {key: shadow.get(key) for key in (
+            "status", "mode", "decision_effect", "evaluated", "model",
+        )}
+        cycle["jev"]["signals"] = [
+            {key: row.get(key) for key in (
+                "raw_item_id", "local_relevance_probability", "practical_value_probability",
+            )} for row in shadow.get("signals", []) if isinstance(row, dict)
+        ]
+    calls = directory / "ai-calls.jsonl"
+    coverage = directory / "messenger-coverage.json"
+    if coverage.is_file():
+        cycle["messenger_coverage"] = public_coverage(
+            json.loads(coverage.read_text()), sources)
+    cycle["ai_calls"] = []
+    if calls.is_file():
+        for line in calls.read_text().splitlines()[-200:]:
+            if line.strip():
+                record = json.loads(line)
+                cycle["ai_calls"].append({key: record.get(key) for key in (
+                    "provider", "model", "task", "status", "occurred_at", "duration_seconds",
+                )})
+                phase = safe_ai_phase(record.get("error_phase"))
+                if phase is not None:
+                    cycle["ai_calls"][-1]["error_phase"] = phase
+    return cycle
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
@@ -213,47 +277,8 @@ def main() -> None:
     else:
         payload = snapshot(args.root, observed_at=observed)
     if args.run_directory:
-        report_path = args.run_directory / "server-report.json"
-        manifest_path = args.run_directory / "manifest.json"
-        report = json.loads(report_path.read_text()) if report_path.is_file() else {}
-        manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
-        # This server entrypoint currently operates on Belgrade only. Do not attribute
-        # its errors, model observations or publication receipts to Novi Sad.
-        cycle: dict[str, Any] = {
-            "status": report.get("status"), "observed_at": datetime.now(UTC).isoformat(),
-            "error_type": report.get("error_type"), "jev": None,
-        }
-        errors = report.get("processing_errors")
-        cycle["processing_error_count"] = len(errors) if isinstance(errors, list) else None
-        fallback = report.get("fallback_required")
-        cycle["fallback_required"] = fallback if isinstance(fallback, bool) else None
-        shadow = manifest.get("jev_shadow")
-        if isinstance(shadow, dict):
-            cycle["jev"] = {key: shadow.get(key) for key in (
-                "status", "mode", "decision_effect", "evaluated", "model",
-            )}
-            cycle["jev"]["signals"] = [
-                {key: row.get(key) for key in (
-                    "raw_item_id", "local_relevance_probability", "practical_value_probability",
-                )} for row in shadow.get("signals", []) if isinstance(row, dict)
-            ]
-        calls = args.run_directory / "ai-calls.jsonl"
-        coverage = args.run_directory / "messenger-coverage.json"
-        if coverage.is_file():
-            cycle["messenger_coverage"] = public_coverage(
-                json.loads(coverage.read_text()), payload["cities"][0]["sources"])
-        cycle["ai_calls"] = []
-        if calls.is_file():
-            for line in calls.read_text().splitlines()[-200:]:
-                if line.strip():
-                    record = json.loads(line)
-                    cycle["ai_calls"].append({key: record.get(key) for key in (
-                        "provider", "model", "task", "status", "occurred_at", "duration_seconds",
-                    )})
-                    phase = safe_ai_phase(record.get("error_phase"))
-                    if phase is not None:
-                        cycle["ai_calls"][-1]["error_phase"] = phase
-        payload["cities"][0]["last_cycle"] = cycle
+        city = payload["cities"][0]
+        city["last_cycle"] = public_cycle(args.run_directory, city["sources"])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

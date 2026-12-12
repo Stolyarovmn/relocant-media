@@ -112,7 +112,77 @@ def test_new_profile_requires_selection_before_claims_or_draft() -> None:
     )
     assert result.status == PublicationStatus.HUMAN_REVIEW
     assert result.reason == "selection_brief_missing"
-    assert provider.calls == ["rank"]
+    assert provider.calls == ["rank", "rank"]
+
+
+@pytest.mark.parametrize("confidence,status", [
+    (0.99, PublicationStatus.READY), (0.80, PublicationStatus.HUMAN_REVIEW),
+])
+def test_missing_brief_can_be_completed_without_raising_confidence(confidence, status) -> None:
+    profile = load_city_profile("belgrade")
+    first = _ranking().model_copy(update={"confidence": confidence})
+    corrected = _ranking().model_copy(update={"selection": brief(profile)})
+    provider = CorrectedRankingProvider(
+        {"rank": first, "claims": _claims(), "verify": _verification(), "draft": _draft()},
+        corrected,
+    )
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(_document(),),
+    )
+    assert result.status == status
+    assert result.ranking.selection == corrected.selection
+    assert result.ranking.confidence == confidence
+    assert provider.calls == ["rank", "rank", "claims", "verify", "draft"]
+    payload = json.loads(provider.requests[1]["prompt"])
+    correction = payload.pop("correction")
+    assert "should_process=true" in correction and "selection" in correction
+    assert "evidence.body" in correction and "profile_sha256" in correction
+    assert payload == json.loads(provider.requests[0]["prompt"])
+
+
+@pytest.mark.parametrize("mutation,reason", [
+    ("reject", "selection_brief_missing"),
+    ("recategorize", "selection_brief_missing"),
+    ("invalid", "selection_brief_missing"),
+    ("wrong_profile", "selection_profile_mismatch"),
+    ("invented", "selection_ungrounded_evidence"),
+])
+def test_missing_brief_retry_cannot_bypass_review(mutation, reason) -> None:
+    profile = load_city_profile("belgrade")
+    first = _ranking("immigration")
+    selection = brief(profile)
+    if mutation == "invalid":
+        selection = selection.model_copy(update={"audience": "Дом"})
+    if mutation == "wrong_profile":
+        selection = selection.model_copy(update={"profile_sha256": "0" * 64})
+    if mutation == "invented":
+        ref = selection.evidence_refs[0].model_copy(update={"quote": "Выдуманное следствие"})
+        selection = selection.model_copy(update={"evidence_refs": (ref,)})
+    corrected = first.model_copy(update={
+        "should_process": mutation != "reject",
+        "category": "transport" if mutation == "recategorize" else first.category,
+        "selection": selection,
+    })
+    provider = CorrectedRankingProvider({"rank": first}, corrected)
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(_document(),),
+    )
+    assert result.status == PublicationStatus.HUMAN_REVIEW
+    assert result.reason == reason
+    assert result.ranking.category == "immigration" and result.ranking.should_process
+    assert provider.calls == ["rank", "rank"]
+
+
+def test_rank_format_retry_already_used_cannot_start_a_third_rank() -> None:
+    profile = load_city_profile("belgrade")
+    invalid = _ranking().model_copy(update={"confidence": 2})
+    provider = CorrectedRankingProvider({"rank": invalid}, _ranking())
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(_document(),),
+    )
+    assert result.status == PublicationStatus.HUMAN_REVIEW
+    assert result.reason == "selection_brief_missing"
+    assert provider.calls == ["rank", "rank"]
 
 
 @pytest.mark.parametrize("mutation,reason", [
