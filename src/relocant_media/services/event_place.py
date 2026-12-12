@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlsplit
@@ -276,8 +276,13 @@ def _verified_place(
         return None
     if end is not None and (end <= start or end - start > timedelta(days=366)):
         return None
+    last_day = start.date()
+    if "ends_on" in facts:
+        last_day = date.fromisoformat(facts["ends_on"])
+        if end is not None or not timedelta(0) <= last_day - start.date() <= timedelta(days=366):
+            return None
     expires = end or datetime.combine(
-        start.date() + timedelta(days=1), time.min, ZoneInfo(profile.timezone)
+        last_day + timedelta(days=1), time.min, ZoneInfo(profile.timezone)
     )
     return {
         **facts,

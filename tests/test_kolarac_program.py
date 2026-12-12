@@ -140,6 +140,8 @@ async def test_discovery_and_live_recheck_use_same_source_contract(kind):
         requested.append(str(request.url))
         if request.url.path == "/feed/":
             return httpx.Response(200, text=xml)
+        if request.url.path == "/kalendar/":
+            return httpx.Response(200, text='<div data-kolarac-calendar-upcoming-items="1"></div>')
         if str(request.url) == ARTICLE:
             return httpx.Response(200, text=PAGE)
         assert str(request.url) == PROGRAM

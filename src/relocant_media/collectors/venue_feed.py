@@ -13,6 +13,11 @@ import httpx
 from bs4 import BeautifulSoup
 
 from relocant_media.collectors.base import RawItem
+from relocant_media.collectors.kolarac_gallery import (
+    calendar_gallery_links,
+    gallery_url,
+    parse_gallery_announcement,
+)
 from relocant_media.collectors.kolarac_program import (
     KOLARAC_SCHEDULE,
     MAX_PROGRAM_BYTES,
@@ -406,6 +411,15 @@ class VenueFeedCollector:
     ) -> RawItem:
         use_feed = bool(entry and entry.body and not self._needs_page())
         keep_html = self._source.ownership == "official" and "events" in self._source.categories
+        if self._source.extraction.gallery_calendar_url and gallery_url(url):
+            html = await self._fetch(url)
+            announcement = parse_gallery_announcement(html, url)
+            if announcement.published_at > datetime.now(UTC):
+                raise ValueError("Kolarac gallery publication date is in the future")
+            return RawItem(
+                self._source.id, url, url, announcement.title, announcement.body,
+                announcement.published_at, source_html=html, published_at_precision="instant",
+            )
         if use_feed and not keep_html and not require_page:
             assert entry is not None
             return entry
@@ -440,22 +454,36 @@ class VenueFeedCollector:
     async def collect(self) -> list[RawItem]:
         self.item_failures = []
         now = datetime.now(UTC)
-        entries = [entry for entry in await self._entries()
-                   if entry.published_at and now - timedelta(days=7) <= entry.published_at <= now]
-        items = []
-        for entry in entries[:20]:
+        calendar_url = self._source.extraction.gallery_calendar_url
+        try:
+            feed = await self._entries()
+        except (ValueError, httpx.HTTPError) as error:
+            if calendar_url is None:
+                raise
+            self._record_failure(self._source.extraction.feed_url or str(self._source.url), error)
+            feed = []
+        entries: dict[str, RawItem | None] = {}
+        if calendar_url:
             try:
-                items.append(await self._collect_article(entry.url, entry))
+                gallery = calendar_gallery_links(await self._fetch(calendar_url), now)
+            except (ValueError, httpx.HTTPError) as error:
+                self._record_failure(calendar_url, error)
+            else:
+                entries.update(dict.fromkeys(gallery[:8]))
+        for entry in feed:
+            if entry.published_at and now - timedelta(days=7) <= entry.published_at <= now:
+                url = (gallery_url(entry.url) or entry.url) if calendar_url else entry.url
+                entries.setdefault(url, entry)
+        items = []
+        for url, entry_hint in list(entries.items())[:20]:
+            try:
+                item = await self._collect_article(url, entry_hint)
+                if item.published_at and now - timedelta(days=7) <= item.published_at <= now:
+                    items.append(item)
             except OutsideArticleScope:
                 continue
             except (ValueError, httpx.HTTPError) as error:
-                self.item_failures.append(
-                    {
-                        "url": entry.url,
-                        "error_type": type(error).__name__,
-                        "error_message": _item_error_message(error),
-                    }
-                )
+                self._record_failure(url, error)
         if self.item_failures and not items:
             # A batch of official posters with no usable textual schedules can
             # legitimately contain no publishable items. Preserve its diagnostics.
@@ -465,7 +493,16 @@ class VenueFeedCollector:
                 raise ValueError("all fresh venue articles failed extraction")
         return items
 
+    def _record_failure(self, url: str, error: Exception) -> None:
+        self.item_failures.append({
+            "url": url,
+            "error_type": type(error).__name__,
+            "error_message": _item_error_message(error),
+        })
+
     async def collect_url(self, url: str, *, require_page: bool = False) -> RawItem:
+        if self._source.extraction.gallery_calendar_url and (canonical := gallery_url(url)):
+            return await self._collect_article(canonical, None, require_page=True)
         url = (_index_article_url(url, self._source) if self._source.extraction.article_index
                else _allowed(url, self._source))
         try:

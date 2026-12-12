@@ -24,6 +24,7 @@ class ExtractionConfig(BaseModel):
     # Why a non-active source is not collected: shown in source-health (#328).
     inactive_reason: str | None = None
     feed_url: str | None = None
+    gallery_calendar_url: str | None = None
     feed_title_pattern: str | None = None
     article_index: ArticleIndexConfig | None = None
     article_selectors: tuple[str, ...] = (".entry-content", "article .content", "article")

@@ -6,7 +6,7 @@ import argparse
 import hashlib
 import json
 import re
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
@@ -106,6 +106,7 @@ class PublicEvent(PublicModel):
     published_at: AwareDatetime | None = None
     starts_at: AwareDatetime
     ends_at: AwareDatetime | None = None
+    ends_on: date | None = None
     expires_at: AwareDatetime
     timezone: str
     archived: bool
@@ -130,6 +131,8 @@ class PublicEvent(PublicModel):
             result.pop("courses", None)
         if self.published_at is None:
             result.pop("published_at", None)
+        if self.ends_on is None:
+            result.pop("ends_on", None)
         return result
 
     @field_validator("source_url", "coordinate_source_url", "venue_source_url")
@@ -166,15 +169,21 @@ class PublicEvent(PublicModel):
             raise ValueError("event occurrence requires a group")
         if self.id != expected:
             raise ValueError("event identifier does not match source")
+        start_day = self.starts_at.astimezone(zone).date()
+        if self.ends_on is not None:
+            if self.ends_at is not None or not timedelta(0) <= self.ends_on - start_day <= (
+                timedelta(days=366)
+            ):
+                raise ValueError("invalid event final day")
         if self.ends_at is not None:
             if self.ends_at <= self.starts_at or self.expires_at != self.ends_at:
                 raise ValueError("invalid event end")
         elif self.expires_at != datetime.combine(
-            self.starts_at.astimezone(zone).date() + timedelta(days=1),
+            (self.ends_on or start_day) + timedelta(days=1),
             time.min,
             zone,
         ):
-            raise ValueError("unknown end requires the next local midnight cutoff")
+            raise ValueError("event requires a cutoff after the final local day")
         return self
 
 
@@ -668,6 +677,7 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
                         published_at=post.published_at,
                         starts_at=slot["starts_at"],
                         ends_at=slot["ends_at"],
+                        ends_on=slot.get("ends_on"),
                         expires_at=expires_at,
                         timezone=slot["timezone"],
                         archived=expires_at <= observed_at,

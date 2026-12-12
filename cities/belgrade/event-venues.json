@@ -55,6 +55,13 @@
       "venue_source_url": "https://www.galerija73.com/kontakt"
     },
     {
+      "id": "kolarac-gallery",
+      "aliases": ["galerija zadužbine ilije m. kolarca", "galeriji zadužbine ilije m. kolarca", "галерија коларчеве задужбине", "галерији коларчеве задужбине"],
+      "venue": {"name": "Kolarac · Galerija", "address": "Studentski trg 5, Beograd", "latitude": 44.8193013, "longitude": 20.4566811},
+      "coordinate_source_url": "https://www.openstreetmap.org/node/12467583159",
+      "venue_source_url": "https://www.kolarac.rs/cir/galerija/"
+    },
+    {
       "id": "kolarac-amphitheatre",
       "aliases": ["предавачки амфитеатар коларчеве задужбине", "предавачком амфитеатру коларчеве задужбине", "predavački amfiteatar kolarčeve zadužbine", "predavačkom amfiteatru kolarčeve zadužbine"],
       "venue": {"name": "Kolarac · Predavački amfiteatar", "address": "Studentski trg 5, Beograd", "latitude": 44.8193013, "longitude": 20.4566811},

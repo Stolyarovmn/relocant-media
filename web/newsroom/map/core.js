@@ -186,7 +186,7 @@ export function agendaDays(now, length = 7) {
 
 export function placeOnDay(place, key) {
   return !key || (belgradeDate(place.start) <= key
-    && belgradeDate(Number.isFinite(place.end) ? place.end - 1 : place.start) >= key);
+    && belgradeDate(place.endDay ?? (Number.isFinite(place.end) ? place.end - 1 : place.start)) >= key);
 }
 
 export function placeCategory(place) {
@@ -248,10 +248,15 @@ export function readPlaces(document, now = null) {
     const lon = item.venue?.longitude;
     const start = parseTime(item.starts_at);
     const end = parseTime(item.ends_at);
+    const endDay = dateOnly(item.ends_on);
     const expires = parseTime(item.expires_at);
     if (!title || !source || !venue || !coords(lat, lon) || start === null
         || expires === null || expires <= start
-        || (item.ends_at != null && (end === null || end <= start || end > expires))) return [];
+        || (item.ends_at != null && (end === null || end <= start || end > expires))
+        || (item.ends_on != null && (endDay === null || end !== null
+          || item.ends_on < belgradeDate(start) || item.ends_on !== belgradeDate(expires - 1)))) {
+      return [];
+    }
     if (now !== null && expires < now - archiveAge) return [];
     seen.add(item.id);
     const paidPlace = item.kind === "sponsored_place";
@@ -262,7 +267,8 @@ export function readPlaces(document, now = null) {
       scheduleNote: textValue(item.schedule_note), venueNote: textValue(item.venue_note), lat, lon,
       courses: paidPlace ? [] : readPlaceCourses(item.courses),
       paidPlace, sponsored: paidPlace || item.sponsored === true,
-      archived: item.archived === true, published: parseTime(item.published_at), start, end, expires }];
+      archived: item.archived === true, published: parseTime(item.published_at),
+      start, end, endDay, expires }];
   });
 }
 
@@ -285,7 +291,9 @@ export function placeCountdown(place, now) {
   if (place.paidPlace) return "";
   if (place.scheduleNote) return "Дата уточняется";
   const status = placeStatus(place, now);
-  if (status === "closed") return place.end === null ? "Прошедшая дата" : "Завершилось";
+  if (status === "closed") return place.end !== null || place.endDay != null
+    ? "Завершилось" : "Прошедшая дата";
+  if (status === "active" && place.endDay != null) return `До ${day.format(place.endDay)}`;
   if (status === "active" && place.end === null) return "Началось";
   return incidentCountdown({ ...place, windows: [] }, now);
 }
