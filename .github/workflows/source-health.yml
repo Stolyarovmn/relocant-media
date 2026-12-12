@@ -15,6 +15,7 @@ on:
       - "docs/serbian-news-discovery.json"
       - "src/relocant_media/collectors/**"
       - "src/relocant_media/ops/source_audit.py"
+      - "src/relocant_media/ops/source_health_pr_gate.py"
       - "src/relocant_media/ops/source_silence.py"
       - "src/relocant_media/ops/changed_source_ids.py"
       - "src/relocant_media/sources/**"
@@ -35,6 +36,7 @@ jobs:
         with:
           # PR strict probes compare the real base/head source YAML files.
           fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/install-python
       - name: Restore source check history
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -50,6 +52,10 @@ jobs:
         run: |
           set -euo pipefail
           state=()
+          policy=(--fail-on-error)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            policy=(--output "$RUNNER_TEMP/source-health-head.json")
+          fi
           if [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" != pull_request ]]; then
             state+=(--silence-state "$RUNNER_TEMP/source-health-silence.json")
           fi
@@ -57,9 +63,8 @@ jobs:
             --online \
             --check-belgrade-weather \
             --check-news-discovery \
-            --fail-on-error \
             --require-active \
-            --summary "$GITHUB_STEP_SUMMARY" "${state[@]}"
+            --summary "$GITHUB_STEP_SUMMARY" "${policy[@]}" "${state[@]}"
       - name: Save source check history
         if: >-
           ${{ !cancelled() && github.ref == 'refs/heads/main'
@@ -69,26 +74,34 @@ jobs:
         with:
           path: ${{ runner.temp }}/source-health-silence.json
           key: source-health-silence-v1-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Strict audit changed source configs
-        if: github.event_name == 'pull_request'
+      - name: Resolve changed source configs
+        id: changed
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
 
           CHANGED_FILES="$RUNNER_TEMP/changed-source-files.txt"
           CHANGED_IDS="$RUNNER_TEMP/changed-source-ids.txt"
 
+          # HEAD is the tested merge revision, not an independently checked-out PR tip.
           git diff --name-only --diff-filter=ACMR \
-            "$BASE_SHA" "$HEAD_SHA" \
+            "$BASE_SHA" HEAD \
             -- 'cities/belgrade/sources/*.yaml' >"$CHANGED_FILES"
 
           python -m relocant_media.ops.changed_source_ids \
             <"$CHANGED_FILES" >"$CHANGED_IDS"
 
-          mapfile -t SOURCE_IDS <"$CHANGED_IDS"
+      - name: Strict audit changed source configs
+        if: >-
+          ${{ !cancelled() && github.event_name == 'pull_request'
+          && steps.changed.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t SOURCE_IDS <"$RUNNER_TEMP/changed-source-ids.txt"
           if (( ${#SOURCE_IDS[@]} == 0 )); then
             echo "No changed current source YAML files require a strict online probe."
             exit 0
@@ -97,7 +110,7 @@ jobs:
           ARGS=()
           for SOURCE_ID in "${SOURCE_IDS[@]}"; do
             echo "Strict online probe: ${SOURCE_ID}"
-            ARGS+=(--source-id "$SOURCE_ID")
+            ARGS+=("--source-id=$SOURCE_ID")
           done
 
           python -m relocant_media.ops.source_audit \
@@ -106,3 +119,41 @@ jobs:
             --fail-on-partial \
             --fail-on-transport \
             "${ARGS[@]}"
+      - name: Compare other sources with the exact PR baseline
+        if: >-
+          ${{ !cancelled() && github.event_name == 'pull_request'
+          && steps.audit.outcome == 'success' && steps.changed.outcome == 'success' }}
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          HEAD_REPORT="$RUNNER_TEMP/source-health-head.json"
+          CHANGED_IDS="$RUNNER_TEMP/changed-source-ids.txt"
+          TARGETS="$RUNNER_TEMP/source-health-baseline-ids.txt"
+          python -m relocant_media.ops.source_health_pr_gate \
+            --head "$HEAD_REPORT" --changed-ids "$CHANGED_IDS" \
+            --list-baseline-targets >"$TARGETS"
+          mapfile -t SOURCE_IDS <"$TARGETS"
+
+          BASELINE=()
+          if (( ${#SOURCE_IDS[@]} > 0 )); then
+            BASE_DIR="$RUNNER_TEMP/source-health-base"
+            BASE_PYTHON="$RUNNER_TEMP/source-health-base-venv/bin/python"
+            BASE_REPORT="$RUNNER_TEMP/source-health-baseline.json"
+            git worktree add --detach "$BASE_DIR" "$BASE_SHA"
+            python -m venv "$RUNNER_TEMP/source-health-base-venv"
+            "$BASE_PYTHON" "$BASE_DIR/scripts/install_python.py" runtime
+            ARGS=()
+            for SOURCE_ID in "${SOURCE_IDS[@]}"; do
+              ARGS+=("--source-id=$SOURCE_ID")
+            done
+            (cd "$BASE_DIR" && "$BASE_PYTHON" -m relocant_media.ops.source_audit \
+              --online --output "$BASE_REPORT" "${ARGS[@]}")
+            BASELINE=(--baseline "$BASE_REPORT")
+          fi
+
+          python -m relocant_media.ops.source_health_pr_gate \
+            --head "$HEAD_REPORT" --changed-ids "$CHANGED_IDS" \
+            "${BASELINE[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
