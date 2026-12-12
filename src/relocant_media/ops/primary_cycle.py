@@ -139,7 +139,10 @@ def run_cycle(
         try:
             collection = ingest()
             (output / "ingest.json").write_text(json.dumps(collection), encoding="utf-8")
-            heartbeat["collection_failures"] = collection["failures"]
+            if collection.get("queue_only") is True:
+                heartbeat["queue_only"] = True
+            else:
+                heartbeat["collection_failures"] = collection["failures"]
             if collection_seconds := collection.get("collection_seconds"):
                 heartbeat["collection_seconds"] = collection_seconds
             if collection["failures"] and not allow_partial_ingest:
@@ -345,6 +348,7 @@ def run_cycle(
                 gpt_deferred_count=len(gpt_deferred.union(gpt_candidate_ids)),
                 lifecycle_excluded_count=len(lifecycle_excluded),
                 remaining_count=remaining["eligible_count"] + additional_remaining,
+                remaining_eligible_count=remaining["eligible_count"],
                 missing_published_at_count=remaining["missing_published_at_count"],
                 review_required=collection.get("review_required", 0),
                 revision_snapshots=revision_count)

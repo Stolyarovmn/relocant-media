@@ -3,15 +3,56 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from relocant_media.ai.diagnostics import AI_PHASES
+from relocant_media.bot.transport import DELIVERY_FAILURES
 from relocant_media.ops.public_observations import public_coverage
 from relocant_media.services.daily_brief import public_daily_brief
 from relocant_media.services.editorial_flow import public_editorial_flow
 from relocant_media.services.kpi import public_kpi
 from relocant_media.services.newsroom_control import public_delivery_checks
+
+GPT_DECISIONS = ("ready", "human_review", "blocked", "skipped", "failed", "waiting", "unknown")
+_GPT_STATUSES = (
+    "not_configured", "no_pending_candidates", "provider_unavailable",
+    "budget_or_provider_unavailable", "provider_quota_exceeded", "no_valid_candidates",
+    "processed", "failed",
+)
+
+
+def public_hosted_fallback(value: object) -> dict[str, Any] | None:
+    """Только исход прохода и счётчики. Поля материалов остаются в закрытом отчёте."""
+    if not isinstance(value, dict) or value.get("status") not in _GPT_STATUSES:
+        return None
+    result = {"status": value["status"]}
+    if value["status"] == "budget_or_provider_unavailable":
+        if value.get("stop_reason") in ("call_budget", "time_budget", "provider_unavailable"):
+            result["stop_reason"] = value["stop_reason"]
+        pending = value.get("not_started_count")
+        if type(pending) is int and pending >= 0:
+            result["not_started_count"] = pending
+    calls = value.get("model_calls")
+    if type(calls) is int and calls >= 0:
+        result["model_calls"] = calls
+    deadline = value.get("first_respond_by")
+    if isinstance(deadline, str) and result.get("not_started_count"):
+        try:
+            stamp = datetime.fromisoformat(deadline)
+        except ValueError:
+            pass
+        else:
+            if stamp.tzinfo is not None:
+                result["first_respond_by"] = stamp.astimezone(UTC).isoformat()
+    decisions = value.get("decisions")
+    if isinstance(decisions, dict):
+        result["decisions"] = {
+            key: decisions[key] for key in GPT_DECISIONS
+            if type(decisions.get(key)) is int and decisions[key] > 0
+        }
+    return result
 
 
 def safe_ai_phase(value: Any) -> str | None:
@@ -72,10 +113,14 @@ def merge(catalog: dict[str, Any], runtime: dict[str, Any]) -> dict[str, Any]:
                 "review_status", "delivery_status", "post_id", "telegram_message_id",
                 "editorial_rule_version", "source_revision_count", "title", "source_id",
                 "discovered_by", "editor_model", "reviews",
-                "published_at_precision",
+                "published_at_precision", "delivery_failure",
                 "url",
             ))
             for event in city["items"]:
+                failure = event.get("delivery_failure")
+                if (event.get("delivery_status") != "uncertain"
+                        or not isinstance(failure, str) or failure not in DELIVERY_FAILURES):
+                    event.pop("delivery_failure", None)
                 event["reviews"] = rows(event.get("reviews", []), (
                     "role", "verdict", "score", "reviewed_at", "live_source_checked",
                 )) or []
@@ -90,11 +135,18 @@ def merge(catalog: dict[str, Any], runtime: dict[str, Any]) -> dict[str, Any]:
             safe_cycle: dict[str, Any] = {
                 key: cycle.get(key) for key in ("status", "observed_at", "error_type")
             }
+            if cycle.get("queue_only") is True:
+                safe_cycle["queue_only"] = True
             error_count = cycle.get("processing_error_count")
             safe_cycle["processing_error_count"] = (
                 error_count if type(error_count) is int and error_count >= 0 else None)
             fallback = cycle.get("fallback_required")
             safe_cycle["fallback_required"] = fallback if isinstance(fallback, bool) else None
+            run_id = cycle.get("run_id")
+            if type(run_id) is int and run_id > 0:
+                safe_cycle["run_id"] = run_id
+            if hosted := public_hosted_fallback(cycle.get("hosted_gpt_fallback")):
+                safe_cycle["hosted_gpt_fallback"] = hosted
             safe_cycle["ai_calls"] = rows(cycle.get("ai_calls", []), (
                 "provider", "model", "task", "status", "occurred_at", "duration_seconds",
                 "error_phase",

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ops.newsroom_export import snapshot
 from relocant_media.ops.newsroom_merge import merge
+from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.storage.models import (
     Base,
     EditorialRun,
@@ -107,6 +108,7 @@ def test_public_projection_is_read_only_and_does_not_leak_private_material() -> 
             session.flush()
             session.add(EditorialRun(raw_item_id=raw.id,
                 outcome={"status": "human_review", "reason": "PRIVATE_NAME / token=SECRET",
+                         "_delivery_failure": "timeout" if sid == "official" else "SECRET",
                          "draft": {"body": "PRIVATE_DRAFT"},
                          "_package": {"reviews": [{"role": "facts", "verdict": "hold",
                              "score": 40, "reviewer_id": "SECRET", "flags": ["PRIVATE_NAME"]}]}},
@@ -123,6 +125,8 @@ def test_public_projection_is_read_only_and_does_not_leak_private_material() -> 
         bg = result["cities"][0]
         assert bg["counts"] == {"uncertain": 2}
         assert bg["delivery_checks"]["uncertain_send"] == 2
+        assert [item.get("delivery_failure") for item in bg["items"]
+                if item["source_id"] == "official"] == ["timeout"]
         assert all(item["discovered_by"] is None for item in bg["items"])
         assert all(item["reviews"][0]["verdict"] == "hold" for item in bg["items"])
         assert any(item['url'] == 'https://example.org/official' for item in bg['items'])
@@ -187,8 +191,12 @@ def test_daily_brief_uses_unique_sends_and_only_latest_confirmed_view_measuremen
         brief = result["cities"][0]["daily_brief"]
         assert brief == {"timezone": "Europe/Belgrade", "days": [
             {"local_date": "2026-11-22", "post_count": 1, "message_ids": [100],
+             "composition": {"standalone": 1, "roundups": 0, "materials": 1, "unclassified": 0},
+             "primary_cycles": None,
              "views": None, "measured_posts": 0},
             {"local_date": "2026-11-23", "post_count": 2, "message_ids": [101, 102],
+             "composition": {"standalone": 1, "roundups": 0, "materials": 1, "unclassified": 1},
+             "primary_cycles": None,
              "views": 12, "measured_posts": 1},
         ]}
         brief["days"][0]["private_title"] = "SECRET"
@@ -197,6 +205,43 @@ def test_daily_brief_uses_unique_sends_and_only_latest_confirmed_view_measuremen
         safe = json.dumps([projected["daily_brief"], projected["delivery_checks"]])
         assert "SECRET" not in safe and "PRIVATE" not in safe
         assert not session.dirty and not session.new
+
+
+def test_daily_cycles_use_local_start_time_and_all_primary_attempts_only():
+    observed = datetime(2026, 11, 23, 22, tzinfo=UTC)
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(Source(id="reader", city="belgrade", name="reader", url="https://example.org",
+                           source_type="reader_report", trust=Decimal("1"), ownership="unknown"))
+
+        def run(number, hours, status, count, *, key="editorial-primary:belgrade"):
+            start = observed - timedelta(hours=hours)
+            errors = [{"raw_item_id": 1, "private": "SECRET"}] * (count or 0)
+            session.add(SchedulerRun(
+                id=number, task_key=key, task_type="editorial_primary", city="belgrade",
+                status=status, started_at=start, finished_at=start + timedelta(minutes=1),
+                scheduled_for=start, details={"processing_errors": errors} if count is not None
+                else {"error_type": "SECRET"},
+            ))
+
+        run(1, 24, "partial", 1)
+        run(2, 23, "partial", 3)  # Полночь в Белграде.
+        run(3, 9, "partial", 1)
+        run(4, 8, "failed", None)
+        run(5, 6, "success", 0)
+        run(6, 4, "partial", 8, key="editorial-primary:belgrade:submissions")
+        run(7, -1, "partial", 9)
+        session.commit()
+        result = snapshot(ROOT, session, observed_at=observed)
+        brief = merge(snapshot(ROOT), result)["cities"][0]["daily_brief"]
+        assert "SECRET" not in json.dumps(brief)
+        yesterday, today = brief["days"]
+        assert yesterday["primary_cycles"]["processing_errors"] == 1
+        assert today["primary_cycles"] == {
+            "runs": 4, "runs_with_errors": 2, "processing_errors": 4, "missing_counts": 1,
+            "failed_runs": 1, "last_run_id": 5, "last_errors": 0,
+        }
 
 
 def test_build_does_not_retimestamp_runtime_or_cross_city() -> None:
@@ -395,6 +440,34 @@ def test_partial_cycle_health_survives_export_and_merge(tmp_path, monkeypatch, e
     assert "last_cycle" not in result["cities"][1]
 
 
+def test_hosted_gpt_projection_only_keeps_known_status_and_counts(tmp_path):
+    from relocant_media.ops.newsroom_export import public_cycle
+
+    report = {"status": "PRIMARY_PARTIAL", "run_id": 17, "fallback_required": True,
+              "hosted_gpt_fallback": {
+                  "status": "budget_or_provider_unavailable", "stop_reason": "time_budget",
+                  "model_calls": 3, "not_started_count": 2, "reason": "SECRET",
+                  "materials": [{"raw_item_id": 923, "status": "ready", "title": "SECRET"},
+                                {"status": "failed"}, {"status": "SECRET"}],
+              }}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    cycle = public_cycle(tmp_path, [])
+    expected = {"status": "budget_or_provider_unavailable", "stop_reason": "time_budget",
+                "model_calls": 3, "not_started_count": 2,
+                "decisions": {"ready": 1, "failed": 1, "unknown": 1}}
+    assert cycle["hosted_gpt_fallback"] == expected
+    assert "SECRET" not in json.dumps(cycle)
+    assert cycle["run_id"] == 17 and cycle["fallback_required"]
+    runtime = snapshot(ROOT)
+    runtime["cities"][0]["last_cycle"] = cycle
+    cycle["hosted_gpt_fallback"]["decisions"].update(blocked=True, waiting=-1, SECRET=5)
+    cycle["hosted_gpt_fallback"].update(reason="SECRET", materials=[{"title": "SECRET"}])
+    safe = merge(snapshot(ROOT), runtime)["cities"][0]["last_cycle"]
+    assert safe["hosted_gpt_fallback"] == expected
+    cycle["hosted_gpt_fallback"]["status"] = "SECRET"
+    assert "hosted_gpt_fallback" not in merge(snapshot(ROOT), runtime)["cities"][0]["last_cycle"]
+
+
 def test_cycle_health_unknown_is_not_reported_as_clean():
     for count, fallback in [(None, None), (-1, "PRIVATE_ERROR"), (True, {})]:
         runtime = snapshot(ROOT)
@@ -443,6 +516,14 @@ assert.match(parent.children[1], /Пропущено: пауза/);
 assert.match(parent.children[2], /failed/);
 assert.doesNotMatch(parent.children.join(' '), /private-value/);
 assert.match(parent.children[4], /результат не подтверждён/);
+vm.runInNewContext(`renderCycle(parent, {fallback_required: true, hosted_gpt_fallback:
+ {status: 'processed', decisions: {ready: 2, failed: 1, SECRET: 1}}})`, ctx);
+assert.match(parent.children[1], /запрошен · GPT — готово 2, ошибок 1/);
+assert.doesNotMatch(parent.children[1], /не подтверждён|SECRET/);
+vm.runInNewContext(`renderCycle(parent, {fallback_required: true, hosted_gpt_fallback:
+ {status: 'budget_or_provider_unavailable', stop_reason: 'call_budget', not_started_count: 2,
+  decisions: {blocked: 1}}})`, ctx);
+assert.match(parent.children[1], /лимит вызовов, заблокировано 1, не начато 2/);
 vm.runInNewContext('renderCycle(parent, {fallback_required: false})', ctx);
 assert.match(parent.children[1], /не требуется/);
 vm.runInNewContext('renderCycle(parent, {})', ctx);

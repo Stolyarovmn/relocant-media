@@ -1667,6 +1667,8 @@ def _process_hosted_gpt(engine: Engine, cycle_id: int, output: Path, key: str) -
             ),
             check_access=reserve.check_access, can_start=reserve.can_start,
         )
+        if result["status"] == "budget_or_provider_unavailable":
+            result["stop_reason"] = reserve.stop_reason
     return {**result, "model_calls": reserve.calls}
 
 
@@ -1991,7 +1993,9 @@ async def publish_pending(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Серверная редакция с двумя ревью и квитанциями")
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--submissions-only", action="store_true")
+    scope_args = parser.add_mutually_exclusive_group()
+    scope_args.add_argument("--submissions-only", action="store_true")
+    scope_args.add_argument("--queue-only", action="store_true")
     args = parser.parse_args()
     engine = None
     try:
@@ -2048,6 +2052,10 @@ def main() -> None:
                 feedback_status.update(status="failed", error_type=type(feedback_error).__name__)
 
         def ingest() -> dict[str, Any]:
+            if args.queue_only:
+                # Обрабатываем накопленные записи. Проверки первоисточника
+                # при подготовке и перед доставкой остаются обязательными.
+                return {"queue_only": True, "failures": 0}
             stats = asyncio.run(collect_sources(engine, output=args.output,
                                                submissions_only=args.submissions_only))
             scope.update(stats)
@@ -2106,6 +2114,7 @@ def main() -> None:
             first_attempt_deadlines=lambda: first_deadlines,
             outside_headline_phrases=locality_hints.outside_headline_phrases,
             limit=PROCESS_LIMIT,
+            close_window=not args.queue_only,
             preselect=None if args.submissions_only else preselect,
             locality_aliases=profile.geography.city_aliases,
             local_place_aliases=local_places,

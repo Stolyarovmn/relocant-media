@@ -252,6 +252,9 @@ def test_owner_brief_has_evidence_links_and_clear_scope():
     assert "«Главное за день» — выход не подтверждён" in text
     assert "Просмотры — 0 по 1 из 3 постов" in text
     assert "завершился ошибкой" in text and "запросил резервную проверку" in text
+    assert "Сообщений за день — 3" in text and "одиночных" not in text
+    assert "Ошибки обработки за день — нет данных. В последнем цикле — 2." in text
+    assert "Результат GPT неизвестен" in text
     assert "Записей для сверки с Telegram — 1. Снимок без разбивки по статусам." in text
     assert "SECRET" not in json.dumps(report) and "example.com" not in text
     assert build_status(value, city="belgrade", now=NOW, day=date(2026, 10, 25))[
@@ -260,12 +263,53 @@ def test_owner_brief_has_evidence_links_and_clear_scope():
         "owner_brief"]["publications"] is None
 
 
+def test_owner_separates_messages_materials_daily_errors_and_known_gpt_result():
+    value = snapshot()
+    city = value["cities"][0]
+    city["daily_brief"] = {"timezone": "Europe/Belgrade", "days": [{
+        "local_date": "2026-10-26", "post_count": 8, "message_ids": [108],
+        "views": None, "measured_posts": 0,
+        "composition": {"standalone": 6, "roundups": 2, "materials": 12, "unclassified": 0},
+        "primary_cycles": {"runs": 12, "runs_with_errors": 3, "processing_errors": 7,
+                           "missing_counts": 1, "failed_runs": 1, "last_run_id": 23,
+                           "last_errors": 0, "secret": "SECRET"},
+    }]}
+    city["last_cycle"] = {
+        "run_id": 23, "observed_at": NOW.isoformat(), "processing_error_count": 0,
+        "fallback_required": True, "hosted_gpt_fallback": {
+            "status": "processed", "decisions": {"ready": 2, "human_review": 1, "SECRET": 5},
+            "materials": [{"title": "SECRET"}], "stop_reason": "SECRET", "not_started_count": True,
+        },
+    }
+    report = build_status(value, city="belgrade", now=NOW)
+    text = owner_markdown(report)
+    assert len(text.splitlines()) == 7
+    assert "Сообщений за день — 8, одиночных — 6, подборок — 2" in text
+    assert "Подтверждено материалов — 12" in text
+    assert "Ошибки обработки за день — 7 (в 3 из 11 основных циклов)" in text
+    assert "без данных — 1, сбоев запуска — 1. В последнем цикле — 0" in text
+    assert "Цикл запросил резервную проверку. GPT — готово 2, на проверку 1" in text
+    assert "SECRET" not in json.dumps(report)
+    assert "Подтверждено материалов — 12" in markdown(report)
+    city["last_cycle"]["hosted_gpt_fallback"] = {
+        "status": "budget_or_provider_unavailable", "stop_reason": "time_budget",
+        "decisions": {"failed": 1}, "not_started_count": 2,
+        "first_respond_by": "2026-10-26T20:10:00Z",
+    }
+    text = owner_markdown(build_status(value, city="belgrade", now=NOW))
+    assert "GPT — лимит времени, ошибок 1, не начато 2" in text
+    assert "ближайший срок ответа по пакету 26.10 21:10 по Белграду" in text
+    city["last_cycle"].update(run_id=22, processing_error_count=4)
+    text = owner_markdown(build_status(value, city="belgrade", now=NOW))
+    assert "В последнем цикле — 0." in text and "GPT" not in text
+
+
 def test_old_snapshot_stays_unknown_in_a_short_report():
     value = snapshot()
     value["cities"][0]["observed_at"] = (NOW - timedelta(hours=7)).isoformat()
     text = owner_markdown(build_status(value, city="belgrade", now=NOW))
     assert "Снимок устарел" in text
-    assert "Отдельных постов за день — нет данных" in text
+    assert "Сообщений за день — нет данных" in text
     assert "Просмотры — нет данных" in text
 
 
@@ -282,3 +326,21 @@ def test_short_report_separates_live_delivery_from_status_without_receipt(unfini
     report = build_status(value, city="belgrade", now=NOW)
     assert owner_markdown(report).splitlines()[-1] == f"Сверка доставки · {label}."
     assert "SECRET" not in json.dumps(report)
+
+
+def test_daily_delivery_incidents_only_show_safe_internal_coordinates():
+    value = snapshot()
+    city = value["cities"][0]
+    city["delivery_checks"] = {
+        "uncertain_send": 2, "sent_without_receipt": 0, "sending": 0, "receipt_conflict": 0,
+    }
+    city["items"] = [
+        {"state": "uncertain", "post_id": 534, "delivery_failure": "timeout"},
+        {"state": "uncertain", "post_id": 657, "delivery_failure": "SECRET"},
+        {"state": "uncertain", "post_id": "SECRET"},
+        {"state": "sent", "post_id": 789},
+    ]
+    report = build_status(value, city="belgrade", now=NOW)
+    line = owner_markdown(report).splitlines()[-1]
+    assert "внутренние номера №534 (истекло время ожидания), №657" in line
+    assert "SECRET" not in json.dumps(report) and "789" not in line

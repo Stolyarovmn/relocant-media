@@ -6,6 +6,32 @@ function el(tag, text, cls) {const e=document.createElement(tag);if(text!==undef
 function date(value){if(!value)return 'Неизвестно'; const d=new Date(value);return Number.isNaN(d.valueOf())?'Неизвестно':d.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';}
 function empty(parent,text){parent.append(el('div',text,'empty'));}
 function link(parent,label,url){try{const u=new URL(url);if(u.protocol!=='https:'||u.username||u.password)return;const a=el('a',label);a.href=u.href;a.target='_blank';a.rel='noopener noreferrer';parent.append(a);}catch{ /* unknown URL stays plain text */ }}
+function fallbackSummary(cycle) {
+ const hosted = cycle.hosted_gpt_fallback;
+ const statuses = {not_configured:'не настроен', no_pending_candidates:'нет кандидатов для прохода',
+  provider_unavailable:'провайдер недоступен', provider_quota_exceeded:'исчерпана квота',
+  budget_or_provider_unavailable:'исчерпан лимит или недоступен провайдер',
+  no_valid_candidates:'нет подходящих кандидатов', processed:'нет разбивки результатов', failed:'сбой прохода'};
+ const stops = {call_budget:'лимит вызовов', time_budget:'лимит времени', provider_unavailable:'провайдер недоступен'};
+ const decisions = {ready:'готово', human_review:'на проверку', blocked:'заблокировано',
+  skipped:'пропущено', failed:'ошибок', waiting:'в ожидании', unknown:'исход неизвестен'};
+ if (!hosted || !Object.hasOwn(statuses, hosted.status)) {
+  return cycle.fallback_required === true ? 'запрошен, результат не подтверждён' :
+   cycle.fallback_required === false ? 'не требуется' : 'нет данных';
+ }
+ const results = [];
+ for (const [key, label] of Object.entries(decisions)) {
+  const count = hosted.decisions?.[key];
+  if (Number.isSafeInteger(count) && count > 0) results.push(`${label} ${count}`);
+ }
+ if (hosted.status !== 'processed' || !results.length) {
+  results.unshift(Object.hasOwn(stops, hosted.stop_reason) ? stops[hosted.stop_reason] : statuses[hosted.status]);
+ }
+ if (Number.isSafeInteger(hosted.not_started_count) && hosted.not_started_count > 0) {
+  results.push(`не начато ${hosted.not_started_count}`);
+ }
+ return (cycle.fallback_required === true ? 'запрошен · ' : '') + 'GPT — ' + results.join(', ');
+}
 function renderCycle(parent, cycle) {
  parent.replaceChildren();
  if (!cycle) return;
@@ -15,9 +41,7 @@ function renderCycle(parent, cycle) {
   parent.append(el('div', `${date(call.occurred_at)} · ${call.provider || 'Неизвестно'} / ${call.model || 'Неизвестно'} · ${call.task} · ${phase || call.status}`, 'run'));
  }
  parent.append(el('p', `Последний цикл: ${cycle.status ?? 'неизвестно'} · ${date(cycle.observed_at)}`));
- const fallback = cycle.fallback_required === true ? 'требуется, результат не подтверждён' :
-  cycle.fallback_required === false ? 'не требуется' : 'нет данных';
- parent.append(el('p', `Резервный проход: ${fallback}`));
+ parent.append(el('p', `Резервный проход: ${fallbackSummary(cycle)}`));
  parent.append(el('pre', cycle.jev ? JSON.stringify(cycle.jev, null, 2) : 'Jev: нет наблюдения для этого прогона.'));
 }
 function render(){

@@ -56,10 +56,14 @@ def run_hosted_fallback(
         return {"status": "provider_unavailable", "reason": str(error), "materials": []}
 
     materials: list[dict[str, Any]] = []
-    for candidate in request["candidates"]:
+    candidates = request["candidates"]
+    for index, candidate in enumerate(candidates):
         now = clock()
         if not can_start():
-            return {"status": "budget_or_provider_unavailable", "materials": materials}
+            return {"status": "budget_or_provider_unavailable", "materials": materials,
+                    "not_started_count": len(candidates) - index,
+                    "first_respond_by": min(datetime.fromisoformat(row["respond_by"])
+                                            for row in candidates[index:]).isoformat()}
         if datetime.fromisoformat(candidate["respond_by"]) < now + MIN_REMAINING:
             continue
         raw_id = candidate["raw_item_id"]

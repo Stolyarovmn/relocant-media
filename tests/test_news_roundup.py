@@ -18,6 +18,7 @@ from relocant_media.ops.cycle_audit import audit_cycle
 from relocant_media.ops.editorial_cycle_observation import observe_day
 from relocant_media.services import news_roundup
 from relocant_media.services.channel_delivery import CHANNEL_RESERVATION
+from relocant_media.services.daily_brief import collect_daily_brief
 from relocant_media.services.kpi import compute_kpi
 from relocant_media.services.linked_updates import published_post_reference
 from relocant_media.services.news_roundup import WAIT_TIME, deliver_roundup, roundup_candidate
@@ -150,6 +151,11 @@ async def test_pending_cycle_sends_one_news_roundup_and_never_resends_members(qu
         assert audit["checks"]["receipts_match_database"]
         assert audit["messages"][0]["roundup_member_ids"] == raw_ids
         assert compute_kpi(session, "belgrade", now=local_now)["published"]["last_24h"] == 1
+        brief = collect_daily_brief(session, "belgrade", now=local_now, zone=QUIET_ZONE)
+        assert brief["days"][-1]["post_count"] == 1
+        assert brief["days"][-1]["composition"] == {
+            "standalone": 0, "roundups": 1, "materials": 2, "unclassified": 0,
+        }
     day = observe_day(path, local_now + timedelta(seconds=1))
     assert day["published_message_ids"] == [327]
     assert day["standalone_published_count"] == 0
@@ -168,6 +174,10 @@ async def test_bad_roundup_receipt_is_flagged_in_both_reports(queue, monkeypatch
         session.commit()
         assert not audit_cycle(session, report([327]))["checks"]["receipts_match_database"]
         assert compute_kpi(session, "belgrade", now=local_now)["published"]["last_24h"] == 0
+        brief = collect_daily_brief(session, "belgrade", now=local_now, zone=QUIET_ZONE)
+        assert brief["days"][-1]["composition"] == {
+            "standalone": 0, "roundups": 0, "materials": 0, "unclassified": 1,
+        }
         with pytest.raises(ValueError, match="подборку"):
             published_post_reference(session, raw_ids[-1], city="belgrade", now=local_now)
     day = observe_day(path, local_now + timedelta(seconds=1))
