@@ -83,6 +83,22 @@ def test_museum_room_link_supplies_location_from_its_label() -> None:
     assert item.published_at is None
 
 
+def test_program_quick_info_accepts_the_museum_map_fragment_only_in_metadata():
+    old = _detail().split("<a href=")[-1].split("</a>")[0]
+    room = (
+        '<a href="https://muzej-jugoslavije.org/rs/posetite-nas/?building=2&amp;room=1#map" '
+        'class="title">Кућа цвећа - Изложбени простор десно</a>'
+    )
+    metadata = f'<div class="program-details__quick-info">{room}</div>'
+    page = _detail().replace("<a href=" + old + "</a>", metadata)
+    assert "Место: Кућа цвећа - Изложбени простор десно" in parse_yugoslavia_program(
+        page, DETAIL_URL, _source(),
+    ).body
+    for bad in (page.replace(metadata, room), page.replace("#map", "#section"),
+                page.replace("room=1", "room=abc")):
+        assert "Место:" not in parse_yugoslavia_program(bad, DETAIL_URL, _source()).body
+
+
 @pytest.mark.parametrize("href", [
     "https://foreign.example/rs/posetite-nas/?building=2&room=1",
     "/rs/posetite-nas/?building=2",

@@ -169,12 +169,17 @@ def _program_location(title: Tag, day: Tag, source_url: str) -> str | None:
                 and parsed.hostname == urlsplit(source_url).hostname
                 and parsed.username is None and parsed.password is None
                 and parsed.port in {None, 443}
-                and not parsed.fragment
                 and (
-                    (not parsed.query and _LOCATION_PATH.fullmatch(parsed.path) is not None)
+                    (not parsed.query and not parsed.fragment
+                     and _LOCATION_PATH.fullmatch(parsed.path) is not None)
                     or (
                         parsed.path == "/rs/posetite-nas/"
                         and _ROOM_QUERY.fullmatch(parsed.query) is not None
+                        and (not parsed.fragment or (
+                            parsed.fragment == "map"
+                            and node.find_parent("div", class_="program-details__quick-info")
+                            is not None
+                        ))
                     )
                 )
             )
