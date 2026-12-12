@@ -265,11 +265,28 @@ def reviewed_event_proof(
     saved_candidates = (tuple(candidate_for(doc, raw_id) for raw_id, doc, _ in documents)
                         if run.evidence.get("city") == anchor_source.city else ())
     saved_match = any(_same_proven_event(anchor_candidate, saved) for saved in saved_candidates)
+    late_place = None
+    late_claims_confirmed = False
+    if (not saved_match and confirmed_send and post is not None
+            and anchor_source.ownership == "official"
+            and anchor_source.source_type == "official_venue_events"
+            and target_source.ownership == "media" and target_source.source_type == "news_media"
+            and target_source.enabled and not target_source.high_risk
+            and len(set(normalize_text(post.title).split())
+                    & set(normalize_text(anchor.title).split())) >= 2):
+        from relocant_media.ops.events_export import published_media_event_proof
+
+        late_match = published_media_event_proof(
+            session, anchor, anchor_source, target, run, post,
+        )
+        if late_match is not None:
+            late_place, late_claims_confirmed = late_match
     kind: Literal["reviewed", "published", "delivery_reconciliation"]
     if transport:
-        if confirmed_send and saved_match:
+        if confirmed_send and (saved_match or late_claims_confirmed):
             kind = "published"
-        elif (any(same_event(anchor_candidate, saved) for saved in saved_candidates)
+        elif (late_place is not None
+              or any(same_event(anchor_candidate, saved) for saved in saved_candidates)
               or _possible_saved_package_match(
                   run, anchor_document, anchor_source.city)
               or anchor_candidate.resolved_canonical_url == canonicalize_url(target.url)
@@ -327,6 +344,9 @@ def reviewed_event_proof(
         "delivery_status": run.delivery_status, "staging_message_id": run.staging_message_id,
         "telegram_message_id": post.telegram_message_id if post else None,
         "reviewed_at": reviewed_at.isoformat() if reviewed_at else None}
+    if late_place is not None:
+        context["confirmed_official_place"] = late_place
+        context["official_map_link_claims_confirmed"] = late_claims_confirmed
     digest = hashlib.sha256(json.dumps(
         context, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return ReviewedEventProof(target.id, kind, digest)
