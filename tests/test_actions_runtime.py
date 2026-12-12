@@ -1214,12 +1214,44 @@ def test_queue_pressure_excludes_deferred_work_and_model_errors(tmp_path, update
     report = {"status": "PRIMARY_PARTIAL", "processing_errors": [],
               "remaining_eligible_count": 6, "gpt_deferred_count": 1, **updates}
     (tmp_path / "server-report.json").write_text(json.dumps(report))
-    assert runtime._has_queue_batch(tmp_path) is pending
+    assert runtime._queue_decision(tmp_path)[0] is pending
 
 
-@pytest.mark.parametrize("quota", [True, False])
+_LOCAL_ERROR = {"raw_item_id": 7, "error_type": "StructuredOutputError",
+                "scope": "material_format"}
+
+
+@pytest.mark.parametrize(("updates", "pending"), [
+    ({}, True),
+    ({"remaining_eligible_count": 5}, False),
+    ({"remaining_eligible_count": 5, "processing_errors": [
+        {**_LOCAL_ERROR, "excluded_from_queue": True}]}, True),
+    ({"processed_raw_item_ids": []}, False),
+    ({"processed_raw_item_ids": [7, 8]}, False),
+    ({"processed_raw_item_ids": [True]}, False),
+    ({"processing_errors": [None]}, False),
+    ({"processing_errors": [_LOCAL_ERROR, {**_LOCAL_ERROR, "raw_item_id": 9}]}, False),
+    ({"processing_errors": [_LOCAL_ERROR, {"error_type": "TimeoutError"}]}, False),
+    ({"processing_errors": [{**_LOCAL_ERROR, "raw_item_id": True}]}, False),
+    ({"processing_errors": [{**_LOCAL_ERROR, "error_type": "GeminiWorkerError"}]}, False),
+    ({"processing_errors": [{**_LOCAL_ERROR, "scope": None}]}, False),
+    ({"hosted_gpt_fallback": {"status": "provider_quota_exceeded"}}, False),
+    ({"hosted_gpt_fallback": {"status": "processed", "materials": [{"status": "failed"}]}},
+     False),
+    ({"batch_preselection": {"status": "fallback", "error_stage": "provider"}}, False),
+    ({"queue_only": True}, False),
+])
+def test_only_one_verified_format_error_allows_unrelated_work(tmp_path, updates, pending):
+    report = {"status": "PRIMARY_PARTIAL", "processing_errors": [_LOCAL_ERROR],
+              "processed_raw_item_ids": [8], "remaining_eligible_count": 6,
+              "gpt_deferred_count": 0, **updates}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._queue_decision(tmp_path)[0] is pending
+
+
+@pytest.mark.parametrize("phase", ["http_error_429", "http_error_503", None])
 def test_auto_queue_pass_is_bounded_and_does_not_move_full_collection(
-        context, tmp_path, monkeypatch, quota):
+        context, tmp_path, monkeypatch, phase, capsys):
     store, _ = context
     commands = []
 
@@ -1229,17 +1261,25 @@ def test_auto_queue_pass_is_bounded_and_does_not_move_full_collection(
             path = Path(command[command.index("--output") + 1])
             path.mkdir()
             (path / "server-report.json").write_text(json.dumps({
-                "status": "PRIMARY_PARTIAL", "processing_errors": [], "run_id": 213,
+                "status": "PRIMARY_PARTIAL", "processing_errors": [_LOCAL_ERROR], "run_id": 213,
+                "processed_raw_item_ids": [8, 9, 10, 11],
+                "hosted_gpt_fallback": {"status": "processed",
+                                        "materials": [{"status": "blocked"}]},
                 "remaining_eligible_count": 10, "gpt_deferred_count": 0,
                 "private_body": "DO_NOT_EXPORT",
             }))
-            if quota:
-                (path / "ai-calls.jsonl").write_text(json.dumps({"error_phase": "http_error_429"}))
+            if phase:
+                (path / "ai-calls.jsonl").write_text(json.dumps({
+                    "status": "failed" if phase == "http_error_503" else None,
+                    "error_phase": phase}))
         return 0
 
     monkeypatch.setattr(runtime, "run_child", child)
     assert execute(context, tmp_path / "full", monkeypatch, mode="auto") == 0
-    assert store.state["queue_pass_pending"] is not quota
+    assert store.state["queue_pass_pending"] is (phase is None)
+    log = capsys.readouterr().out
+    assert ("isolated_format_error" in log) is (phase is None)
+    assert "DO_NOT_EXPORT" not in log
     assert store.state["last_cycle"]["run_id"] == 213
     assert "DO_NOT_EXPORT" not in json.dumps(store.state)
     full = (datetime.now(UTC) - timedelta(minutes=12)).isoformat()
@@ -1248,8 +1288,27 @@ def test_auto_queue_pass_is_bounded_and_does_not_move_full_collection(
         assert execute(context, tmp_path / step, monkeypatch, mode="auto") == 0
         assert store.state["last_editorial_at"] == full
     assert commands == [("server_runtime", False), ("intake_batch", False),
-                        ("intake_batch", False) if quota else ("server_runtime", True),
+                        ("intake_batch", False) if phase else ("server_runtime", True),
                         ("intake_batch", False)]
+    assert store.state["queue_pass_pending"] is False
+
+
+def test_intake_quota_cancels_already_pending_pass(context, tmp_path, monkeypatch):
+    store, _ = context
+    store.state.update(queue_pass_pending=True,
+                       last_editorial_at=(datetime.now(UTC) - timedelta(minutes=12)).isoformat())
+
+    def child(command, env):
+        directory = Path(env["DATABASE_URL"].removeprefix("sqlite:///")).parent
+        output = directory / "runs" / "intake"
+        output.mkdir(parents=True)
+        (output / "server-report.json").write_text('{"status":"PRIMARY_PARTIAL"}')
+        (output / "ai-calls.jsonl").write_text('{"error_phase":"http_error_429"}')
+        return 0
+
+    monkeypatch.setattr(runtime, "run_child", child)
+    assert execute(context, tmp_path, monkeypatch, mode="auto") == 0
+    assert store.state["last_intake_ok_at"]
     assert store.state["queue_pass_pending"] is False
 
 
