@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -147,3 +148,62 @@ def test_overnight_schedule_keeps_separate_times_and_crosses_new_year_with_expli
     young = PUBLISHED + timedelta(hours=25)
     assert freshness_decision("Концерт", "Koncert 23./24.11. od 22:00 do 06:00",
                               PUBLISHED, young).reason == "within_news_window"
+
+
+@pytest.mark.asyncio
+async def test_traffic_readers_have_bounded_concurrency_and_preserve_newest_first():
+    today = datetime.now(ZONE)
+    articles = "".join(card(i, today.date().isoformat()) for i in range(5400, 5416))
+    active = peak = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal active, peak
+        if request.url.path == "/vesti":
+            return httpx.Response(200, text=articles)
+        active += 1
+        peak = max(active, peak)
+        await asyncio.sleep(0)
+        active -= 1
+        html = article_html().replace("20/11/2026", today.strftime("%d/%m/%Y"))
+        return httpx.Response(200, text=html)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        collector = notices.TrafficSecretariatCollector(SOURCE, client)
+        items = await collector.collect()
+    assert peak == 2
+    assert [int(row.external_id) for row in items] == list(range(5415, 5399, -1))
+    assert not collector.item_failures
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_success", [True, False])
+async def test_traffic_deadline_keeps_successes_and_reports_all_other_cards(
+    monkeypatch, one_success,
+):
+    today = datetime.now(ZONE)
+    articles = "".join(card(i, today.date().isoformat()) for i in range(5400, 5408))
+    requests = []
+    monkeypatch.setattr(notices, "_COLLECTION_SECONDS", 0.25)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/vesti":
+            return httpx.Response(200, text=articles)
+        requests.append(request.url.path)
+        if one_success and request.url.path == "/vest/5407/test":
+            html = article_html().replace("20/11/2026", today.strftime("%d/%m/%Y"))
+            return httpx.Response(200, text=html)
+        await asyncio.Event().wait()
+        pytest.fail("Запрос должен быть ограничен общим сроком")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        collector = notices.TrafficSecretariatCollector(SOURCE, client)
+        async with asyncio.timeout(3):
+            if one_success:
+                assert [row.external_id for row in await collector.collect()] == ["5407"]
+            else:
+                with pytest.raises(notices.ArticleBatchError):
+                    await collector.collect()
+    assert len(requests) <= 2 + int(one_success)
+    assert len(collector.item_failures) == 8 - int(one_success)
+    assert all(row["error_type"] == "TimeoutError" for row in collector.item_failures)
+    assert any("before fetch" in row["error_message"] for row in collector.item_failures)
