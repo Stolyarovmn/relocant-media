@@ -15,6 +15,8 @@ from relocant_media.ingestion.persistence import sync_source
 from relocant_media.ops.primary_cycle import begin_window, run_cycle
 from relocant_media.ops.server_cycle import queue_priorities
 from relocant_media.scheduler.models import SchedulerRun
+from relocant_media.services.material_lifecycle import lifecycle_state
+from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
 from relocant_media.sources.registry import load_source_file
 from relocant_media.storage.models import EditorialRun, RawItem
 from relocant_media.storage.sqlite_schema import initialize_sqlite
@@ -117,6 +119,75 @@ def test_belgrade_road_notice_reaches_review_despite_national_volume_and_batch_r
     assert report["batch_preselection"]["prioritized_local_road_closure_id"] == closure_id
     assert report["batch_preselection"]["prioritized_local_official_id"] == city_event_id
     assert report["remaining_count"] > 30
+
+
+def test_local_first_attempt_near_deadline_reaches_review_outside_model_window(queue, tmp_path):
+    engine, process = queue
+    profile = load_city_profile("belgrade")
+    with Session(engine) as session:
+        official = session.scalar(select(RawItem).where(RawItem.external_id == "0"))
+        assert official is not None
+        official.title = "Obustava saobraćaja u Geteovoj ulici"
+        official_id = official.id
+        media = load_source_file(Path("cities/belgrade/sources/media_n1_srbija.yaml"))
+        sync_source(session, "belgrade", media)
+        for i in range(32):
+            session.add(RawItem(
+                source_id=official.source_id, external_id=f"official-{i}",
+                url=f"https://beograd.rs/topic-{i}/", title=f"Gradska služba: tema {i}",
+                body=f"Zvanično obaveštenje {i}.", published_at=NOW - timedelta(minutes=10),
+                published_at_precision="instant", ingested_at=NOW - timedelta(minutes=9),
+            ))
+        inserted = [
+            RawItem(source_id=media.id, external_id=f"media-{i}",
+                    url=f"https://n1info.rs/media-{i}/", title=title, body=body,
+                    published_at=NOW - timedelta(hours=age, minutes=5),
+                    published_at_precision="instant", ingested_at=NOW - timedelta(hours=age))
+            for i, (title, body, age) in enumerate([
+                ("Radovi u Novom Sadu", "Radovi će uticati i na ljude u Beogradu.", 5),
+                ("Rezultati konkursa u Beogradu", "Detalji ovogodišnjeg konkursa.", 5),
+                ("U Beogradu otvorena nova galerija", "Svečano otvaranje centra.", 6),
+                ("Promenjen radni raspored u Beogradu", "Nova odluka uprave.", 2),
+            ])
+        ]
+        session.add_all(inserted)
+        session.flush()
+        outside_id, local_id, expired_id, fresh_id = [row.id for row in inserted]
+        for row in inserted:
+            lifecycle_state(session, row.id, now=row.ingested_at)
+        session.commit()
+
+    class ReverseOrder:
+        def generate_json(self, **request):
+            rows = json.loads(request["prompt"])["candidates"]
+            return json.dumps({"ranking": [row["candidate_number"] for row in reversed(rows)]})
+
+    provider = ReverseOrder()
+    controller = MaterialLifecycleRuntime(engine, "belgrade", provider, now=NOW)
+    deadlines = {}
+
+    def lifecycle_due():
+        sweep = controller.reconcile()
+        deadlines.update(sweep.first_attempt_deadlines)
+        return list(sweep.due_ids), set(sweep.excluded_ids)
+
+    report = run_cycle(
+        engine, city="belgrade", output=tmp_path / "local-deadline", now=NOW,
+        ingest=ingest_ok, process=process, limit=3, newest_first=True,
+        candidate_priorities=lambda: queue_priorities({}, (media.id,)),
+        locality_aliases=profile.geography.city_aliases,
+        outside_headline_phrases=("u Novom Sadu",),
+        freshness_timezone=profile.timezone,
+        lifecycle_due=lifecycle_due, first_attempt_deadlines=lambda: deadlines,
+        preselect=lambda items, limit: preselect_candidates(
+            items, provider, profile=profile, limit=limit, now=NOW,
+        ),
+    )
+    assert report["batch_preselection"]["protected_ids"] == [official_id, local_id]
+    assert report["batch_preselection"]["local_deadline_first_attempt_id"] == local_id
+    assert report["processed_raw_item_ids"][:2] == [official_id, local_id]
+    assert len(report["processed_raw_item_ids"]) == 3
+    assert not {outside_id, expired_id, fresh_id} & set(report["processed_raw_item_ids"])
 
 
 def test_twelve_candidates_are_drained_in_three_windows_without_losing_tail(queue, tmp_path):

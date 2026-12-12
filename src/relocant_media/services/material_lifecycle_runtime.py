@@ -90,16 +90,21 @@ class MaterialLifecycleRuntime:
                            SchedulerRun.task_type == core.TASK_TYPE,
                        ).order_by(SchedulerRun.id))}
             due = []
+            first_attempt_deadlines = {}
             for raw_id in sweep.due_ids:
                 state = records[raw_id]
                 if "lifecycle_root_raw_id" in state:
                     state = records[state["lifecycle_root_raw_id"]]
                 # Новые материалы выбирает обычный selector, сохраняя его guards.
-                if not (state["next_action"] == "prepare" and state["attempts"] == 0):
+                if state["next_action"] == "prepare" and state["attempts"] == 0:
+                    if state["fallback_attempts"] == state["audit_attempts"] == 0:
+                        deadline = datetime.fromisoformat(state["deadline_at"])
+                        first_attempt_deadlines[raw_id] = deadline
+                else:
                     due.append(raw_id)
             session.commit()
         return core.LifecycleSweep(tuple(due), sweep.rejection_audit_ids, sweep.fallback_ids,
-                                   sweep.excluded_ids, sweep.blocked_ids)
+                                   sweep.excluded_ids, sweep.blocked_ids, first_attempt_deadlines)
 
     def provider_for(self, raw_id: int) -> StructuredAIProvider:
         """Delegate берёт этот provider снаружи PublicPreparationCache."""

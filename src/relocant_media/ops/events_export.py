@@ -23,7 +23,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from sqlalchemy import create_engine, or_, select
+from sqlalchemy import and_, create_engine, or_, select
 from sqlalchemy.engine import ScalarResult
 from sqlalchemy.orm import Session
 
@@ -35,7 +35,8 @@ from relocant_media.ai.package import (
     draft_sha256,
 )
 from relocant_media.ai.pipeline import _citations_are_grounded
-from relocant_media.domain.city_profile import load_city_profile
+from relocant_media.domain.city_profile import CityEditorialProfile, load_city_profile
+from relocant_media.domain.event_facts import event_dates
 from relocant_media.domain.map_links import MAP_ARCHIVE_AGE, map_event_id, map_occurrence_id
 from relocant_media.domain.source_locations import is_public_https_url
 from relocant_media.ops.newsroom_export import public_article_url
@@ -45,13 +46,20 @@ from relocant_media.services.event_place_adapters import (
     CUKARICA_STAGE,
     cukarica_venue_start,
 )
+from relocant_media.services.event_program import registered_event_venues
 from relocant_media.services.pin_policy import active_map_ad
+from relocant_media.services.primary_discovery import folded
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source, Submission
 
 MAX_EVENTS = 1000
 MAX_FEED_BYTES = 2_000_000
 MAX_EVENT_COURSES = 4
 MAX_COURSE_POINTS = 4096
+MEDIA_LINK_AGE = timedelta(days=14)
+_OPENING = re.compile(r"\b(?:otvar\w*|otvor\w*|otkryt\w*|otkro\w*)\b")
+_CHANGED = re.compile(r"\b(?:otkaz\w*|odloz\w*|pomer\w*|otmen\w*|perenes\w*)\b")
+_HOUR = re.compile(r"(?<!\d)([012]?\d)(?:(?:[.:]([0-5]\d))|\s+(?:casova|casov|sati|h))"
+                   r"(?![\w.:])")
 # Другой город включается явно, вместе с проверенным публичным каналом.
 PUBLIC_CHANNELS = {"belgrade": "eduvbelgrad"}
 Label = Annotated[str, Field(min_length=1, max_length=500)]
@@ -393,6 +401,153 @@ def _backfill_claimed(
     return True
 
 
+def _phrase(value: str) -> str:
+    return " ".join(re.findall(r"\w+", folded(value)))
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    return bool(phrase) and f" {phrase} " in f" {_phrase(text)} "
+
+
+def _confirmed_opening(text: str, start: datetime) -> bool:
+    """Связывает часы с открытием, а не с разговором, концертом или часами работы."""
+    text = " ".join(text.split())
+    normalized = folded(text)
+    if _CHANGED.search(normalized) or event_dates(text, start.year) != {start.date().isoformat()}:
+        return False
+    for marker in _OPENING.finditer(normalized):
+        lower, upper = max(0, marker.start() - 115), marker.end() + 45
+        distances = [
+            (max(marker.start() - clock.end(), clock.start() - marker.end()),
+             int(clock[1]), int(clock[2] or "0"))
+            for clock in _HOUR.finditer(normalized, lower, upper)
+        ]
+        if distances:
+            nearest = min(row[0] for row in distances)
+            if {(h, m) for distance, h, m in distances if distance == nearest} == {
+                (start.hour, start.minute),
+            }:
+                return True
+    return False
+
+
+def _published_media_matches(
+    package: EditorialPackage, place: dict[str, Any], profile: CityEditorialProfile,
+    *, require_citations: bool = True,
+) -> bool:
+    if package.evidence.published_at is None or place.get("version") != 1:
+        return False
+    start = datetime.fromisoformat(place["starts_at"])
+    if not package.evidence.published_at <= start <= (
+        package.evidence.published_at + timedelta(days=90)
+    ):
+        return False
+    draft = package.outcome.draft
+    name = _phrase(place["event_name"])
+    address = _phrase(place["venue"]["address"].split(",")[0])
+    if len(name.split()) < 2 or not _contains_phrase(draft.title, name):
+        return False
+    if (not _contains_phrase(draft.body, address)
+            or not any(_confirmed_opening(line, start) for line in draft.body.splitlines())):
+        return False
+    rooms = [
+        entry["aliases"] for entry in registered_event_venues(profile)
+        if entry["venue"] == place["venue"]
+    ]
+    if len(rooms) != 1:
+        return False
+    # Проверенный текст и исходный документ могут подтвердить риск дубля,
+    # даже если цитаты пакета не покрывают все поля для публикации карты.
+    for match in re.finditer(r'[«„“"]([^«»„“”"]+)[»“”"]', package.evidence.body[:6000]):
+        if _phrase(match[1]) != name:
+            continue
+        statement = package.evidence.body[max(0, match.start() - 180):match.end() + 55]
+        if (_contains_phrase(statement, address) and _confirmed_opening(statement, start)
+                and any(_contains_phrase(statement, _phrase(alias)) for alias in rooms[0])):
+            break
+    else:
+        return False
+    if not require_citations:
+        return True
+    supported = {
+        row.claim_id for row in package.outcome.verification.claims
+        if row.supported and row.confidence >= 0.8
+    }
+    quotes = [
+        citation.quote for claim in package.outcome.claims.claims
+        if claim.claim_id in supported and claim.claim_id in draft.claim_ids
+        for citation in claim.citations
+        if citation.source_id == package.source_id and citation.url == package.evidence.url
+    ]
+    # Записи хеша подтверждают старый текст. Связь новой карточки допускается
+    # только когда собственное имя, помещение, адрес и начало есть в старых цитатах.
+    cited = " ".join(quotes)
+    return (_contains_phrase(cited, name) and _contains_phrase(cited, address)
+            and any(_contains_phrase(cited, _phrase(alias)) for alias in rooms[0])
+            and start.date().isoformat() in event_dates(cited, start.year)
+            and (start.hour, start.minute) in {
+                (int(clock[1]), int(clock[2] or "0")) for clock in _HOUR.finditer(folded(cited))
+            })
+
+
+def _open_official_place(
+    session: Session, item: RawItem, source: Source, profile: CityEditorialProfile,
+) -> dict[str, Any] | None:
+    if (item.source_id != source.id or source.city != profile.city_id
+            or not source.enabled or source.high_risk or source.ownership != "official"
+            or source.source_type != "official_venue_events"
+            or public_article_url(item.url, source.url) is None):
+        return None
+    document = EvidenceDocument.model_validate(item, from_attributes=True)
+    return resolve_saved_event_place(session, document, [item.id], profile=profile)
+
+
+def published_media_event_proof(
+    session: Session, official: RawItem, official_source: Source,
+    media: RawItem, run: EditorialRun, post: Post,
+) -> tuple[dict[str, Any], bool] | None:
+    """Вернуть совпадение и признак достаточности цитат для подтверждённого дубля."""
+    if (post.category not in ("events", "culture") or post.published_at is None
+            or abs(post.published_at - official.ingested_at) > MEDIA_LINK_AGE):
+        return None
+    try:
+        package = _reviewed_package(session, run, post, media)
+        source = session.get(Source, media.source_id)
+        if (package is None or source is None or package.evidence.url != media.url
+                or public_article_url(package.evidence.url, source.url) is None):
+            return None
+        profile = load_city_profile(post.city)
+        place = _open_official_place(session, official, official_source, profile)
+        if place and _published_media_matches(package, place, profile):
+            return place, True
+        if place and _published_media_matches(package, place, profile, require_citations=False):
+            return place, False
+    except (KeyError, OSError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _late_media_place(
+    session: Session, package: EditorialPackage, profile: CityEditorialProfile,
+    candidates: list[tuple[int, str]],
+) -> tuple[EvidenceDocument, dict[str, Any]] | None:
+    title_words = set(_phrase(package.outcome.draft.title).split())
+    matches = []
+    for raw_id, title in candidates:
+        if len(title_words.intersection(_phrase(title).split())) < 2:
+            continue
+        item = session.get(RawItem, raw_id)
+        source = session.get(Source, item.source_id) if item is not None else None
+        if item is None or source is None:
+            continue
+        place = _open_official_place(session, item, source, profile)
+        if place is not None and _published_media_matches(package, place, profile):
+            matches.append((EvidenceDocument.model_validate(item, from_attributes=True), place))
+            if len(matches) > 1:
+                return None
+    return matches[0] if matches else None
+
+
 def _sponsored_places(
     policy: dict[str, Any], city: str, timezone: str, now: datetime,
 ) -> tuple[SponsoredPlace, ...]:
@@ -439,6 +594,9 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
                 Source.ownership == "official",
                 EditorialRun.outcome["_package"]["presentation"]["event_place"]["source_url"]
                 .as_string().is_not(None),
+                and_(Source.ownership == "media", Source.source_type == "news_media",
+                     Source.high_risk.is_(False),
+                     Post.published_at >= observed_at - MEDIA_LINK_AGE),
             ),
             Source.enabled.is_(True),
             Post.city == city,
@@ -452,6 +610,7 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
         .limit(MAX_EVENTS * 2)
     )
     events: dict[str, PublicEvent] = {}
+    official_candidates: list[tuple[int, str]] | None = None
     for item, run, post in rows:
         if len(events) >= MAX_EVENTS:
             break
@@ -463,11 +622,36 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
             documents = tuple(package.event.documents) if package.event else (package.evidence,)
             ids = [d.raw_item_id for d in package.event.documents] if package.event else [item.id]
             attested = package.presentation.event_place if package.presentation else None
-            for document in documents:
+            candidates: list[tuple[EvidenceDocument, dict[str, Any] | None]] = [
+                (document, None) for document in documents
+            ]
+            raw_source = session.get(Source, item.source_id)
+            if (attested is None and raw_source is not None and raw_source.ownership == "media"
+                    and raw_source.source_type == "news_media" and not raw_source.high_risk
+                    and package.evidence.url == item.url
+                    and public_article_url(package.evidence.url, raw_source.url) is not None):
+                if official_candidates is None:
+                    official_candidates = [
+                        (raw_id, title) for raw_id, title in session.execute(
+                            select(RawItem.id, RawItem.title)
+                            .join(Source, Source.id == RawItem.source_id)
+                            .where(Source.city == city, Source.enabled.is_(True),
+                                   Source.ownership == "official", Source.high_risk.is_(False),
+                                   Source.source_type == "official_venue_events",
+                                   RawItem.ingested_at.between(
+                                       observed_at - MEDIA_LINK_AGE, observed_at,
+                                   ))
+                            .order_by(RawItem.ingested_at.desc(), RawItem.id.desc())
+                        )
+                    ]
+                late = _late_media_place(session, package, profile, official_candidates)
+                if late is not None:
+                    candidates.append(late)
+            for document, late_place in candidates:
                 source = session.get(Source, document.source_id)
                 if source is None or public_article_url(document.url, source.url) is None:
                     continue
-                place = resolve_saved_event_place(
+                place = late_place or resolve_saved_event_place(
                     session, document, ids, profile=profile,
                 )
                 if place is None:
@@ -475,7 +659,7 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
                 if attested is not None:
                     if place != attested:
                         continue
-                elif not _backfill_claimed(package, document, place):
+                elif late_place is None and not _backfill_claimed(package, document, place):
                     continue
                 cards = []
                 for slot in event_occurrences(place):
