@@ -116,3 +116,21 @@ async def test_calendar_collects_gallery_absent_from_rss(monkeypatch, rss_availa
 def test_uncertain_publication_or_schedule_cannot_create_a_gallery_card(original, replacement):
     with pytest.raises(ValueError):
         parse_gallery_announcement(page().replace(original, replacement), GALLERY)
+
+
+def test_gallery_header_and_opening_paragraph_agree():
+    source = page().replace(
+        '<div class="kolarac-department-description">',
+        '<div class="kolarac-department-date">14. DECEMBAR</div>'
+        '<div class="kolarac-department-time">19.00</div>'
+        '<div class="kolarac-department-description">',
+    ).replace(
+        "Otvaranje izložbe 14. 12. 2026. u 19.00",
+        "Pozivamo vas na otvaranje izložbe, koje će biti održano 14. decembra, u 19 časova.",
+    )
+    exhibit = parse_gallery_announcement(source, GALLERY)
+    assert exhibit.opening == datetime(2026, 12, 14, 19)
+    with pytest.raises(ValueError, match="conflicts with the header"):
+        parse_gallery_announcement(
+            source.replace('department-time">19.00', 'department-time">18.00'), GALLERY,
+        )

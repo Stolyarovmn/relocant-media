@@ -17,8 +17,21 @@ _OPENING = re.compile(
     re.I,
 )
 _LAST_DAY = re.compile(r"(\d{1,2})\.\s+([a-zčćšžđа-я]+)\s+(\d{4})\.?", re.I)
-_MONTHS_LAT = "januar februar mart april maj jun jul avgust septembar oktobar novembar decembar"
-_MONTHS_CYR = "јануар фебруар март април мај јун јул август септембар октобар новембар децембар"
+_DAY_MONTH = re.compile(r"(\d{1,2})\.\s+([a-zčćšžđа-я]+)", re.I)
+_CLOCK = re.compile(r"(\d{1,2})[:.](\d{2})")
+_OPENING_LEAD = re.compile(r"\b(?:otvaranje izložbe|отварање изложбе)\b", re.I)
+_VERBAL_START = re.compile(
+    r"\b(\d{1,2})\.\s+([a-zčćšžđа-я]+)(?:\s+(\d{4})\.)?[,]?\s+[uу]\s+"
+    r"(\d{1,2})(?:[:.](\d{2})|\s+(?:časova|sati|часова|сати))\b", re.I,
+)
+_MONTH_GROUPS = (
+    "januar januara јануар јануара", "februar februara фебруар фебруара",
+    "mart marta март марта", "april aprila април априла", "maj maja мај маја",
+    "jun juna јун јуна", "jul jula јул јула", "avgust avgusta август августа",
+    "septembar septembra септембар септембра", "oktobar oktobra октобар октобра",
+    "novembar novembra новембар новембра", "decembar decembra децембар децембра",
+)
+_MONTHS = {name: i for i, names in enumerate(_MONTH_GROUPS, 1) for name in names.split()}
 _CHANGE = re.compile(r"\b(?:otkaz\w*|odlož\w*|отказ\w*|одлож\w*)\b", re.I)
 
 
@@ -91,6 +104,37 @@ def _text(root: Tag, selector: str) -> str:
     return nodes[0].get_text(" ", strip=True) if len(nodes) == 1 else ""
 
 
+def _opening_date(root: Tag, last_day: date) -> datetime:
+    paragraphs = [p.get_text(" ", strip=True).rstrip(".")
+                  for p in root.select(".kolarac-department-description p")]
+    passages = [text for text in paragraphs if _OPENING_LEAD.search(text)]
+    if len(passages) != 1:
+        raise ValueError("Kolarac gallery opening paragraph missing or ambiguous")
+    if match := _OPENING.fullmatch(passages[0]):
+        day, month, year, hour, minute = map(int, match.groups())
+        return datetime(year, month, day, hour, minute)
+
+    # Some pages put the short date and time in the header. The opening
+    # paragraph must agree, so a separate artist talk cannot set the start.
+    header_day = _DAY_MONTH.fullmatch(_text(root, ".kolarac-department-date"))
+    clock = _CLOCK.fullmatch(_text(root, ".kolarac-department-time"))
+    starts = list(_VERBAL_START.finditer(passages[0]))
+    if header_day is None or clock is None or len(starts) != 1:
+        raise ValueError("Kolarac gallery exact opening not corroborated")
+    day_text, month_name, stated_year, hour_text, minute_text = starts[0].groups()
+    month_number = _MONTHS.get(month_name.casefold())
+    day_number, hour_number = int(day_text), int(hour_text)
+    minute_number = int(minute_text or 0)
+    if month_number is None or (day_number, month_number, hour_number, minute_number) != (
+        int(header_day[1]), _MONTHS.get(header_day[2].casefold()), int(clock[1]), int(clock[2]),
+    ):
+        raise ValueError("Kolarac gallery opening conflicts with the header")
+    year_number = last_day.year - ((month_number, day_number) > (last_day.month, last_day.day))
+    if stated_year is not None and int(stated_year) != year_number:
+        raise ValueError("Kolarac gallery opening year conflicts with the closing date")
+    return datetime(year_number, month_number, day_number, hour_number, minute_number)
+
+
 def parse_gallery_announcement(html: str, url: str) -> GalleryAnnouncement:
     canonical = gallery_url(url)
     if canonical is None:
@@ -105,9 +149,6 @@ def parse_gallery_announcement(html: str, url: str) -> GalleryAnnouncement:
     body = _text(root, ".kolarac-department-description")
     if not title or not body or _CHANGE.search(f"{title}\n{body}"):
         raise ValueError("Kolarac gallery event name missing or schedule changed")
-    starts = [_OPENING.fullmatch(p.get_text(" ", strip=True).rstrip("."))
-              for p in root.select(".kolarac-department-description p")]
-    openings = [match for match in starts if match is not None]
     facts: dict[str, list[str]] = {}
     for row in root.select(".kolarac-department-fact"):
         label = _text(row, ".kolarac-department-fact-label").rstrip(":")
@@ -116,16 +157,13 @@ def parse_gallery_announcement(html: str, url: str) -> GalleryAnnouncement:
             facts.setdefault(label.casefold(), []).append(value)
     last_days = facts.get("izložba traje do", []) + facts.get("изложба траје до", [])
     deadline = _LAST_DAY.fullmatch(last_days[0]) if len(last_days) == 1 else None
-    if len(openings) != 1 or deadline is None:
-        raise ValueError("Kolarac gallery opening or closing date missing or ambiguous")
-    day, month, year, hour, minute = map(int, openings[0].groups())
-    opening = datetime(year, month, day, hour, minute)
-    months = {name: index for names in (_MONTHS_LAT, _MONTHS_CYR)
-              for index, name in enumerate(names.split(), 1)}
-    month_number = months.get(deadline[2].casefold())
+    if deadline is None:
+        raise ValueError("Kolarac gallery closing date missing or ambiguous")
+    month_number = _MONTHS.get(deadline[2].casefold())
     if month_number is None:
         raise ValueError("unknown Kolarac gallery closing month")
     last_day = date(int(deadline[3]), month_number, int(deadline[1]))
+    opening = _opening_date(root, last_day)
     if not timedelta(0) <= last_day - opening.date() <= timedelta(days=120):
         raise ValueError("inconsistent Kolarac gallery dates")
     details = " ".join(f"{label}: {values[0]}" for label, values in facts.items()
