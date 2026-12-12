@@ -12,7 +12,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -84,6 +84,7 @@ class LifecycleSweep:
     fallback_ids: tuple[int, ...]
     excluded_ids: frozenset[int]
     blocked_ids: tuple[int, ...]
+    first_attempt_deadlines: dict[int, datetime] = field(default_factory=dict)
 
 
 @dataclass

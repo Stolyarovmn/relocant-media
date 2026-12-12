@@ -135,6 +135,10 @@ def test_queue_locality_attributes_expiry_to_arrival_not_source_or_closure_day()
     }
     assert today["expired_unreviewed"][0]["count"] == 1
     assert today["queue_locality"]["local"]["expired_unreviewed"] == 0
+    assert previous["local_expired_unreviewed"] == [{
+        "source_id": NATIONAL, "reason": "publication_older_than_seven_days", "count": 1,
+    }]
+    assert today["local_expired_unreviewed"] == []
     daily = build_status(saved, city="belgrade", now=NOW)
     assert "| 2026-11-21 | 2 / 1 | 1 / 0 | 2 / 0 |" in markdown(daily)
     assert "| Последние 7 полных дней | 2 / 1 | 1 / 0 | 2 / 0 |" in markdown(daily)

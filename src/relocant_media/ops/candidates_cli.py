@@ -17,9 +17,12 @@ from relocant_media.domain.audience import local_reader_interest, local_road_clo
 from relocant_media.domain.dedup import EventCandidate, cluster_events, event_key
 from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE, evidence_freshness
 from relocant_media.domain.publication_time import publication_interval
+from relocant_media.domain.queue_locality import queue_scope_matcher
 from relocant_media.services.editorial import _reviewed_event_item
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
+
+LOCAL_DEADLINE_WINDOW = timedelta(hours=2)
 
 
 def aware_datetime(value: str) -> datetime:
@@ -71,6 +74,8 @@ def select_candidates(
     local_place_aliases: tuple[str, ...] = (),
     local_sports_club_aliases: tuple[str, ...] = (),
     freshness_timezone: str | None = None,
+    first_attempt_deadlines: dict[int, datetime] | None = None,
+    outside_headline_phrases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Only SELECT; the caller supplies a consistent read-only transaction."""
     if not city.strip() or not 1 <= limit <= 50:
@@ -104,6 +109,10 @@ def select_candidates(
     window_matches: dict[int, str] = {}
     freshness_discarded: Counter[str] = Counter()
     retained = []
+    local_deadlines: dict[int, datetime] = {}
+    queue_scope = queue_scope_matcher(
+        (*locality_aliases, *local_place_aliases), outside_headline_phrases,
+    )
     for item, source in queried:
         assert item.published_at is not None
         if (freshness_timezone is not None and source.ownership in {"official", "media"}
@@ -116,6 +125,12 @@ def select_candidates(
             if freshness.action == "discard":
                 freshness_discarded[freshness.reason] += 1
                 continue
+            deadline = (first_attempt_deadlines or {}).get(item.id)
+            if (freshness.action == "keep" and deadline is not None
+                    and until < deadline <= until + LOCAL_DEADLINE_WINDOW
+                    and source.auto_publish and not source.high_risk
+                    and queue_scope(item.title, item.body[:500]) == "local"):
+                local_deadlines[item.id] = deadline
         if item.published_at_precision == "day":
             lower, upper = publication_interval(item.published_at, "day")
             if lower < until and upper > since:
@@ -207,8 +222,16 @@ def select_candidates(
                     -(recent_source_counts or {}).get(source.id, 0),
                     item.published_at or item.ingested_at, item.id)
         clusters.sort(key=queue_order, reverse=True)
+    shortlist = clusters[:limit]
+    due_cluster = min(
+        (cluster for cluster in clusters if cluster[0].raw_item_id in local_deadlines),
+        key=lambda cluster: (local_deadlines[cluster[0].raw_item_id], cluster[0].raw_item_id),
+        default=None,
+    )
+    if due_cluster is not None and due_cluster not in shortlist:
+        shortlist[-1] = due_cluster
     candidates = []
-    for cluster in clusters[:limit]:
+    for cluster in shortlist:
         representative = cluster[0]
         item, source = by_id[representative.raw_item_id]
         evidence = _evidence(item)
@@ -249,6 +272,8 @@ def select_candidates(
         })
         if item.id in local_closure_ids:
             candidates[-1]["local_road_closure"] = True
+        if cluster is due_cluster:
+            candidates[-1]["local_deadline_first_attempt"] = True
 
     missing = base.where(RawItem.published_at.is_(None), Source.source_type != GUIDE_SOURCE_TYPE)
     missing_count = session.scalar(select(func.count()).select_from(missing.subquery())) or 0

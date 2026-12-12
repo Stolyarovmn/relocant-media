@@ -85,7 +85,7 @@ from relocant_media.collectors.tls import source_ssl_context
 from relocant_media.collectors.venue_feed import VenueFeedCollector, _index_article_url
 from relocant_media.domain import quiet_hours
 from relocant_media.domain.attention import source_priorities, venue_attention
-from relocant_media.domain.city_profile import load_city_profile, load_queue_place_aliases
+from relocant_media.domain.city_profile import load_city_profile, load_queue_locality_hints
 from relocant_media.domain.dedup import event_key, find_repeated_publication
 from relocant_media.domain.flight_notices import FLIGHT_REVIEW_REASON
 from relocant_media.domain.freshness import (
@@ -2061,7 +2061,8 @@ def main() -> None:
         def deferred_items(session: Session) -> set[int]:
             return pending_gpt_ids(session, now=datetime.now(UTC))
         profile = load_city_profile("belgrade")
-        local_places = load_queue_place_aliases("belgrade")
+        locality_hints = load_queue_locality_hints("belgrade")
+        local_places = locality_hints.place_aliases
 
         def preselect(items: list[dict[str, Any]], limit: int
                       ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -2084,11 +2085,14 @@ def main() -> None:
         lifecycle = MaterialLifecycleRuntime(
             engine, "belgrade", provider, fallback_enabled=gpt_fallback_enabled,
         )
+        first_deadlines: dict[int, datetime] = {}
 
         def lifecycle_due() -> tuple[list[int], set[int]]:
             # Резерв открывает цикл, который формирует запрос после сохранения состояния.
             sweep = lifecycle.reconcile(reissue_event_fallback=gpt_fallback_enabled)
             scope["lifecycle_fallback_ids"] = set(sweep.fallback_ids)
+            first_deadlines.clear()
+            first_deadlines.update(sweep.first_attempt_deadlines)
             return lifecycle_due_order(sweep.rejection_audit_ids, sweep.due_ids), set(
                 sweep.excluded_ids)
 
@@ -2099,6 +2103,8 @@ def main() -> None:
                     lifecycle.provider_for(selected_id), args.output)),
             lifecycle_due=lifecycle_due,
             lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
+            first_attempt_deadlines=lambda: first_deadlines,
+            outside_headline_phrases=locality_hints.outside_headline_phrases,
             limit=PROCESS_LIMIT,
             preselect=None if args.submissions_only else preselect,
             locality_aliases=profile.geography.city_aliases,
