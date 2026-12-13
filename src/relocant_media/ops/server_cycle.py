@@ -23,7 +23,11 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.batch_preselection import preselect_candidates
 from relocant_media.ai.diagnostics import AI_PHASES
-from relocant_media.ai.gemini_process import GeminiWorkerError, IsolatedGeminiProvider
+from relocant_media.ai.gemini_process import (
+    ClaimsRecovery,
+    GeminiWorkerError,
+    IsolatedGeminiProvider,
+)
 from relocant_media.ai.model_roles import RoleRoutedProvider, cache_model_id, role_models
 from relocant_media.ai.models import (
     EditorialOutcome,
@@ -241,11 +245,14 @@ _SERVER_VENUE_STRATEGIES = frozenset({
 class ServerAI:
     """Keep server roles Russian and bind relevance decisions to the actual date."""
     def __init__(self, provider: StructuredAIProvider, *, audit_path: Path | None = None,
-                 provider_name: str = "unknown", model_id: str | None = None):
+                 provider_name: str = "unknown", model_id: str | None = None,
+                 allow_claims_recovery: bool = False):
         self.provider = provider
         self.audit_path = audit_path
         self.provider_name = provider_name
         self.model_id = model_id
+        self._allow_claims_recovery = allow_claims_recovery
+        self.claims_recovery: ClaimsRecovery | None = None
 
     def generate_json(self, *, task: str, system_instruction: str, prompt: str,
                       response_schema: dict[str, Any]) -> str:
@@ -297,9 +304,18 @@ class ServerAI:
             return response
         except Exception as error:
             record.update(status="failed", error_type=type(error).__name__)
+            # Только первый сбой модели за проход. SDK каждый запрос делает один раз.
+            allow_recovery = self._allow_claims_recovery
+            self._allow_claims_recovery = False
             if type(error) is GeminiWorkerError and (
                     error.invalid_response or error.phase == "http_error_5xx"):
                 error.call_started_at = record["occurred_at"]
+                if (allow_recovery and task == "claims" and self.provider_name == "gemini"
+                        and self.audit_path is not None and record["model"]
+                        and error.phase == "http_error_5xx" and error.transient_http
+                        and not error.quota and time.monotonic() - started < 10):
+                    self.claims_recovery = ClaimsRecovery(record["occurred_at"])
+                    error.claims_recovery = self.claims_recovery
             phase = getattr(error, "phase", None)
             if phase in AI_PHASES:
                 record["error_phase"] = phase
@@ -2053,9 +2069,12 @@ def main() -> None:
         api_key = os.environ["GEMINI_API_KEY"]
         routed = RoleRoutedProvider(
             models, lambda model: IsolatedGeminiProvider(api_key, model=model))
+        primary_ai = ServerAI(
+            routed, audit_path=args.output / "ai-calls.jsonl", provider_name="gemini",
+            model_id=models["default"], allow_claims_recovery=not args.submissions_only,
+        )
         provider = PublicPreparationCache(
-            ServerAI(routed, audit_path=args.output / "ai-calls.jsonl", provider_name="gemini",
-                model_id=models["default"]),
+            primary_ai,
             Path(url.database).parent / "ai-cache",
             model_id=cache_model_id(models) + ":server-policy-v7-local-venue-style",
             public_news_only=True,
@@ -2181,6 +2200,9 @@ def main() -> None:
                 if (args.output / "venue-attention.json").is_file() else {},
                 media_sources()))
         result["private_intake"] = intake_status
+        if (primary_ai.claims_recovery is not None and primary_ai.claims_recovery.grounded
+                and result.get("processing_errors") == []):
+            result["recovered_claims_at"] = primary_ai.claims_recovery.failed_at
         result["submissions_only"] = args.submissions_only
         if not feedback_status:
             send_feedback()

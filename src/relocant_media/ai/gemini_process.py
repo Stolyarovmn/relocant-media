@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, cast
 
 from relocant_media.ai.diagnostics import AI_PHASES
@@ -21,10 +22,20 @@ class GeminiCallTimeout(TimeoutError):
     phase = "unknown"
 
 
+@dataclass
+class ClaimsRecovery:
+    """Разовая вторая попытка извлечения фактов в пределах того же разбора."""
+
+    failed_at: str
+    grounded: bool = False
+
+
 class GeminiWorkerError(RuntimeError):
     phase = "unknown"
     invalid_response = False
     call_started_at: str | None = None
+    transient_http = False
+    claims_recovery: ClaimsRecovery | None = None
     quota: dict[str, Any] = {}
 
 
@@ -98,6 +109,11 @@ class IsolatedGeminiProvider:
             )
             worker_error.quota = (safe_quota(response.get("quota"))
                                   if isinstance(response, dict) else {})
+            worker_error.transient_http = (
+                result.returncode == 1 and kind == "GeminiHTTPRejected"
+                and worker_error.phase == "http_error_5xx" and not worker_error.quota
+                and isinstance(response, dict) and response.get("transient_http") is True
+            )
             if worker_error.phase == "http_error_429" and worker_error.quota.get("retry_seconds"):
                 self._last_quota = worker_error.quota
                 self._cooldown_until = time.monotonic() + worker_error.quota["retry_seconds"]
@@ -150,6 +166,7 @@ class GeminiHTTPRejected(RuntimeError):
     """HTTP failure must not enter the SDK's normalized retry/backoff path."""
 
     quota: dict[str, Any] = {}
+    transient_http = False
 
 
 def _trace_response(response: Any) -> None:
@@ -159,6 +176,11 @@ def _trace_response(response: Any) -> None:
             "http_error_5xx" if status >= 500 else "http_error_4xx")
         _phase(phase)
         rejected = GeminiHTTPRejected("Gemini HTTP request rejected; automatic retry disabled")
+        # Передаём только признак. Любое указание задержки исключает повтор.
+        if status in (500, 502, 503, 504):
+            rejected.transient_http = (
+                "retry-after" not in response.headers and "retry-after-ms" not in response.headers
+            )
         if status == 429:
             content = bytearray()
             remaining = (signal.getitimer(signal.ITIMER_REAL)[0]
@@ -229,6 +251,8 @@ def _worker_main() -> None:
     except Exception as error:
         # Never print exception values, requests, keys, or SDK stderr.
         print(json.dumps({"error_type": type(error).__name__,
+                          **({"transient_http": True} if type(error) is GeminiHTTPRejected
+                             and error.transient_http else {}),
                           "quota": safe_quota(getattr(error, "quota", None))}))
         raise SystemExit(1) from None
 

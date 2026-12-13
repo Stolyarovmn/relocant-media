@@ -1,4 +1,5 @@
 import json
+import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
 
@@ -10,6 +11,7 @@ from relocant_media.ai.channel_style import (
     writing_context,
     writing_instruction,
 )
+from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.models import (
     ClaimSet,
     EditorialOutcome,
@@ -358,14 +360,20 @@ class EditorialPipeline:
                 "к своему участку или направлению. Цитируй точные напечатанные даты."
             )
         claims_payload = {"city": city, "category": ranking.category, "evidence": evidence}
-        claims = _ask(
-            self._provider,
-            task="claims",
-            system_instruction=claims_instruction,
-            payload=claims_payload,
-            response_model=ClaimSet,
-        )
-        if not _citations_are_grounded(claims, documents):
+        # На факты есть всего два запроса. После сбоя используем место
+        # коррекции, сохраняя те же документы и обязательную проверку цитат.
+        recovery = None
+        try:
+            claims = _ask(self._provider, task="claims", system_instruction=claims_instruction,
+                          payload=claims_payload, response_model=ClaimSet)
+        except GeminiWorkerError as error:
+            recovery = error.claims_recovery
+            if recovery is None or reader_report or evergreen:
+                raise
+            time.sleep(1)
+            claims = _ask(self._provider, task="claims", system_instruction=claims_instruction,
+                          payload=claims_payload, response_model=ClaimSet)
+        if recovery is None and not _citations_are_grounded(claims, documents):
             claims = _ask(
                 self._provider,
                 task="claims",
@@ -386,6 +394,8 @@ class EditorialPipeline:
                 confidence=0.0,
             )
 
+        if recovery is not None:
+            recovery.grounded = True
         verification = _ask(
             self._provider,
             task="verify",

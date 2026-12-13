@@ -301,6 +301,13 @@ response body, headers, Retry-After value or URL is logged. Successful HTTP
 responses and continuation behavior are untouched. This enforces the intended
 single-attempt failure policy without changing watchdogs or scheduling.
 
+На уровне редакционного разбора для первой попытки `claims` разрешено
+использовать существующее место исправления цитат при быстром временном сбое.
+Встроенные повторы SDK выключены. Дочерний процесс передаёт только логический
+признак допустимости повтора. Наличие `Retry-After` или `Retry-After-Ms`
+исключает повтор независимо от значения. Правила проверки журнала и продолжения
+очереди приведены в [аудите покрытия](DAILY_COVERAGE_AUDIT.md).
+
 ## Quota evidence and local cooldown
 
 HTTP 429 alone does not establish RPM, input TPM, RPD, tier or an exact project
