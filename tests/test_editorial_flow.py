@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ops import newsroom_export
 from relocant_media.ops.daily_analysis import build_status, markdown
+from relocant_media.ops.editorial_cycle_observation import _daily_queue_flow
 from relocant_media.ops.newsroom_merge import merge
 from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.scheduler.models import SchedulerRun
@@ -104,6 +105,13 @@ def test_late_freshness_triage_preserves_expiry_on_both_arrival_and_closure_days
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     arrival = MIDNIGHT - timedelta(days=2, hours=3)
+    closure_day = MIDNIGHT - timedelta(days=2)
+    bounds = (closure_day.isoformat(), (closure_day + timedelta(hours=23)).isoformat())
+
+    def losses():
+        with engine.connect() as conn:
+            return _daily_queue_flow(conn.connection.driver_connection, bounds)
+
     with Session(engine) as session:
         media = source(NATIONAL, "media")
         media.source_type = "news_media"
@@ -118,6 +126,8 @@ def test_late_freshness_triage_preserves_expiry_on_both_arrival_and_closure_days
             session.commit()
         before = editorial_flow(session, "belgrade", {NATIONAL}, now=NOW, zone=ZONE)["days"]
 
+    initial = losses()
+    assert initial["deadline_before_first_attempt"] == 1
     assert triage_queue(engine, now=NOW)["discarded"] == 1
     assert triage_queue(engine, now=NOW)["discarded"] == 0
     with Session(engine) as session:
@@ -130,6 +140,7 @@ def test_late_freshness_triage_preserves_expiry_on_both_arrival_and_closure_days
     assert before[-4]["queue_locality"]["local"] == {"received": 1, "expired_unreviewed": 1}
     assert before[-3]["expired_unreviewed"] == expiry
     assert after == before
+    assert losses() == initial
 
 
 def test_only_confirmed_late_freshness_triage_is_exempt_from_editorial_result_check():

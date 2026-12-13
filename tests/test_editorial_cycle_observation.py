@@ -225,6 +225,21 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                 "morning_hold": {"at": date, "private": "PRIVATE"},
             }), date, city))
         db.execute("ALTER TABLE raw_item ADD COLUMN ingested_at")
+        db.execute("ALTER TABLE editorial_run ADD COLUMN staging_message_id")
+        # Разрешена только более поздняя служебная отметка без проверок или доставки.
+        marker = {"status": "skipped", "reason": "publication_outside_news_window",
+                  "triage_version": "freshness-v1", "ai_calls": 0,
+                  "checked_at": "2026-11-17T19:00:00Z", "autonomous_resolution": "rejected"}
+        for raw, changes, staging_id in [
+            (710, {}, None),
+            (711, {"ai_calls": 1}, None),
+            (712, {"checked_at": "2026-11-17T16:00:00Z"}, None),
+            (713, {}, 14),
+            (714, {"previous_decision": {"status": "human_review"}}, None),
+        ]:
+            db.execute("INSERT INTO editorial_run VALUES (NULL, ?, 'pending', ?, ?, ?)", (
+                raw, json.dumps(marker | changes), "2026-11-17T19:00:00Z", staging_id,
+            ))
         db.execute("UPDATE raw_item SET ingested_at='2026-11-16T23:01:00Z' WHERE id IN (600,601)")
         db.execute("UPDATE raw_item SET ingested_at='2026-11-16T22:59:00Z' WHERE id=602")
         db.execute("""
@@ -238,6 +253,7 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
             (704, {"fallback_attempts": 1}), (705, {"reason": "event_duplicate_confirmed"}),
             (706, {"raw_item_id": 600}), (707, {"lifecycle_root_raw_id": 700}),
             (708, {"updated_at": "2026-11-17T22:00:00Z"}),
+            *((i, {"reason": "event_expired"}) for i in range(710, 715)),
         ]:
             data = {"raw_item_id": ident, "state": "blocked", "attempts": 0,
                     "fallback_attempts": 0, "audit_attempts": 0, "delivery_attempts": 0,
@@ -250,7 +266,7 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
     report = observe_day(snapshot, datetime(2026, 11, 17, 21, tzinfo=UTC))
     assert report["daily_queue_flow"] == {
         "raw_ingested": 2, "primary_processed": 6, "primary_processed_distinct": 5,
-        "deadline_before_first_attempt": 1, "stale_before_first_attempt": 1,
+        "deadline_before_first_attempt": 1, "stale_before_first_attempt": 2,
     }
     assert report["local_date"] == "2026-11-17"
     assert report["standalone_published_count"] == 13
