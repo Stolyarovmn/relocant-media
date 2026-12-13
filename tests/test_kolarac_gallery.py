@@ -37,6 +37,22 @@ def page(url=GALLERY, title="Mila Petrović „Linije grada“", day=14):
     """
 
 
+@pytest.mark.parametrize("notice", [
+    "Program se odlaže zbog dana žalosti.",
+    "Отварање се одлаже до даљег.",
+    "Odlažu se svi događaji na programu.",
+])
+def test_postponement_supersedes_unchanged_gallery_time(notice):
+    changed = page().replace("</article>", f"<strong>{notice}</strong></article>")
+    with pytest.raises(ValueError, match="schedule changed"):
+        parse_gallery_announcement(changed, GALLERY)
+
+
+def test_other_notice_outside_gallery_and_similar_word_are_not_postponements():
+    unchanged = page(title="Mila Petrović „Ljudi odlaze“") + "<aside>Koncert se odlaže</aside>"
+    assert parse_gallery_announcement(unchanged, GALLERY).event_name == "Ljudi odlaze"
+
+
 def calendar_row(url, cutoff):
     return f"""
       <article class="kcl-item kcl-item-galerija" data-kolarac-calendar-item="1"

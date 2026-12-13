@@ -69,6 +69,36 @@ class PublicModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class EventPostponement(PublicModel):
+    """Проверенный перенос конкретного сеанса, без назначения нового времени."""
+
+    source_url: str
+    starts_at: AwareDatetime
+    occurrence_key: str | None = Field(default=None, pattern=r"^[a-z0-9_-]{1,100}$")
+    checked_at: AwareDatetime
+    program_url: str
+    notice_url: str
+
+    @field_validator("source_url", "program_url", "notice_url")
+    @classmethod
+    def public_evidence(cls, value: str) -> str:
+        if not is_public_https_url(value):
+            raise ValueError("Требуется открытая ссылка на источник")
+        return value
+
+
+def _postponements(city: str) -> tuple[EventPostponement, ...]:
+    path = Path(f"cities/{city}/event-postponements.json")
+    return TypeAdapter(tuple[EventPostponement, ...]).validate_json(path.read_bytes(), strict=True)
+
+
+def _postponed_starts(city: str, at: datetime) -> set[tuple[str, str | None, datetime]]:
+    return {
+        (entry.source_url, entry.occurrence_key, entry.starts_at.astimezone(UTC))
+        for entry in _postponements(city) if entry.checked_at <= at
+    }
+
+
 class Venue(PublicModel):
     name: Label
     address: Label
@@ -581,6 +611,7 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
         raise ValueError("explicit city channel and aware snapshot time required")
     observed_utc = observed_at.astimezone(UTC)
     archive_cutoff = observed_utc - MAP_ARCHIVE_AGE
+    postponed = _postponed_starts(city, observed_utc)
     profile = load_city_profile(city)
     policy = json.loads(Path(f"cities/{city}/pin-policy.json").read_text(encoding="utf-8"))
     rows = session.execute(
@@ -689,6 +720,9 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
                         courses=courses,
                         sponsored=active_map_ad(policy, post.telegram_message_id or 0, observed_at),
                     ))
+                cards = [card for card in cards if (
+                    card.source_url, card.occurrence_key, card.starts_at.astimezone(UTC)
+                ) not in postponed]
                 # Неполная программа не должна попадать в фид при ограничении размера.
                 if len(events) + len(cards) > MAX_EVENTS:
                     continue
