@@ -90,6 +90,7 @@ def select_candidates(
     local_sports_club_aliases: tuple[str, ...] = (),
     freshness_timezone: str | None = None,
     first_attempt_deadlines: dict[int, datetime] | None = None,
+    can_defer_rejection_audit: bool = False,
     outside_headline_phrases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Only SELECT; the caller supplies a consistent read-only transaction."""
@@ -125,6 +126,7 @@ def select_candidates(
     freshness_discarded: Counter[str] = Counter()
     retained = []
     local_deadlines: dict[int, datetime] = {}
+    city_deadlines: dict[int, datetime] = {}
     media_deadlines: dict[int, datetime] = {}
     queue_scope = queue_scope_matcher(
         (*locality_aliases, *local_place_aliases), outside_headline_phrases,
@@ -149,12 +151,15 @@ def select_candidates(
                 scope = queue_scope(item.title, item.body[:500])
                 if scope == "local":
                     local_deadlines[item.id] = deadline
-                elif (scope == "unknown" and source.ownership == "media"
-                      and source.source_type == "news_media"
-                      and deadline <= until + FIRST_ATTEMPT_WINDOW
+                elif (scope == "unknown" and deadline <= until + FIRST_ATTEMPT_WINDOW
                       and outside_title(item.title, "") != "outside"):
-                    # Упоминание Белграда в тексте не отменяет чужой город в заголовке.
-                    media_deadlines[item.id] = deadline
+                    # География остаётся неизвестной. Происхождение задаёт только
+                    # порядок отбора и не служит доказательством места события.
+                    if (source.ownership == "official" and source.source_type in
+                            ("official_city_news", "official_municipal_news")):
+                        city_deadlines[item.id] = deadline
+                    elif source.ownership == "media" and source.source_type == "news_media":
+                        media_deadlines[item.id] = deadline
         if item.published_at_precision == "day":
             lower, upper = publication_interval(item.published_at, "day")
             if lower < until and upper > since:
@@ -259,14 +264,19 @@ def select_candidates(
     local = sorted((deadline, key) for key, deadline in local_deadlines.items()
                    if key in representatives)
     urgent = [(deadline, key) for deadline, key in local if deadline <= urgent_until]
+    city_due = sorted((deadline, key) for key, deadline in city_deadlines.items()
+                      if key in representatives)
     media_due = sorted((deadline, key) for key, deadline in media_deadlines.items()
                        if key in representatives)
     first_local = local[0][1] if local else None
     # Одно дополнительное место. Сначала второе срочное городское событие.
-    rescue = urgent[1:2] or media_due[:1]
-    rescue_id = rescue[0][1] if rescue else None
+    near_deadline = urgent[1:] + city_due + media_due
+    rescue_id = near_deadline[0][1] if near_deadline else None
+    instead_of_audit = None
+    if can_defer_rejection_audit and len(urgent) + len(city_due) + len(media_due) >= 5:
+        instead_of_audit = near_deadline[1][1]
     reserved: set[int] = set()
-    for key in (first_local, rescue_id):
+    for key in (first_local, rescue_id, instead_of_audit):
         if key is None:
             continue
         reserved.add(key)
@@ -329,7 +339,10 @@ def select_candidates(
                 candidates[-1]["local_deadline_first_attempt"] = True
         if item.id == rescue_id:
             candidates[-1]["first_attempt_rescue"] = (
-                "local" if item.id in local_deadlines else "media")
+                "local" if item.id in local_deadlines else
+                "city_source" if item.id in city_deadlines else "media")
+        if item.id == instead_of_audit:
+            candidates[-1]["first_attempt_instead_of_audit"] = True
 
     missing = base.where(RawItem.published_at.is_(None), Source.source_type != GUIDE_SOURCE_TYPE)
     missing_count = session.scalar(select(func.count()).select_from(missing.subquery())) or 0
@@ -351,7 +364,8 @@ def select_candidates(
         "exported_at": datetime.now(UTC).isoformat(),
         "candidate_count": len(candidates),
         "eligible_count": len(clusters),
-        **({"local_deadline_count": len(urgent), "media_deadline_count": len(media_due)}
+        **({"local_deadline_count": len(urgent), "media_deadline_count": len(media_due),
+            "city_source_deadline_count": len(city_due)}
            if first_attempt_deadlines is not None else {}),
         **({"deferred_event_count": deferred_count} if deferred_raw_ids is not None else {}),
         "truncated": len(clusters) > limit,

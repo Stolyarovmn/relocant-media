@@ -505,6 +505,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         first_attempts = {
             key: attempts[key] for key, limit in (
                 ("selected", 5), ("started", 5), ("urgent_local", 1_000_000),
+                ("urgent_city_source", 1_000_000),
                 ("urgent_media", 1_000_000), ("min_seconds_at_window_end", 86_400),
             )
             if isinstance(attempts, dict) and type(attempts.get(key)) is int
@@ -527,11 +528,14 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         return {"scheduler_run_id": cycle_id, "status": _token(status),
                 **({"queue_selection": slots} if slots else {}),
                 **({"first_attempts": first_attempts} if first_attempts else {}),
+                **({"rejection_audit_deferred": True}
+                   if details.get("rejection_audit_deferred") is True else {}),
                 **({"first_attempt_rescue_scope": rescue_scope}
-                   if rescue_scope in ("local", "media") else {}),
+                   if rescue_scope in ("local", "city_source", "media") else {}),
                 **{key: details[key] for key in ("remaining_eligible_count", "remaining_due_count",
                                                 "remaining_gpt_event_count",
                                                 "remaining_local_deadline_count",
+                                                "remaining_city_source_deadline_count",
                                                 "remaining_media_deadline_count")
                    if type(details.get(key)) is int and 0 <= details[key] <= 1_000_000},
                 "gpt_batch_waiting": waiting_for_gpt,
