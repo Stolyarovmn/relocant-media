@@ -216,6 +216,56 @@ def test_hosted_fallback_uses_reserved_attempt_and_keeps_saved_decision(fallback
     assert calls == [raw_id]
 
 
+def test_recovered_model_can_continue_after_ranking_rejection_with_policy_block(
+    fallback_session, tmp_path,
+):
+    from relocant_media.ops.actions_runtime import _queue_decision
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+
+    session, raw, run = fallback_session
+    raw_id = raw.id
+
+    def reject(selected_id):
+        assert selected_id == raw_id
+        outcome = {"status": "skipped", "reason": "ranking_rejected",
+                   "ranking": {"category": "politics"}}
+        with Session(session.get_bind()) as worker:
+            worker.add(EditorialRun(raw_item_id=selected_id, outcome=outcome, evidence={},
+                                     delivery_status="pending"))
+            worker.commit()
+        return {"raw_item_id": selected_id, **outcome}
+
+    hosted = run_hosted_fallback(session.get_bind(), run.id, prepare=reject, clock=lambda: NOW,
+                                 check_access=lambda: None, can_start=lambda: True)
+    assert hosted["materials"] == [{
+        "raw_item_id": raw_id, "status": "skipped", "reason": "ranking_rejected",
+        "lifecycle_state": "blocked", "lifecycle_reason": "separate_publication_approval_required",
+    }]
+    session.expire_all()
+    saved = session.get(EditorialRun, raw_id)
+    assert saved.post_id is None and saved.outcome["status"] == "blocked"
+    assert saved.outcome["_lifecycle_block"]["previous_reason"] == "ranking_rejected"
+    assert not before_attempt(session, raw_id, now=NOW)
+    stamp = (NOW - timedelta(seconds=20)).isoformat()
+    report = {"status": "PRIMARY_PARTIAL", "processed_raw_item_ids": [raw_id + 1],
+              "processing_errors": [{"raw_item_id": raw_id, "error_type": "GeminiWorkerError",
+                                     "scope": "gemini_5xx", "error_phase": "http_error_5xx",
+                                     "call_started_at": stamp}],
+              "remaining_eligible_count": 105, "gpt_deferred_count": 0,
+              "hosted_gpt_fallback": {**hosted, "model_calls": 1}}
+    calls = [
+        {"provider": "gemini", "model": "test", "task": "rank", "status": "failed",
+         "occurred_at": stamp, "duration_seconds": 1.784, "error_phase": "http_error_5xx"},
+        {"provider": "gemini", "model": "test", "task": "rank", "status": "completed",
+         "occurred_at": (NOW - timedelta(seconds=13)).isoformat()},
+        {"provider": "openai", "model": "reserve", "task": "rank", "status": "completed",
+         "occurred_at": NOW.isoformat()},
+    ]
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert _queue_decision(tmp_path, calls=calls) == (True, "recovered_gemini_5xx")
+    assert not before_attempt(session, raw_id, now=NOW, channel="fallback")
+
+
 def test_spent_gpt_attempt_preserves_primary_repair_even_on_stale_claim(fallback_session):
     from relocant_media.domain.dedup import event_key
     from relocant_media.ops.gpt_fallback_worker import FallbackClaimError, _claim_fallback

@@ -1307,6 +1307,57 @@ def _recovered_http_report():
     return report, calls
 
 
+def _closed_ranking_report():
+    report, calls = _recovered_http_report()
+    report["hosted_gpt_fallback"]["materials"][0].update(
+        status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+        lifecycle_reason="separate_publication_approval_required")
+    return report, calls
+
+
+@pytest.mark.parametrize("problem", [
+    "other_reason", "waiting", "pending_preparation", "no_rank", "no_recovery",
+    "repeated_failure", "other_card", "delivery", "no_decision", "different_task",
+    "overlap", "multiple_candidates", "extra_call", "wrong_failure_task",
+])
+def test_closed_ranking_requires_matching_recovered_model_and_final_block(tmp_path, problem):
+    report, calls = _closed_ranking_report()
+    decision = report["hosted_gpt_fallback"]["materials"][0]
+    if problem == "other_reason":
+        decision["reason"] = "event_already_reviewed"
+    elif problem == "waiting":
+        decision["lifecycle_state"] = "waiting"
+    elif problem == "pending_preparation":
+        decision.update(status="human_review", reason="policy_requires_human_review",
+                        lifecycle_state="waiting",
+                        lifecycle_reason="waiting_for_owner_review_preparation")
+    elif problem == "no_rank":
+        calls[-1]["task"] = "verify"
+    elif problem == "no_recovery":
+        calls.pop(1)
+    elif problem == "repeated_failure":
+        calls.append(calls[0])
+    elif problem == "other_card":
+        decision["raw_item_id"] = 99
+    elif problem == "delivery":
+        decision["lifecycle_reason"] = "delivery_reconciliation_required"
+    elif problem == "no_decision":
+        decision.pop("reason")
+    elif problem == "overlap":
+        calls[-1]["occurred_at"] = calls[0]["occurred_at"]
+    elif problem == "multiple_candidates":
+        report["hosted_gpt_fallback"]["materials"].append({**decision, "raw_item_id": 20})
+    elif problem == "extra_call":
+        report["hosted_gpt_fallback"]["model_calls"] = 2
+        calls.append(calls[-1])
+    elif problem == "wrong_failure_task":
+        calls[0]["task"] = calls[1]["task"] = "claims"
+    else:
+        calls[1]["task"] = "draft"
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert not runtime._queue_decision(tmp_path, calls=calls)[0]
+
+
 @pytest.mark.parametrize("problem", [
     "other_task", "other_model", "overlap", "missing_time", "mismatched_stamp", "quota",
     "second_failure", "no_gemini_recovery", "unrelated_fallback", "missing_fallback",
@@ -1355,6 +1406,7 @@ def test_http_recovery_requires_model_and_completed_reserve(tmp_path, problem):
 @pytest.mark.parametrize(("scenario", "reason"), [
     (_isolated_worker_report, "isolated_fallback_error"),
     (_recovered_http_report, "recovered_gemini_5xx"),
+    (_closed_ranking_report, "recovered_gemini_5xx"),
 ])
 def test_auto_resumes_for_other_material_after_confirmed_recovery(
         context, tmp_path, monkeypatch, capsys, scenario, reason):
