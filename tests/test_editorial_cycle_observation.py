@@ -188,6 +188,19 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                                    "processed_raw_item_ids": [600, 601, 602, 603]}),
             "2026-11-17T20:00:00+00:00",
         ))
+        for raw, day in [(610, 17), (611, 16)]:
+            date = f"2026-11-{day}T08:00:00Z"
+            db.execute("INSERT INTO raw_item VALUES (?, 'a')", (raw,))
+            db.execute("INSERT INTO editorial_run VALUES (NULL, ?, 'pending', ?, ?)", (
+                raw, json.dumps({"status": "human_review",
+                                 "reason": "source_changed_requires_review"}), date,
+            ))
+            db.execute("""
+                INSERT INTO scheduler_run VALUES
+                (?, ?, 'blocked', ?, ?, 'belgrade', 'material_lifecycle')
+            """, (raw, f"material-lifecycle:belgrade:{raw}", json.dumps({
+                "raw_item_id": raw, "reason": "unsupported_repair", "updated_at": date,
+            }), date))
         for ident, raw, date, city, status, reason, replacement in [
             (2, 500, "2026-11-16T22:15:00Z", "belgrade", "delivered", "sent", 128),
             (3, 501, "2026-11-17T02:25:00Z", "belgrade", "blocked",
@@ -237,6 +250,7 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
     assert observe_day(snapshot, datetime(2026, 11, 16, 2, tzinfo=UTC))[
         "map_button_coverage"]["confirmed_percent"] is None
     assert report["gpt_deferred_count"] == 6
+    assert report["unsupported_repair_closures"] == {"total": 1, "now_source_changed": 1}
     assert report["owner_review_flow"] == {
         "without_package": 1, "package_without_pending_review": 1, "pending_exact_version": 1,
     }

@@ -235,6 +235,21 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                 status, reason, delivery, bool(has_post), before_status, before_reason,
             )
             decision_counts[decision] += count
+        # Count closures by their own timestamp, even when a later source revision
+        # has already replaced the visible editorial outcome in an older snapshot.
+        repair_closures = db.execute(
+            """SELECT COUNT(*), COUNT(CASE WHEN json_extract(e.outcome, '$.reason')
+                                              = 'source_changed_requires_review' THEN 1 END)
+               FROM scheduler_run AS l
+               LEFT JOIN editorial_run AS e ON e.raw_item_id = COALESCE(
+                   json_extract(l.details, '$.replacement_raw_item_id'),
+                   json_extract(l.details, '$.raw_item_id'))
+               WHERE l.city = 'belgrade' AND l.task_type = 'material_lifecycle'
+                 AND l.status = 'blocked' AND json_extract(l.details, '$.reason') =
+                     'unsupported_repair'
+                 AND julianday(json_extract(l.details, '$.updated_at'))
+                     BETWEEN julianday(?) AND julianday(?)""", bounds,
+        ).fetchone()
         held = db.execute(
             """SELECT lifecycle.status, json_extract(lifecycle.details, '$.reason'),
                       post.telegram_message_id
@@ -329,6 +344,9 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                       for (status, reason), count in decision_counts.most_common(20)],
         # Current states of today's editorial runs, not a count of sends or approvals.
         "owner_review_flow": owner_flow,
+        "unsupported_repair_closures": {
+            "total": repair_closures[0], "now_source_changed": repair_closures[1],
+        },
         "blocked_after_human_review": [
             {"reason": reason, "previous_reason": prior, "has_post": post, "count": count}
             for (reason, prior, post), count in sorted(manual_blocks.items())

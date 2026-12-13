@@ -315,6 +315,8 @@ def _validated_pending_package(
     run = session.get(EditorialRun, raw_item_id, populate_existing=True)
     if run is None or run.delivery_status != "pending" or "_package" not in run.outcome:
         raise DeliveryBlockedError("pending reviewed package is required")
+    if run.outcome.get("reason") == "source_changed_requires_review":
+        raise DeliveryBlockedError("changed source requires a new editorial review")
     if run.staging_message_id is not None:
         raise DeliveryBlockedError("staging receipt requires reconciliation")
     post = session.get(Post, run.post_id, populate_existing=True) if run.post_id else None

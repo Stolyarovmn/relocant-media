@@ -890,6 +890,30 @@ async def test_recovers_only_exact_unsent_precision_block(
 
 
 @pytest.mark.asyncio
+async def test_old_owner_approval_cannot_override_a_source_change(engine):
+    raw_id = _manual_draft(engine, "policy_requires_human_review")
+    assert prepare_owner_decision_holds(engine, ReviewProvider(), _live, now=NOW)["prepared"] == 1
+    with Session(engine) as session:
+        review = _owner_review_row(session, raw_id)
+        review.status = "approved"
+        run = session.get(EditorialRun, raw_id)
+        package = _stored_package(run)
+        item = session.get(RawItem, raw_id)
+        changed = CollectedItem(item.source_id, item.external_id, item.url, item.title,
+                                item.body + " changed", item.published_at)
+        assert capture_collected_batch(session, [changed]) == (0, 1)
+        session.commit()
+        assert run.outcome["reason"] == "source_changed_requires_review"
+        publisher = Publisher()
+        with pytest.raises(DeliveryBlockedError, match="changed source"):
+            await deliver_owner_approved(
+                session, review, publisher, live_documents=_live(package),
+                target_channel_id=APPROVED_CHANNEL_ID, enabled=True,
+            )
+        assert not publisher.calls
+
+
+@pytest.mark.asyncio
 async def test_owner_approval_of_low_risk_hold_still_runs_every_delivery_check(engine):
     raw_id = _undecided_event_hold(engine)
     assert prepare_owner_decision_holds(engine, ReviewProvider(), _live, now=NOW)["prepared"] == 1
