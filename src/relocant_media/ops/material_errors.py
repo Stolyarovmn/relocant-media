@@ -159,7 +159,22 @@ def resolved_by_reserve(hosted: dict[str, Any], raw_id: int, calls: list[Any]) -
             return False
         if row["raw_item_id"] == raw_id:
             matches.append((row["status"], row.get("lifecycle_state"), row.get("lifecycle_reason")))
-    return len(matches) == 1 and matches[0] in (
+    if len(matches) != 1:
+        return False
+    if matches[0] == ("skipped", "blocked", "separate_publication_approval_required"):
+        # При отказе на оценке темы запрет категории фиксируется раньше общей
+        # причины отказа. Только однозначная связь единственного вызова резерва
+        # с этой карточкой позволяет продолжить обработку остальных материалов.
+        if (len(materials) != 1 or count != 1
+                or materials[0].get("reason") != "ranking_rejected"):
+            return False
+        failure = next((call for call in calls if call.get("provider") == "gemini"
+                        and call.get("error_phase") == "http_error_5xx"), None)
+        return bool(failure and failure.get("task") == "rank" and any(
+            call.get("provider") == "openai" and call.get("status") == "completed"
+            and not call.get("error_phase") and _later_same_task(failure, call) for call in calls
+        ))
+    return matches[0] in (
         ("human_review", "blocked", "separate_publication_approval_required"),
         ("human_review", "waiting", "waiting_for_owner_approval"),
         ("ready", "ready", "reviewed_ready"),
