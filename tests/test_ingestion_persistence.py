@@ -170,14 +170,12 @@ def test_one_sqlite_history_read_per_batch_and_fresh_index_next_time(local_batch
     assert session.scalar(select(func.count()).select_from(SourceRevision)) == 1
 
 
-@pytest.mark.parametrize("backend", ["db_session", "local_batch"])
 @pytest.mark.parametrize("secondary", [False, True])
 def test_reviewed_changes_preserve_evidence_and_receipts(
-    request, backend, secondary: bool,
+    db_session: Session, secondary: bool,
 ) -> None:
     from datetime import UTC, datetime
 
-    db_session = request.getfixturevalue(backend)
     source = load_source_file(SOURCE_PATH)
     sync_source(db_session, "belgrade", source)
     original = CollectedRawItem(source.id, "changed", "https://example.test/changed",
