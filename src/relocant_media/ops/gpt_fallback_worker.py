@@ -392,18 +392,22 @@ def _ensure_fallback_lease(
 
 def _fail_claimed_fallback(
     engine: Engine, raw_id: int, lease: str | None, error: Exception, *, now: datetime,
-) -> None:
+) -> str | None:
     from relocant_media.services.material_lifecycle import after_error, lifecycle_state
 
     if lease is None:
-        return
+        return None
     with Session(engine) as session:
         lock_editorial_city(session, "belgrade")
+        closed = None
         if _owns_fallback_lease(session, raw_id, lease):
             lifecycle_state(session, raw_id, now=now)
         if _owns_fallback_lease(session, raw_id, lease):
-            after_error(session, raw_id, type(error).__name__, now=now, channel="fallback")
+            record = after_error(session, raw_id, type(error).__name__, now=now, channel="fallback")
+            if record.details.get("state") == "blocked":
+                closed = str(record.details["reason"])
         session.commit()
+        return closed
 
 
 def _obsolete_response(

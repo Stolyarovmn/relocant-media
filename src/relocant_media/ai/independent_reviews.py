@@ -19,6 +19,7 @@ from relocant_media.ai.channel_style import (
     writing_context,
     writing_instruction,
 )
+from relocant_media.ai.diagnostics import ReviewEvidenceChanged
 from relocant_media.ai.draft_coverage import (
     FACTS_COVERAGE_INSTRUCTION,
     DraftFactsCheck,
@@ -153,7 +154,7 @@ def require_unchanged_review_sources(
     if sorted((_evidence(d) for d in actual), key=lambda d: str(d["source_id"])) != sorted(
         (_evidence(d) for d in expected), key=lambda d: str(d["source_id"]),
     ):
-        raise ValueError("live evidence changed since package preparation")
+        raise ReviewEvidenceChanged("live evidence changed since package preparation")
 
 
 def review_context_profile(

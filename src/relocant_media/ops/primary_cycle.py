@@ -11,16 +11,15 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from pydantic import ValidationError
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.batch_preselection import provider_handoff
 from relocant_media.ai.jev import jev_enabled, rank_shadow
-from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.domain.freshness import GUIDE_SOURCE_TYPE
 from relocant_media.ops.candidates_cli import aware_datetime, select_candidates
+from relocant_media.ops.material_errors import isolated_material_error, material_failure
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
 from relocant_media.storage.models import EditorialRun, RawItem, Source, SourceRevision
@@ -72,23 +71,6 @@ def begin_window(
     session.add(run)
     session.commit()
     return run
-
-
-def isolated_format_error(report: dict[str, Any]) -> int | None:
-    """Только одна локальная ошибка разбора при завершённой обработке других тем."""
-    errors = report.get("processing_errors")
-    processed = report.get("processed_raw_item_ids")
-    if (not isinstance(errors, list) or len(errors) != 1 or not isinstance(errors[0], dict)
-            or not isinstance(processed, list) or not processed
-            or not all(type(i) is int and i > 0 for i in processed)):
-        return None
-    error = errors[0]
-    raw_id = error.get("raw_item_id")
-    if (error.get("error_type") == "StructuredOutputError"
-            and error.get("scope") == "material_format"
-            and type(raw_id) is int and raw_id > 0 and raw_id not in processed):
-        return raw_id
-    return None
 
 
 def run_cycle(
@@ -167,8 +149,9 @@ def run_cycle(
                         SchedulerRun.task_key == f"editorial-primary:{city}",
                         SchedulerRun.id < run_id,
                     ).order_by(SchedulerRun.id.desc()).limit(1))
-                if previous and (failed := isolated_format_error(previous)) is not None:
+                if previous and (failed := isolated_material_error(previous)) is not None:
                     isolated.add(failed)
+                    heartbeat["queue_isolated_raw_item_id"] = failed
             else:
                 heartbeat["collection_failures"] = collection["failures"]
             if collection_seconds := collection.get("collection_seconds"):
@@ -330,22 +313,9 @@ def run_cycle(
                 except Exception as error:
                     if not continue_on_error:
                         raise
-                    frame = error.__traceback__
-                    while frame is not None and frame.tb_next is not None:
-                        frame = frame.tb_next
                     with Session(engine) as session:
                         failed_id = source_replacement_target(session, raw_id) or raw_id
-                    # Незавершённый вызов модели тоже даёт StructuredOutputError,
-                    # но без локальной ошибки проверки схемы ответа.
-                    local_format = (
-                        type(error) is StructuredOutputError
-                        and isinstance(error.__cause__, (ValidationError, json.JSONDecodeError))
-                    )
-                    processing_errors.append({"raw_item_id": failed_id,
-                        **({"scope": "material_format"} if local_format else {}),
-                        "error_type": type(error).__name__,
-                        "error_site": (f"{Path(frame.tb_frame.f_code.co_filename).name}:"
-                                       f"{frame.tb_lineno}" if frame is not None else "unknown")})
+                    processing_errors.append({"raw_item_id": failed_id, **material_failure(error)})
                     continue
                 if result.get("status") == "quota_deferred":
                     quota_deferred.add(raw_id)

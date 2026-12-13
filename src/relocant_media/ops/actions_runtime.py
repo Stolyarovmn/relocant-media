@@ -59,8 +59,12 @@ from relocant_media.ops.map_republication import Request as MapRepublicationRequ
 from relocant_media.ops.map_republication import apply as apply_map_republication
 from relocant_media.ops.map_republication import resolve_previous as resolve_map_republication
 from relocant_media.ops.map_republication import review_request as map_review_request
+from relocant_media.ops.material_errors import (
+    isolated_material_error,
+    local_validation_failure,
+    recovered_response,
+)
 from relocant_media.ops.newsroom_merge import merge
-from relocant_media.ops.primary_cycle import isolated_format_error
 from relocant_media.ops.serverless_snapshot import open_draft_routes
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.ops.sqlite_restore import restore
@@ -856,7 +860,8 @@ def _report_hosted_gpt(run_dir: Path) -> None:
                 or row.get("status") not in statuses):
             continue
         entry = {"raw_item_id": row["raw_item_id"], "status": row["status"]}
-        for field in ("reason", "error_type", "error_stage", "lifecycle_state", "lifecycle_reason"):
+        for field in ("reason", "error_type", "error_stage", "lifecycle_state", "lifecycle_reason",
+                      "error_site", "failure_step", "scope"):
             token = row.get(field)
             if isinstance(token, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,90}", token):
                 entry[field] = token
@@ -1028,7 +1033,13 @@ def queue_pass_due(state: dict[str, Any], now: datetime) -> bool:
             and timedelta(minutes=10) <= now - full < timedelta(minutes=20))
 
 
-def _queue_decision(directory: Path) -> tuple[bool, str]:
+def _failed_calls(calls: object) -> bool:
+    return (not isinstance(calls, list) or len(calls) >= 200
+            or any(not isinstance(call, dict) or call.get("status") != "completed"
+                   or call.get("error_phase") for call in calls))
+
+
+def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple[bool, str]:
     """Причина для журнала не содержит идентификаторов и данных материалов."""
     try:
         report = json.loads((directory / "server-report.json").read_text(encoding="utf-8"))
@@ -1048,23 +1059,50 @@ def _queue_decision(directory: Path) -> tuple[bool, str]:
         None, "not_configured", "processed", "no_valid_candidates", "no_pending_candidates",
     ):
         return False, "fallback_unavailable"
+    failed_id = isolated_material_error(report)
+    if report.get("processing_errors") != [] and failed_id is None:
+        return False, "processing_error"
+    primary = report["processing_errors"][0] if failed_id else {}
+    if primary.get("scope") == "gemini_response":
+        if not recovered_response(primary, calls):
+            return False, "model_or_observation_failure"
+    elif calls is not None and _failed_calls(calls):
+        return False, "model_or_observation_failure"
     materials = hosted.get("materials", [])
-    if not isinstance(materials, list) or any(
-        not isinstance(row, dict) or row.get("status") == "failed" for row in materials
-    ):
+    if not isinstance(materials, list) or any(not isinstance(row, dict) for row in materials):
         return False, "fallback_error"
+    failures = [row for row in materials if row.get("status") == "failed"]
+    if failures:
+        failed = failures[0]
+        # The lease must have been closed by this very attempt, before any delivery.
+        reserve_id = failed.get("raw_item_id")
+        if (len(failures) != 1 or hosted.get("status") != "processed"
+                or type(reserve_id) is not int or reserve_id <= 0
+                or (failed_id is not None and reserve_id != failed_id)
+                or failed.get("failure_step") != "prepare" or not local_validation_failure(failed)
+                or failed.get("lifecycle_state") != "blocked"
+                or failed.get("lifecycle_reason") != "fallback_attempt_failed"):
+            return False, "fallback_error"
+        if failed_id is None:
+            # A request left by an earlier cycle can fail without a new primary error.
+            # Its closed lifecycle already prevents it from re-entering either queue.
+            processed = report.get("processed_raw_item_ids")
+            if (not isinstance(processed, list) or not processed or reserve_id in processed
+                    or not all(type(i) is int and i > 0 for i in processed)):
+                return False, "fallback_error"
+            failed_id = reserve_id
     remaining = report.get("remaining_eligible_count")
     deferred = report.get("gpt_deferred_count")
     if type(remaining) is not int or type(deferred) is not int or min(remaining, deferred) < 0:
         return False, "invalid_counts"
     available = remaining - deferred
     reason = "backlog"
-    if report.get("processing_errors") != []:
-        if isolated_format_error(report) is None:
-            return False, "processing_error"
-        if report["processing_errors"][0].get("excluded_from_queue") is not True:
+    if failed_id is not None:
+        if primary.get("excluded_from_queue") is not True:
             available -= 1
-        reason = "isolated_format_error"
+        reason = ("isolated_fallback_error" if failures else
+                  "isolated_format_error" if primary["scope"] == "material_format"
+                  else "isolated_material_error")
     if available < 5:
         return False, "insufficient_backlog"
     return True, reason
@@ -1483,17 +1521,16 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     quota_observation = private_quota_observation(run_dir)
     queue_reason = "cycle_unavailable"
     calls = last_cycle.get("ai_calls") if isinstance(last_cycle, dict) else None
-    model_failure = (observation_failed or not isinstance(calls, list)
-                     or any(not isinstance(call, dict) or call.get("status") == "failed"
-                            or call.get("error_phase") for call in calls))
+    model_failure = observation_failed or _failed_calls(calls)
     if mode == "editorial":
         ready["queue_pass_pending"] = False
         if queue_only:
             queue_reason = "queue_pass_complete"
-        elif quota_observation is not None or model_failure:
+        elif (quota_observation is not None or observation_failed or observed_run is None
+              or not isinstance(calls, list)):
             queue_reason = "model_or_observation_failure"
         elif code == 0:
-            ready["queue_pass_pending"], queue_reason = _queue_decision(run_dir)
+            ready["queue_pass_pending"], queue_reason = _queue_decision(run_dir, calls=calls)
     elif mode == "intake":
         ready["last_intake_ok_at"] = ready["finished_at"] if code == 0 else None
         if quota_observation is not None or (observed_run is not None and model_failure):

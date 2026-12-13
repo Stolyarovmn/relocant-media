@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from relocant_media.ai.diagnostics import AI_PHASES
 from relocant_media.domain.audience import local_road_closure, local_utility_notice
 from relocant_media.domain.event_map_policy import event_map_review_reason
 from relocant_media.domain.flight_notices import city_carriers
@@ -443,7 +444,12 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                 **({"queue_freshness_discarded": freshness_counts} if freshness_counts else {}),
                 "materials": materials, "errors": [
                     {"raw_item_id": error["raw_item_id"], "type": _token(error.get("error_type")),
-                     "site": _token(error.get("error_site"))}
+                     "site": _token(error.get("error_site")),
+                     **({"phase": error["error_phase"]}
+                        if _token(error.get("error_phase")) in AI_PHASES else {}),
+                     **({"scope": error["scope"]} if error.get("scope") in (
+                         "material_format", "evidence_changed", "gemini_response",
+                     ) else {})}
                     for error in details.get("processing_errors", [])[:5]
                 ]}
 

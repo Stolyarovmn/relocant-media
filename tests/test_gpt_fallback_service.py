@@ -216,6 +216,51 @@ def test_hosted_fallback_uses_reserved_attempt_and_keeps_saved_decision(fallback
     assert calls == [raw_id]
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_hosted_failure_is_scoped_only_for_live_evidence_changes(fallback_session, changed):
+    from relocant_media.ai.independent_reviews import require_unchanged_review_sources
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+
+    session, raw, run = fallback_session
+
+    def prepare(raw_id):
+        if changed:
+            require_unchanged_review_sources((_document(),), ())
+        raise ValueError("PRIVATE evidence text")
+
+    result = run_hosted_fallback(
+        session.get_bind(), run.id, prepare=prepare, check_access=lambda: None,
+        can_start=lambda: True, clock=lambda: NOW,
+    )
+    [row] = result["materials"]
+    assert row["raw_item_id"] == raw.id and row["status"] == "failed"
+    assert row["failure_step"] == "prepare"
+    assert row["lifecycle_state"] == "blocked"
+    assert row["lifecycle_reason"] == "fallback_attempt_failed"
+    assert "PRIVATE" not in json.dumps(result)
+    if changed:
+        assert row["scope"] == "evidence_changed"
+        assert row["error_site"].startswith("independent_reviews.py:")
+    else:
+        assert "scope" not in row and row["error_type"] == "ValueError"
+    session.expire_all()
+    assert lifecycle_state(session, raw.id, now=NOW)["state"] == "blocked"
+    assert session.get(EditorialRun, raw.id) is None
+
+
+def test_hosted_queue_pass_does_not_reclaim_isolated_item(fallback_session):
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+
+    session, raw, run = fallback_session
+    result = run_hosted_fallback(
+        session.get_bind(), run.id, prepare=lambda _: pytest.fail("unexpected retry"),
+        check_access=lambda: pytest.fail("unexpected provider call"),
+        can_start=lambda: True, clock=lambda: NOW, skip_raw_id=raw.id,
+    )
+    assert result == {"status": "no_valid_candidates", "materials": []}
+    assert lifecycle_state(session, raw.id, now=NOW)["fallback_attempts"] == 0
+
+
 def test_hosted_gpt_reports_call_budget_before_claiming(fallback_session, tmp_path, monkeypatch):
     from functools import partial
 

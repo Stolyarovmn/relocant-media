@@ -23,6 +23,8 @@ class GeminiCallTimeout(TimeoutError):
 
 class GeminiWorkerError(RuntimeError):
     phase = "unknown"
+    invalid_response = False
+    call_started_at: str | None = None
     quota: dict[str, Any] = {}
 
 
@@ -91,6 +93,9 @@ class IsolatedGeminiProvider:
             worker_error = GeminiWorkerError(
                 f"Gemini worker did not return structured text{suffix}")
             worker_error.phase = _last_phase(result.stderr)
+            worker_error.invalid_response = (
+                kind == "StructuredOutputError" and worker_error.phase == "http_body_received"
+            )
             worker_error.quota = (safe_quota(response.get("quota"))
                                   if isinstance(response, dict) else {})
             if worker_error.phase == "http_error_429" and worker_error.quota.get("retry_seconds"):
