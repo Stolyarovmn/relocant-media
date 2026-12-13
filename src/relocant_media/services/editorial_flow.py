@@ -194,7 +194,7 @@ class _DeliveryTimes:
         )
 
 
-def _late_freshness_triage(outcome: dict[str, Any], closed_at: datetime) -> bool:
+def late_freshness_triage(outcome: dict[str, Any], closed_at: datetime) -> bool:
     """Служебная проверка после закрытия не отменяет истечение без попытки."""
     checked = outcome.get("checked_at")
     reason = outcome.get("reason")
@@ -260,7 +260,7 @@ def editorial_flow(
         )
         if closed_at is None or raw.id in counted or raw.ingested_at >= closed_at:
             continue
-        if outcome is not None and not _late_freshness_triage(outcome, closed_at):
+        if outcome is not None and not late_freshness_triage(outcome, closed_at):
             continue
         try:
             arrival = evidence_freshness(

@@ -24,6 +24,7 @@ from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof,
 from relocant_media.ops.collection_timing import COLLECTION_GROUPS
 from relocant_media.ops.material_errors import lifecycle_at_error
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
+from relocant_media.services.editorial_flow import late_freshness_triage
 
 _TOKEN = re.compile(r"[a-zA-Z0-9_.:-]{1,80}")
 _PRIMARY_STAGES = ("collection", "candidate_selection", "batch_preselection", "material_review",
@@ -145,9 +146,12 @@ def _daily_queue_flow(db: sqlite3.Connection, bounds: tuple[str, str]) -> dict[s
              AND item.type = 'integer' AND item.value > 0""", bounds,
     ).fetchone()
     # Exclude intake-time rejects, linked aliases and anything already reviewed.
-    deadline, stale = db.execute(
+    rows = db.execute(
         """WITH expired AS (
-             SELECT json_extract(l.details, '$.reason') AS reason
+             SELECT json_extract(l.details, '$.reason') AS reason,
+                    json_extract(l.details, '$.updated_at') AS closed_at,
+                    COALESCE(json_extract(l.details, '$.replacement_raw_item_id'),
+                             json_extract(l.details, '$.raw_item_id')) AS raw_id
              FROM scheduler_run l
              WHERE l.task_type = 'material_lifecycle' AND l.city = 'belgrade'
                AND l.status = 'blocked'
@@ -160,17 +164,31 @@ def _daily_queue_flow(db: sqlite3.Connection, bounds: tuple[str, str]) -> dict[s
                AND json_extract(l.details, '$.audit_attempts') = 0
                AND json_extract(l.details, '$.delivery_attempts') = 0
                AND json_extract(l.details, '$.lifecycle_root_raw_id') IS NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM editorial_run e WHERE e.raw_item_id = COALESCE(
-                       json_extract(l.details, '$.replacement_raw_item_id'),
-                       json_extract(l.details, '$.raw_item_id')))
            )
-           SELECT COUNT(CASE WHEN reason = 'material_deadline_exceeded' THEN 1 END),
-                  COUNT(CASE WHEN reason IN ('publication_outside_news_window',
-                      'publication_older_than_seven_days', 'event_expired',
-                      'disruption_already_resolved', 'guide_verification_expired') THEN 1 END)
-           FROM expired""", bounds,
-    ).fetchone()
+           SELECT x.reason, x.closed_at, e.raw_item_id, e.outcome
+           FROM expired x LEFT JOIN editorial_run e ON e.raw_item_id = x.raw_id
+           WHERE x.reason IN ('material_deadline_exceeded', 'publication_outside_news_window',
+                              'publication_older_than_seven_days', 'event_expired',
+                              'disruption_already_resolved', 'guide_verification_expired')
+             AND (e.raw_item_id IS NULL OR (
+                  e.post_id IS NULL AND e.staging_message_id IS NULL
+                  AND e.delivery_status = 'pending'
+                  AND json_extract(e.outcome, '$.triage_version') = 'freshness-v1'))""", bounds,
+    )
+    deadline = stale = 0
+    for reason, closed_at, reviewed_id, outcome in rows:
+        if reviewed_id is not None:
+            # Accept only the same zero-call, post-closure marker as the public panel.
+            try:
+                stamp = datetime.fromisoformat(closed_at)
+            except (TypeError, ValueError):
+                continue
+            if stamp.tzinfo is None or not late_freshness_triage(json.loads(outcome), stamp):
+                continue
+        if reason == "material_deadline_exceeded":
+            deadline += 1
+        else:
+            stale += 1
     return {"raw_ingested": ingested, "primary_processed": processed,
             "primary_processed_distinct": distinct, "deadline_before_first_attempt": deadline,
             "stale_before_first_attempt": stale}
