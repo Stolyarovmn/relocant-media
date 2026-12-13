@@ -93,6 +93,7 @@ def eligible_reader_category_hold(
             or run.delivery_status != "pending" or run.staging_message_id is not None
             or run.outcome.get("reason") != "package_requires_review"
             or run.outcome.get("status") != "human_review"
+            or "_owner_reason" in run.outcome
             or "_autonomous_assessment" in run.outcome
             or any(key in run.outcome for key in ("_rich_delivery", "_media_delivery"))):
         return False

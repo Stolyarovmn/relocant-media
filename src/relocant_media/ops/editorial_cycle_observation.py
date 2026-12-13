@@ -17,6 +17,7 @@ from relocant_media.domain.audience import local_road_closure, local_utility_not
 from relocant_media.domain.event_map_policy import event_map_review_reason
 from relocant_media.domain.flight_notices import city_carriers
 from relocant_media.domain.map_links import is_map_event_url
+from relocant_media.domain.policy import OWNER_DECISION_REASONS
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START, QUIET_ZONE
 from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
 from relocant_media.ops.collection_timing import COLLECTION_GROUPS
@@ -189,16 +190,47 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                       editorial_run.delivery_status, editorial_run.post_id IS NOT NULL,
                       json_extract(editorial_run.outcome, '$._lifecycle_block.previous_status'),
                       json_extract(editorial_run.outcome, '$._lifecycle_block.previous_reason'),
+                      json_type(editorial_run.outcome, '$._package') IS 'object',
+                      CASE WHEN editorial_run.delivery_status = 'pending'
+                                AND json_extract(editorial_run.outcome, '$.status') = 'human_review'
+                                AND length(json_extract(
+                                    editorial_run.outcome, '$._package_sha256')) = 64
+                      THEN EXISTS (
+                        SELECT 1 FROM submission AS review
+                        WHERE review.kind = 'owner_editorial_review' AND review.status = 'pending'
+                          AND json_extract(review.payload, '$.raw_item_id') =
+                              editorial_run.raw_item_id
+                          AND json_extract(review.payload, '$.package_sha256') =
+                              json_extract(editorial_run.outcome, '$._package_sha256')
+                      ) ELSE 0 END,
                       COUNT(*)
                FROM editorial_run JOIN raw_item ON raw_item.id = editorial_run.raw_item_id
                JOIN source ON source.id = raw_item.source_id
                WHERE source.city = 'belgrade'
                  AND julianday(editorial_run.created_at) >= julianday(?)
                  AND julianday(editorial_run.created_at) <= julianday(?)
-               GROUP BY 1, 2, 3, 4, 5, 6""", bounds,
+               GROUP BY 1, 2, 3, 4, 5, 6, 7, 8""", bounds,
         ).fetchall()
         decision_counts: Counter[tuple[str | None, str | None]] = Counter()
-        for status, reason, delivery, has_post, before_status, before_reason, count in decisions:
+        manual_blocks: Counter[tuple[str, str, bool]] = Counter()
+        owner_flow = {"without_package": 0, "package_without_pending_review": 0,
+                      "pending_exact_version": 0}
+        for (status, reason, delivery, has_post, before_status, before_reason,
+             has_package, pending, count) in decisions:
+            if status == "blocked" and before_status == "human_review":
+                cause = reason if reason in {
+                    "lifecycle_unsupported_repair", "lifecycle_attempt_budget_exhausted",
+                    "lifecycle_separate_publication_approval_required",
+                    "lifecycle_material_deadline_exceeded",
+                    "lifecycle_owner_review_draft_unavailable",
+                } else "other"
+                prior = before_reason if before_reason in OWNER_DECISION_REASONS else "other"
+                manual_blocks[cause, prior, bool(has_post)] += count
+            if (status == "human_review" and delivery == "pending" and has_post
+                    and reason in OWNER_DECISION_REASONS):
+                stage = ("without_package" if not has_package else
+                         "pending_exact_version" if pending else "package_without_pending_review")
+                owner_flow[stage] += count
             decision = _reported_decision(
                 status, reason, delivery, bool(has_post), before_status, before_reason,
             )
@@ -295,6 +327,12 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         },
         "decisions": [{"status": status, "reason": reason, "count": count}
                       for (status, reason), count in decision_counts.most_common(20)],
+        # Current states of today's editorial runs, not a count of sends or approvals.
+        "owner_review_flow": owner_flow,
+        "blocked_after_human_review": [
+            {"reason": reason, "previous_reason": prior, "has_post": post, "count": count}
+            for (reason, prior, post), count in sorted(manual_blocks.items())
+        ],
         "latest_cycle_status": _token(cycle[0]) if cycle else None,
         "gpt_deferred_count": details.get("gpt_deferred_count", 0),
         "remaining_count": details.get("remaining_count"),

@@ -27,6 +27,14 @@ from relocant_media.services.editorial import (
     _candidate,
     _snapshot_member,
 )
+from relocant_media.services.material_lifecycle import (
+    MATERIAL_TTL,
+    adopt_fallback_request,
+    before_attempt,
+    before_delivery_attempt,
+    lifecycle_state,
+    sweep_materials,
+)
 from relocant_media.services.owner_review import (
     OWNER_REVIEW_KIND,
     deliver_owner_approved,
@@ -42,6 +50,7 @@ from relocant_media.services.owner_review_prepare import (
     prepare_owner_decision_holds,
 )
 from relocant_media.services.package_import import import_package
+from relocant_media.services.policy_reassessment import eligible_policy_reassessment
 from relocant_media.sources.registry import load_source_file
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source, Submission
 from relocant_media.storage.sqlite_schema import initialize_sqlite
@@ -341,6 +350,164 @@ def _undecided_event_hold(
             run.outcome = {**run.outcome, "reason": reason}
             session.commit()
         return raw_id
+
+
+def _manual_draft(engine, reason, ownership="official"):
+    with Session(engine) as session:
+        service, _, raw_id = prepare_service(session, category="city")
+        item = session.get(RawItem, raw_id)
+        item.published_at = NOW
+        source = session.get(Source, item.source_id)
+        source.auto_publish = True
+        source.ownership = ownership
+        sensitive = reason == "sensitive_topic_requires_human_review"
+        if sensitive:
+            item.title = "Servisna informacija za školu: dečak iz Zemuna"
+        session.commit()
+        run = service.prepare(raw_id)
+        if sensitive:
+            assert run.outcome["status"] == "human_review" and run.outcome["reason"] == reason
+        run.outcome = {**run.outcome, "status": "human_review", "reason": reason}
+        session.get(Post, run.post_id).status = "human_review"
+        session.commit()
+    return raw_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [
+    "policy_requires_human_review", "sensitive_topic_requires_human_review", "borderline_relevance",
+])
+async def test_manual_draft_survives_sweeps_and_needs_a_new_decision_after_revision(engine, reason):
+    raw_id = _manual_draft(engine, reason)
+    with Session(engine) as session:
+        first = lifecycle_state(session, raw_id, now=NOW)
+        assert first["next_action"] == "owner_prepare"
+        session.commit()
+    bot = ReviewBot()
+    opts = dict(owner_user_id=OWNER, owner_chat_id=OWNER_CHAT, enabled=True)
+    assert (await queue_owner_reviews(engine, bot, **opts))["queued"] == 0
+    provider = ReviewProvider()
+    assert prepare_owner_decision_holds(engine, provider, _live, now=NOW)["prepared"] == 1
+    assert provider.calls == ["independent_facts", "independent_utility"]
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=NOW)
+        assert state["next_action"] == "owner_approval"
+        assert not eligible_policy_reassessment(session, raw_id, now=NOW)
+        session.commit()
+    assert (await queue_owner_reviews(engine, bot, **opts))["queued"] == 1
+    later = NOW + timedelta(minutes=12)
+    with Session(engine) as session:
+        sweep = sweep_materials(session, city="belgrade", now=later)
+        assert raw_id in sweep.excluded_ids
+        assert not (sweep.due_ids or sweep.fallback_ids or sweep.rejection_audit_ids)
+        assert not before_attempt(session, raw_id, now=later)
+        assert not adopt_fallback_request(session, raw_id, now=later)
+        assert not before_delivery_attempt(session, raw_id, now=later)
+        assert not before_delivery_attempt(session, raw_id, now=later, channel="owner")
+        review = session.scalar(select(Submission).where(Submission.kind == OWNER_REVIEW_KIND))
+        assert review.status == "pending"
+        review.status = "revision_requested"
+        run = session.get(EditorialRun, raw_id)
+        current = _stored_package(run)
+        session.commit()
+        version = RussianDraft(title="Отключение воды на Звездаре",
+            body="Часть Звездары останется без воды с 08:00 до 18:00.", claim_ids=("c1",))
+        revised = revise_package(current, ReviewProvider(version), _live, "Сократи заголовок.")
+        replace_pending_package(session, review, revised)
+        assert run.outcome["_owner_reason"] == reason
+        assert run.outcome["status"] == session.get(Post, run.post_id).status == "human_review"
+        assert run.outcome["reason"] == "package_requires_review"
+        assert lifecycle_state(session, raw_id, now=later)["next_action"] == "owner_approval"
+        assert not before_delivery_attempt(session, raw_id, now=later)
+        assert not eligible_policy_reassessment(session, raw_id, now=later)
+        assert review.status == "superseded"
+    assert (await queue_owner_reviews(engine, bot, **opts))["queued"] == 1
+    assert (await queue_owner_reviews(engine, bot, **opts))["queued"] == 0
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=later)
+        assert state["deadline_at"] == first["deadline_at"]
+        assert state["fallback_attempts"] == state["attempts"] == 0
+        assert state["owner_prepare_attempts"] == 1
+        assert lifecycle_state(session, raw_id, now=NOW+MATERIAL_TTL)["state"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_official_manual_draft_with_independent_risk_still_needs_exact_approval(engine):
+    raw_id = _manual_draft(engine, "sensitive_topic_requires_human_review")
+    with Session(engine) as session:
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
+        session.commit()
+
+    class SensitiveProvider(ReviewProvider):
+        def generate_json(self, **kwargs):
+            output = super().generate_json(**kwargs)
+            if kwargs["task"] != "independent_facts":
+                return output
+            review = json.loads(output)
+            review["facts_check"].update(publication_scope="sensitive_substance",
+                                         scope_claim_ids=["c1"])
+            return json.dumps(review)
+
+    assert prepare_owner_decision_holds(engine, SensitiveProvider(), _live, now=NOW) == {
+        "prepared": 1, "blocked": 0,
+    }
+    with Session(engine) as session:
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_approval"
+        assert not before_delivery_attempt(session, raw_id, now=NOW)
+        assert not before_delivery_attempt(session, raw_id, now=NOW, channel="owner")
+        session.commit()
+    result = await queue_owner_reviews(
+        engine, ReviewBot(), owner_user_id=OWNER, owner_chat_id=OWNER_CHAT, enabled=True,
+    )
+    assert result["queued"] == 1
+    with Session(engine) as session:
+        review = session.scalar(select(Submission).where(Submission.kind == OWNER_REVIEW_KIND))
+        assert review.status == "pending"
+        review.status = "approved"
+        package_sha = review.payload["package_sha256"]
+        review.payload = {**review.payload, "package_sha256": "0"*64}
+        assert not before_delivery_attempt(session, raw_id, now=NOW, channel="owner")
+        review.payload = {**review.payload, "package_sha256": package_sha}
+        assert not before_delivery_attempt(session, raw_id, now=NOW)
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_delivery"
+
+
+def test_sensitive_draft_from_media_cannot_reach_owner_without_official_source(engine):
+    raw_id = _manual_draft(engine, "sensitive_topic_requires_human_review", ownership="media")
+    with Session(engine) as session:
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
+        session.commit()
+    provider = ReviewProvider()
+    assert prepare_owner_decision_holds(engine, provider, _live, now=NOW) == {
+        "prepared": 0, "blocked": 1,
+    }
+    assert provider.calls == []
+    with Session(engine) as session:
+        assert "_package" not in session.get(EditorialRun, raw_id).outcome
+        assert not before_delivery_attempt(session, raw_id, now=NOW)
+
+
+def test_manual_draft_failed_reviews_have_a_separate_bounded_budget(engine):
+    raw_id = _manual_draft(engine, "policy_requires_human_review")
+    with Session(engine) as session:
+        lifecycle_state(session, raw_id, now=NOW)
+        session.commit()
+
+    def unavailable(_):
+        raise TimeoutError("no live evidence")
+
+    for minutes, expected in [(0, 1), (5, 0), (30, 1), (70, 0)]:
+        result = prepare_owner_decision_holds(
+            engine, ReviewProvider(), unavailable, now=NOW + timedelta(minutes=minutes),
+        )
+        assert result == {"prepared": 0, "blocked": expected}
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=NOW + timedelta(hours=2))
+        assert state["next_action"] == "owner_prepare"
+        assert state["owner_prepare_attempts"] == 2
+        assert state["attempts"] == state["fallback_attempts"] == 0
+        assert "_package" not in session.get(EditorialRun, raw_id).outcome
+        assert session.scalar(select(func.count()).select_from(Submission)) == 0
 
 
 @pytest.mark.asyncio
