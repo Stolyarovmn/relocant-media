@@ -19,6 +19,10 @@ class OpenAIReserveError(RuntimeError):
     """Безопасная причина, пригодная для журнала Actions."""
 
 
+class OpenAICycleBudgetExceeded(OpenAIReserveError):
+    """The next request was stopped locally, before contacting the provider."""
+
+
 class OpenAIQuotaUnavailable(OpenAIReserveError):
     """Лимит провайдера приостановил автоматический резерв."""
 
@@ -48,8 +52,13 @@ class OpenAIResponsesProvider:
         self, method: str, path: str, *, payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         remaining = self._deadline - time.monotonic()
-        if self.unavailable or remaining < 1:
+        if self.unavailable:
             raise OpenAIReserveError("Срок или доступность резерва исчерпаны")
+        if remaining < 1:
+            self.stop_reason = "time_budget"
+            raise OpenAICycleBudgetExceeded(self.stop_reason)
+        if method == "POST":
+            self.calls += 1
         try:
             reply = self._client.request(
                 method, f"{API}/{path}", headers=self._headers, json=payload,
@@ -90,8 +99,11 @@ class OpenAIResponsesProvider:
 
     def generate_json(self, *, task: str, system_instruction: str, prompt: str,
                       response_schema: dict[str, Any]) -> str:
+        if self.unavailable:
+            raise OpenAIReserveError("Срок или доступность резерва исчерпаны")
         if self.calls >= MAX_CALLS:
-            raise OpenAIReserveError("Исчерпан бюджет вызовов GPT на цикл")
+            self.stop_reason = "call_budget"
+            raise OpenAICycleBudgetExceeded(self.stop_reason)
         if task == "rank":
             response_schema = _strict_ranking_schema(response_schema)
         payload = {
@@ -103,7 +115,6 @@ class OpenAIResponsesProvider:
         }
         if len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_INPUT_BYTES:
             raise OpenAIReserveError("Слишком большой вход GPT")
-        self.calls += 1
         result = self._request("POST", "responses", payload=payload)
         if result.get("status") != "completed" or not isinstance(result.get("output"), list):
             raise OpenAIReserveError("OpenAI не завершил структурированный ответ")

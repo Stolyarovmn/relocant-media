@@ -7,7 +7,11 @@ from typing import Any
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from relocant_media.ai.openai_responses import OpenAIQuotaUnavailable, OpenAIReserveError
+from relocant_media.ai.openai_responses import (
+    OpenAICycleBudgetExceeded,
+    OpenAIQuotaUnavailable,
+    OpenAIReserveError,
+)
 from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.ops.gpt_export_receipt import require_public_documents
 from relocant_media.ops.gpt_fallback_worker import (
@@ -23,7 +27,12 @@ from relocant_media.services.gpt_fallback import (
     build_request,
     validate_fallback_candidate,
 )
-from relocant_media.services.material_lifecycle import after_result, release_fallback_attempt
+from relocant_media.services.material_lifecycle import (
+    after_result,
+    lifecycle_state,
+    release_fallback_attempt,
+    response_deadline,
+)
 from relocant_media.storage.locks import lock_editorial_city
 
 MIN_REMAINING = timedelta(minutes=5)
@@ -31,6 +40,18 @@ MIN_REMAINING = timedelta(minutes=5)
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _budget_stop(
+    materials: list[dict[str, Any]], unstarted: list[dict[str, Any]], *,
+    resume_by: datetime | None = None,
+) -> dict[str, Any]:
+    deadlines = [datetime.fromisoformat(row["respond_by"]) for row in unstarted]
+    if resume_by is not None:
+        deadlines.append(resume_by)
+    return {"status": "budget_or_provider_unavailable", "materials": materials,
+            "not_started_count": len(unstarted),
+            **({"first_respond_by": min(deadlines).isoformat()} if deadlines else {})}
 
 
 def run_hosted_fallback(
@@ -55,6 +76,8 @@ def run_hosted_fallback(
         return {"status": "no_valid_candidates", "materials": []}
     try:
         check_access()
+    except OpenAICycleBudgetExceeded:
+        return _budget_stop([], candidates)
     except OpenAIQuotaUnavailable:
         return {"status": "provider_quota_exceeded", "materials": []}
     except OpenAIReserveError as error:
@@ -64,10 +87,7 @@ def run_hosted_fallback(
     for index, candidate in enumerate(candidates):
         now = clock()
         if not can_start():
-            return {"status": "budget_or_provider_unavailable", "materials": materials,
-                    "not_started_count": len(candidates) - index,
-                    "first_respond_by": min(datetime.fromisoformat(row["respond_by"])
-                                            for row in candidates[index:]).isoformat()}
+            return _budget_stop(materials, candidates[index:])
         if datetime.fromisoformat(candidate["respond_by"]) < now + MIN_REMAINING:
             continue
         raw_id = candidate["raw_item_id"]
@@ -98,6 +118,29 @@ def run_hosted_fallback(
                 session.commit()
             return {"status": "provider_quota_exceeded", "materials": materials}
         except Exception as error:
+            if stage == "prepare" and isinstance(error, OpenAICycleBudgetExceeded):
+                # No request was sent for this step. Only the current holder can
+                # release the attempt, and normal expiry/receipt checks still apply.
+                resume_by = None
+                with Session(engine) as session:
+                    lock_editorial_city(session, "belgrade")
+                    if _owns_fallback_lease(session, raw_id, lease):
+                        stopped = clock()
+                        release_fallback_attempt(session, raw_id, now=stopped, cycle_budget=True)
+                        state = lifecycle_state(session, raw_id, now=stopped)
+                        waiting = state["state"] in {"waiting", "waiting_fallback"}
+                        if waiting:
+                            resume_by = response_deadline(session, raw_id)
+                        materials.append({"raw_item_id": raw_id,
+                                          "status": "waiting" if waiting else "blocked",
+                                          "reason": "cycle_budget_exhausted",
+                                          "lifecycle_state": state["state"],
+                                          "lifecycle_reason": state["reason"]})
+                    else:
+                        materials.append({"raw_item_id": raw_id, "status": "failed",
+                                          "reason": "claim_lost"})
+                    session.commit()
+                return _budget_stop(materials, candidates[index+1:], resume_by=resume_by)
             closed = _fail_claimed_fallback(engine, raw_id, lease, error, now=clock())
             failed = {"raw_item_id": raw_id, "status": "failed", "failure_step": stage,
                       **material_failure(error)}

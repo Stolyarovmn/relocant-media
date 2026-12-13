@@ -1244,9 +1244,13 @@ def adopt_fallback_request(session: Session, raw_id: int, *, now: datetime) -> b
     if data.get("fallback_deadline_at"):
         deadline = min(deadline, _stamp(data["fallback_deadline_at"]))
     deferred = data.get("reason") == "primary_quota_cooldown"
+    primary_retry = (data.get("next_action") == "retry_prepare"
+                     and data.get("reason") == "processing_error"
+                     and 0 < data["attempts"] < _primary_attempt_limit(data))
     _set(record, now=now, state="waiting_fallback", action="fallback",
          reason="validated_existing_fallback_request", next_at=now,
          deferred_primary_at=data["next_attempt_at"] if deferred else None,
+         interrupted_retry_at=data["next_attempt_at"] if primary_retry else None,
          attempts=data["attempts"] if deferred else max(1, data["attempts"]),
          last_error_type="ValidatedFallbackRequest",
          fallback_deadline_at=deadline.isoformat())
@@ -1352,8 +1356,9 @@ def authorize_refreshed_evidence(session: Session, raw_id: int, *, now: datetime
     return True
 
 
-def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime) -> None:
-    """Вернуть занятую попытку при исчерпании квоты, сохранив сроки материала."""
+def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime,
+                             cycle_budget: bool = False) -> None:
+    """Вернуть попытку при исчерпании квоты или лимита цикла, сохранив исходные сроки."""
     now = _now(now)
     record = _refresh(session, raw_id, now)
     data = record.details
@@ -1371,8 +1376,19 @@ def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime) ->
              attempt_kind=None, attempt_deadline_at=None, fallback_reply_lease=None,
              fallback_attempts=data["fallback_attempts"] - 1, retry_authorized=False)
         return
+    # An early GPT claim must not strand an outstanding primary retry in a
+    # shorter reserve window. Only restore the retry that existed at claim time.
+    if (cycle_budget and data.get("interrupted_retry_at")
+            and 0 < data["attempts"] < _primary_attempt_limit(data)
+            and session.get(EditorialRun, raw_id) is None):
+        _set(record, now=now, state="waiting", action="retry_prepare", reason="processing_error",
+             next_at=max(now, _stamp(data["interrupted_retry_at"])), interrupted_retry_at=None,
+             attempt_kind=None, attempt_deadline_at=None, fallback_reply_lease=None,
+             fallback_attempts=data["fallback_attempts"] - 1, retry_authorized=False)
+        return
     _set(record, now=now, state="waiting_fallback", action="fallback",
-         reason="fallback_provider_quota_exceeded", next_at=now,
+         reason=("fallback_cycle_budget_exhausted" if cycle_budget else
+                 "fallback_provider_quota_exceeded"), next_at=now,
          attempt_kind=None, attempt_deadline_at=None, fallback_reply_lease=None,
          fallback_attempts=data["fallback_attempts"] - 1, retry_authorized=False)
 

@@ -344,6 +344,108 @@ def test_hosted_gpt_reports_call_budget_before_claiming(fallback_session, tmp_pa
     assert lifecycle_state(session, raw.id, now=NOW)["fallback_attempts"] == 0
 
 
+@pytest.mark.parametrize("primary_retry", [True, False])
+def test_cycle_call_cap_during_gpt_preparation_preserves_the_remaining_route(
+    fallback_session, primary_retry,
+):
+    from relocant_media.ai.openai_responses import MAX_CALLS, OpenAIResponsesProvider
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+    from relocant_media.services.material_lifecycle import FALLBACK_WAIT, RETRY_DELAY
+
+    session, raw, run = fallback_session
+    raw_id, cycle_id = raw.id, run.id
+    assert before_attempt(session, raw_id, now=NOW)
+    first = after_error(session, raw_id, "GeminiWorkerError", now=NOW)
+    current = NOW
+    if not primary_retry:
+        current += RETRY_DELAY
+        assert before_attempt(session, raw_id, now=current)
+        after_error(session, raw_id, "GeminiWorkerError", now=current)
+    original_deadline = first.details["deadline_at"]
+    session.commit()
+    calls = []
+
+    def handle(request):
+        calls.append(request.method)
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "{}"}]},
+        ]})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        reserve = OpenAIResponsesProvider(client, "test-key")
+        reserve.calls = MAX_CALLS - 6
+
+        def prepare(selected):
+            assert selected == raw_id
+            for _ in range(7):
+                reserve.generate_json(task="review", prompt="PRIVATE", system_instruction="",
+                                      response_schema={})
+            pytest.fail("Extra HTTP call after reaching the cap")
+
+        report = run_hosted_fallback(session.get_bind(), cycle_id, prepare=prepare,
+            check_access=lambda: None, can_start=reserve.can_start, clock=lambda: current)
+        assert reserve.stop_reason == "call_budget" and reserve.calls == MAX_CALLS
+    assert calls == ["POST"] * 6
+    assert report["status"] == "budget_or_provider_unavailable"
+    assert report["not_started_count"] == 0 and report["materials"][0]["status"] == "waiting"
+    assert report["materials"][0]["reason"] == "cycle_budget_exhausted"
+    assert datetime.fromisoformat(report["first_respond_by"]) == current + FALLBACK_WAIT
+    assert "PRIVATE" not in json.dumps(report)
+    session.expire_all()
+    state = lifecycle_state(session, raw_id, now=current)
+    assert state["deadline_at"] == original_deadline
+    assert state["fallback_attempts"] == 0 and state["fallback_reply_lease"] is None
+    assert session.get(EditorialRun, raw_id) is None
+    if primary_retry:
+        assert state["next_action"] == "retry_prepare" and state["attempts"] == 1
+        assert not before_attempt(session, raw_id, now=NOW)
+        assert before_attempt(session, raw_id, now=NOW+FALLBACK_WAIT+timedelta(minutes=1))
+    else:
+        assert state["state"] == "waiting_fallback" and state["attempts"] == 2
+        assert state["reason"] == "fallback_cycle_budget_exhausted"
+        assert gpt_fallback.build_request(session, now=current) is not None
+        closed = lifecycle_state(session, raw_id, now=current+FALLBACK_WAIT)
+        assert closed["reason"] == "fallback_deadline_exceeded"
+
+
+@pytest.mark.parametrize("reason", ["lost", "expired", "http_error"])
+def test_local_budget_release_requires_a_live_lease_and_no_provider_failure(
+    fallback_session, reason,
+):
+    from relocant_media.ai.openai_responses import OpenAICycleBudgetExceeded, OpenAIReserveError
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+    from relocant_media.services.material_lifecycle import ATTEMPT_LEASE, _read_record
+
+    session, raw, run = fallback_session
+    engine, raw_id, cycle_id = session.get_bind(), raw.id, run.id
+    current = NOW
+
+    def prepare(selected):
+        nonlocal current
+        if reason == "http_error":
+            raise OpenAIReserveError("OpenAI HTTP 503")
+        if reason == "lost":
+            with Session(engine) as other:
+                ledger = _read_record(other, selected)
+                ledger.details = {**ledger.details, "fallback_reply_lease": "another"}
+                other.commit()
+        else:
+            current += ATTEMPT_LEASE
+        raise OpenAICycleBudgetExceeded("time_budget")
+
+    report = run_hosted_fallback(engine, cycle_id, prepare=prepare, check_access=lambda: None,
+                                 can_start=lambda: True, clock=lambda: current)
+    session.expire_all()
+    state = lifecycle_state(session, raw_id, now=current)
+    assert state["fallback_attempts"] == 1
+    if reason == "lost":
+        assert state["state"] == "processing" and state["fallback_reply_lease"] == "another"
+        assert report["materials"][0]["reason"] == "claim_lost"
+    else:
+        assert state["state"] == "blocked" and state["reason"] == "fallback_attempt_failed"
+        assert report["materials"][0]["status"] != "waiting"
+
+
 def test_hosted_fallback_does_not_claim_candidate_if_provider_access_fails(fallback_session):
     from relocant_media.ai.openai_responses import OpenAIReserveError
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
