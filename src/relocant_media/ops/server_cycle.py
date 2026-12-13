@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.batch_preselection import preselect_candidates
 from relocant_media.ai.diagnostics import AI_PHASES
-from relocant_media.ai.gemini_process import IsolatedGeminiProvider
+from relocant_media.ai.gemini_process import GeminiWorkerError, IsolatedGeminiProvider
 from relocant_media.ai.model_roles import RoleRoutedProvider, cache_model_id, role_models
 from relocant_media.ai.models import (
     EditorialOutcome,
@@ -295,6 +295,8 @@ class ServerAI:
             return response
         except Exception as error:
             record.update(status="failed", error_type=type(error).__name__)
+            if type(error) is GeminiWorkerError and error.invalid_response:
+                error.call_started_at = record["occurred_at"]
             phase = getattr(error, "phase", None)
             if phase in AI_PHASES:
                 record["error_phase"] = phase
@@ -1658,7 +1660,9 @@ def _prepare_reviewed(
     return result
 
 
-def _process_hosted_gpt(engine: Engine, cycle_id: int, output: Path, key: str) -> dict[str, Any]:
+def _process_hosted_gpt(
+    engine: Engine, cycle_id: int, output: Path, key: str, *, skip_raw_id: int | None = None,
+) -> dict[str, Any]:
     from relocant_media.ai.openai_responses import MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
 
@@ -1672,6 +1676,7 @@ def _process_hosted_gpt(engine: Engine, cycle_id: int, output: Path, key: str) -
                 engine, raw_id, provider, output, public_only=True,
             ),
             check_access=reserve.check_access, can_start=reserve.can_start,
+            skip_raw_id=skip_raw_id,
         )
         if result["status"] == "budget_or_provider_unavailable":
             result["stop_reason"] = reserve.stop_reason
@@ -2153,6 +2158,7 @@ def main() -> None:
                 try:
                     hosted_report = _process_hosted_gpt(
                         engine, result["run_id"], args.output, hosted_key,
+                        skip_raw_id=result.get("queue_isolated_raw_item_id"),
                     )
                 except Exception as error:
                     hosted_report = {"status": "failed", "error_type": type(error).__name__}

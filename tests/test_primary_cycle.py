@@ -448,6 +448,37 @@ def test_only_the_next_queue_pass_skips_the_invalid_review(queue, tmp_path):
     assert full["processed_raw_item_ids"][0] == bad
 
 
+def test_changed_source_skips_primary_and_reserve_only_in_extra_pass(queue, tmp_path):
+    from relocant_media.ai.diagnostics import ReviewEvidenceChanged
+
+    engine, process = queue
+    attempted = []
+
+    def review(raw_id):
+        attempted.append(raw_id)
+        if len(attempted) == 1:
+            raise ReviewEvidenceChanged("PRIVATE original document")
+        return process(raw_id)
+
+    first = tmp_path / "full"
+    report = run_cycle(engine, city="belgrade", output=first, now=NOW,
+                       ingest=ingest_ok, process=review, continue_on_error=True)
+    bad = attempted[0]
+    assert report["processing_errors"][0]["scope"] == "evidence_changed"
+    assert "PRIVATE" not in json.dumps(report)
+    (first / "server-report.json").write_text(json.dumps(report))
+    assert _queue_decision(first) == (True, "isolated_material_error")
+    extra = run_cycle(engine, city="belgrade", output=tmp_path / "extra",
+                      now=NOW + timedelta(minutes=12), refresh_until=True, close_window=False,
+                      ingest=lambda: {"queue_only": True, "failures": 0}, process=process,
+                      lifecycle_due=lambda: ([bad], set()), priority_items=lambda: {bad},
+                      reassessment_ids=lambda: ([bad], [bad]))
+    assert extra["queue_isolated_raw_item_id"] == bad
+    assert len(extra["processed_raw_item_ids"]) == 5
+    assert set(extra["processed_raw_item_ids"]).isdisjoint(attempted)
+    assert not extra["window_complete"]
+
+
 def test_incomplete_provider_response_is_not_a_local_validation_error(queue, tmp_path):
     engine, process = queue
     attempted = []

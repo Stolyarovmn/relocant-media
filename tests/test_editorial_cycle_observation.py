@@ -297,7 +297,12 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
         db.execute("CREATE TABLE scheduler_run(id, task_key, status, details, started_at)")
         start = "2026-11-17T12:00:00Z"
         db.execute("INSERT INTO scheduler_run VALUES (1, 'editorial-primary:belgrade', ?, ?, ?)", (
-            "partial", json.dumps({"quota_deferred_count": 3, "quota_fallback_count": 2,
+            "partial", json.dumps({"processing_errors": [
+                {"raw_item_id": 7, "error_type": "GeminiWorkerError",
+                 "error_phase": "http_error_429", "scope": "PRIVATE", "message": "PRIVATE"},
+                {"raw_item_id": 8, "error_type": "ReviewEvidenceChanged",
+                 "error_phase": "PRIVATE", "scope": "evidence_changed"},
+            ], "quota_deferred_count": 3, "quota_fallback_count": 2,
             "quota_fallback_ids": [400, 401], "stage_seconds": {
                 "collection": 12.7, "material_review": 0, "candidate_selection": -2,
                 "batch_preselection": True, "remaining_scan": 100_000,
@@ -313,6 +318,12 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
     report = observe_cycle(snapshot, start)
     assert report["quota_deferred_count"] == 3 and report["quota_fallback_count"] == 2
     assert "quota_fallback_ids" not in report
+    assert report["errors"] == [
+        {"raw_item_id": 7, "type": "GeminiWorkerError", "site": None, "phase": "http_error_429"},
+        {"raw_item_id": 8, "type": "ReviewEvidenceChanged", "site": None,
+         "scope": "evidence_changed"},
+    ]
+    assert "PRIVATE" not in json.dumps(report)
     assert report["stage_seconds"] == {"collection": 12.7, "material_review": 0}
     assert report["collection_seconds"] == {
         "city_pages": 10.123, "sports": 0.723, "cited_tickets": 1.5, "persist_articles": 0.432,

@@ -17,6 +17,7 @@ from relocant_media.ops.gpt_fallback_worker import (
     _fail_claimed_fallback,
     _owns_fallback_lease,
 )
+from relocant_media.ops.material_errors import material_failure
 from relocant_media.services.gpt_fallback import (
     FallbackValidationError,
     build_request,
@@ -36,6 +37,7 @@ def run_hosted_fallback(
     engine: Engine, cycle_id: int, *,
     prepare: Callable[[int], dict[str, Any]], check_access: Callable[[], None],
     can_start: Callable[[], bool], clock: Callable[[], datetime] = _utc_now,
+    skip_raw_id: int | None = None,
 ) -> dict[str, Any]:
     """Использовать существующий лимит GPT и журнал, затем общую очередь доставки."""
     with Session(engine) as session:
@@ -48,6 +50,9 @@ def run_hosted_fallback(
         if request is None:
             return {"status": "no_pending_candidates", "materials": []}
         require_public_documents(request)
+    candidates = [row for row in request["candidates"] if row["raw_item_id"] != skip_raw_id]
+    if not candidates:
+        return {"status": "no_valid_candidates", "materials": []}
     try:
         check_access()
     except OpenAIQuotaUnavailable:
@@ -56,7 +61,6 @@ def run_hosted_fallback(
         return {"status": "provider_unavailable", "reason": str(error), "materials": []}
 
     materials: list[dict[str, Any]] = []
-    candidates = request["candidates"]
     for index, candidate in enumerate(candidates):
         now = clock()
         if not can_start():
@@ -75,12 +79,16 @@ def run_hosted_fallback(
                 continue
         if lease is None:
             continue
+        stage = "prepare"
         try:
             result = prepare(raw_id)
+            stage = "lease"
             with Session(engine) as session:
                 completed = clock()
                 _ensure_fallback_lease(session, raw_id, lease, now=completed)
+                stage = "lifecycle"
                 state = after_result(session, result["raw_item_id"], now=completed)
+                stage = "commit"
                 session.commit()
         except OpenAIQuotaUnavailable:
             with Session(engine) as session:
@@ -90,9 +98,11 @@ def run_hosted_fallback(
                 session.commit()
             return {"status": "provider_quota_exceeded", "materials": materials}
         except Exception as error:
-            _fail_claimed_fallback(engine, raw_id, lease, error, now=clock())
-            failed = {"raw_item_id": raw_id, "status": "failed",
-                      "error_type": type(error).__name__}
+            closed = _fail_claimed_fallback(engine, raw_id, lease, error, now=clock())
+            failed = {"raw_item_id": raw_id, "status": "failed", "failure_step": stage,
+                      **material_failure(error)}
+            if closed:
+                failed.update(lifecycle_state="blocked", lifecycle_reason=closed)
             if isinstance(error, StructuredOutputError) and error.stage:
                 failed["error_stage"] = error.stage
             materials.append(failed)
