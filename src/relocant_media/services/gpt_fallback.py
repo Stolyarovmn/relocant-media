@@ -165,6 +165,12 @@ def _failed_ids(run: SchedulerRun, now: datetime) -> list[int]:
             and raw_id not in result
         ):
             result.append(raw_id)
+    # Сначала сохраняем порядок уже открытого резерва и ошибок реальных попыток.
+    deferred = run.details.get("quota_fallback_ids")
+    if (isinstance(deferred, list) and len(deferred) <= MAX_CANDIDATES
+            and all(type(i) is int and i > 0 for i in deferred)
+            and len(set(deferred)) == len(deferred)):
+        result.extend(i for i in deferred if i not in result)
     return result
 
 

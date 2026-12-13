@@ -47,11 +47,13 @@ class _FreshRankProvider:
 
 class MaterialLifecycleRuntime:
     def __init__(self, engine: Engine, city: str, provider: StructuredAIProvider,
-                 now: datetime | None = None, *, fallback_enabled: bool = False):
+                 now: datetime | None = None, *, fallback_enabled: bool = False,
+                 cooldown_remaining: Callable[[str], float] | None = None):
         if now is not None and (now.tzinfo is None or now.utcoffset() is None):
             raise ValueError("Нужно время с часовым поясом")
         self.engine, self.city, self.provider, self.now = engine, city, provider, now
         self.fallback_enabled = fallback_enabled
+        self.cooldown_remaining = cooldown_remaining
 
     def _time(self) -> datetime:
         return self.now.astimezone(UTC) if self.now is not None else datetime.now(UTC)
@@ -211,11 +213,39 @@ class MaterialLifecycleRuntime:
             session.commit()
         return state.get("next_action") == "retry_prepare"
 
+    def _defer_quota(
+        self, session: Session, raw_id: int, state: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if self.cooldown_remaining is None or state.get("state") != "waiting":
+            return None
+        audit = state.get("next_action") == "audit_rejection"
+        delay = self.cooldown_remaining("audit_rejection" if audit else "rank")
+        if delay <= 0:
+            return None
+        run = session.get(EditorialRun, raw_id)
+        if audit and run and run.outcome.get("reason") == "event_already_reviewed":
+            return None  # Сверка дубликата не требует модели.
+        offer = False
+        if (self.fallback_enabled and run is None and not audit
+                and state.get("next_action") in {"prepare", "retry_prepare"}
+                and state["fallback_attempts"] == 0):
+            raw, source, _, _ = core._objects(session, raw_id)
+            offer = (source.ownership in {"official", "media"}
+                     and _registered_public(raw, source, _registry().get(source.id)))
+        if not core.defer_for_quota(session, raw_id, now=self._time(), seconds=delay,
+                                    offer_fallback=offer):
+            return None
+        return {"raw_item_id": raw_id, "status": "quota_deferred",
+                "reason": "primary_quota_cooldown", "offer_fallback": offer}
+
     def process(self, raw_id: int, delegate: Callable[[int], dict[str, Any]], *,
                 retry_refuted: bool = True) -> dict[str, Any]:
         with Session(self.engine) as session:
             state = self._state(session, raw_id)
+            deferred = self._defer_quota(session, raw_id, state)
             session.commit()
+        if deferred is not None:
+            return deferred
         if state.get("next_action") == "audit_rejection":
             try:
                 retry = self._audit(raw_id)

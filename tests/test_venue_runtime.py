@@ -118,6 +118,40 @@ async def test_expired_or_undated_venue_is_filtered_before_ai(runtime, body):
 
 
 @pytest.mark.asyncio
+async def test_media_collection_keeps_registry_order_and_isolates_errors(runtime, monkeypatch):
+    engine, venue, _, _, _ = runtime
+    media = {key: venue.model_copy(update={
+        "id": key, "source_type": "news_media", "ownership": "media",
+        "url": f"https://{key}.example/feed/",
+    }) for key in ("slow", "broken", "fast")}
+    build = server_cycle.build_collector
+    finished = []
+
+    class Feed:
+        def __init__(self, key):
+            self.key = key
+
+        async def collect(self):
+            if self.key == "slow":
+                await asyncio.sleep(0)
+            if self.key == "broken":
+                raise ValueError("Неверный ответ")
+            finished.append(self.key)
+            return [CollectedRawItem(self.key, self.key, f"https://{self.key}.example/article",
+                                     self.key, BODY, NOW)]
+
+    monkeypatch.setattr(server_cycle, "media_sources", lambda: media)
+    monkeypatch.setattr(server_cycle, "build_collector", lambda source, client:
+                        Feed(source.id) if source.id in media else build(source, client))
+    stats = await server_cycle.collect_sources(engine)
+    assert finished == ["fast", "slow"] and stats["failures"] >= 1
+    assert stats["media_items"] == 2 and stats["collection_seconds"]["persist_articles"] >= 0
+    with Session(engine) as session:
+        assert list(session.scalars(select(RawItem.source_id).where(
+            RawItem.source_id.in_(list(media))).order_by(RawItem.id))) == ["slow", "fast"]
+
+
+@pytest.mark.asyncio
 async def test_failed_venue_does_not_block_other_sources(runtime):
     engine, venue, venues, _, requests = runtime
     bad = venue.model_copy(update={'id': 'broken', 'url': 'https://broken.example/feed/'})

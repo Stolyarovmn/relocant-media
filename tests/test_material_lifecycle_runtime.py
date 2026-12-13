@@ -112,6 +112,18 @@ def ledger(engine):
         return session.scalar(select(SchedulerRun)).details
 
 
+def test_paused_audit_preserves_attempt_and_never_offers_rejection_to_fallback(engine):
+    rejected(engine)
+    provider = Provider(engine)
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, NOW,
+        fallback_enabled=True, cooldown_remaining=lambda task: 60)
+    result = runtime.process(1, lambda _: pytest.fail("Пропустить при паузе"))
+    assert result["status"] == "quota_deferred" and not result["offer_fallback"]
+    assert ledger(engine)["audit_attempts"] == 0 and not provider.calls
+    runtime.now += timedelta(seconds=60)
+    assert runtime.reconcile().rejection_audit_ids == (1,)
+
+
 def test_refuted_rejection_archives_then_delegates_full_pipeline(engine):
     rejected(engine)
     provider = Provider(engine)

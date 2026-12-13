@@ -53,6 +53,11 @@ class RoleRoutedProvider:
     def model_for(self, task: str) -> str:
         return self.models[role_for(task)]
 
+    def cooldown_remaining(self, task: str) -> float:
+        provider = self._providers[self.model_for(task)]
+        remaining = getattr(provider, "cooldown_remaining", None)
+        return float(remaining()) if callable(remaining) else 0.0
+
     def generate_json(self, *, task: str, system_instruction: str, prompt: str,
                       response_schema: dict[str, Any]) -> str:
         return self._providers[self.model_for(task)].generate_json(

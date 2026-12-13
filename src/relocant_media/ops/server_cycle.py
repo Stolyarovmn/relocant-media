@@ -1114,10 +1114,15 @@ async def collect_sources(
                         result["sports_deferred"] += 1
                         if fresh.action == "hold" and item.published_at_precision == "day":
                             metadata_holds.append(item)
-        for source_id in (() if submissions_only else media):
+        media_results = []
+        if not submissions_only and media:
+            # Сохраняем порядок реестра и общий запрет одновременной загрузки одного хоста.
+            with measure_collection(collection_seconds, "media"):
+                media_results = await _collect_venues(media, collectors)
+        for media_notices in media_results:
             try:
-                with measure_collection(collection_seconds, "media"):
-                    media_notices = await collectors[source_id].collect()
+                if isinstance(media_notices, Exception):
+                    raise media_notices
                 for item in media_notices:
                     result["media_items"] += 1
                     if freshness_decision(item.title, item.body, item.published_at, now,
@@ -1316,9 +1321,10 @@ async def collect_sources(
         if transport_notices:
             assert transport_source is not None
             sync_source(session, "belgrade", transport_source)
-        written, changes = capture_collected_batch(
-            session, [*articles, *review_holds, *metadata_holds,
-                      *transport_notices, *traffic_map_notices])
+        with measure_collection(collection_seconds, "persist_articles"):
+            written, changes = capture_collected_batch(
+                session, [*articles, *review_holds, *metadata_holds,
+                          *transport_notices, *traffic_map_notices])
         for original_id, live in watched_changes:
             parent = session.get(RawItem, original_id)
             if parent is not None and (new_id := queue_watched_change(session, parent, live)):
@@ -2007,10 +2013,10 @@ def main() -> None:
         verify_sqlite_schema(engine)
         models = role_models(os.environ)
         api_key = os.environ["GEMINI_API_KEY"]
+        routed = RoleRoutedProvider(
+            models, lambda model: IsolatedGeminiProvider(api_key, model=model))
         provider = PublicPreparationCache(
-            ServerAI(RoleRoutedProvider(
-                models, lambda model: IsolatedGeminiProvider(api_key, model=model)),
-                audit_path=args.output / "ai-calls.jsonl", provider_name="gemini",
+            ServerAI(routed, audit_path=args.output / "ai-calls.jsonl", provider_name="gemini",
                 model_id=models["default"]),
             Path(url.database).parent / "ai-cache",
             model_id=cache_model_id(models) + ":server-policy-v7-local-venue-style",
@@ -2092,6 +2098,7 @@ def main() -> None:
 
         lifecycle = MaterialLifecycleRuntime(
             engine, "belgrade", provider, fallback_enabled=gpt_fallback_enabled,
+            cooldown_remaining=routed.cooldown_remaining,
         )
         first_deadlines: dict[int, datetime] = {}
 

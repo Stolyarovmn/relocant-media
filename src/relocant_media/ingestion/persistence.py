@@ -90,8 +90,30 @@ def _referencing_runs(session: Session, raw_item_id: int) -> list[EditorialRun]:
     )).execution_options(populate_existing=True)))
 
 
-def _block_changed_evidence(session: Session, raw_item_id: int) -> None:
-    for run in _referencing_runs(session, raw_item_id):
+def _sqlite_review_index(session: Session) -> dict[int, set[int]]:
+    """Ссылки на первичные и дополнительные документы внутри одной заблокированной пачки."""
+    index: dict[int, set[int]] = {}
+    rows = session.execute(select(EditorialRun.raw_item_id, EditorialRun.evidence)
+                           .execution_options(yield_per=256))
+    for row in rows:
+        primary, evidence = row[0], row[1]
+        index.setdefault(primary, set()).add(primary)
+        for doc in evidence.get("documents", []):
+            related = doc.get("raw_item_id") if isinstance(doc, dict) else None
+            if isinstance(related, int) or isinstance(related, float) and related.is_integer():
+                index.setdefault(int(related), set()).add(primary)
+    return index
+
+
+def _block_changed_evidence(
+    session: Session, raw_item_id: int, *, references: dict[int, set[int]] | None = None,
+) -> None:
+    # Читаем актуальное решение и квитанцию. В индексе только связи с документами.
+    runs = (_referencing_runs(session, raw_item_id) if references is None else
+            list(session.scalars(select(EditorialRun).where(
+                EditorialRun.raw_item_id.in_(references[raw_item_id])
+            ).execution_options(populate_existing=True))))
+    for run in runs:
         if run.outcome.get("reason") == SOURCE_REPLACED_REASON:
             continue
         post = session.get(Post, run.post_id) if run.post_id else None
@@ -147,12 +169,22 @@ def upsert_raw_items(session: Session, items: list[CollectedRawItem]) -> int:
     ).distinct())
     for city in sorted(cities):
         lock_editorial_city(session, city)
+    return _upsert_locked(session, items)
+
+
+def _upsert_locked(
+    session: Session, items: list[CollectedRawItem], *,
+    references: dict[int, set[int]] | None = None,
+) -> int:
     for item in items:
         canonical_url, fingerprint = _derived_metadata(item)
         existing = session.scalar(select(RawItem).where(
             RawItem.source_id == item.source_id, RawItem.external_id == item.external_id,
         ).with_for_update().execution_options(populate_existing=True))
-        if existing is not None and _referencing_runs(session, existing.id):
+        if existing is not None and (
+            existing.id in references if references is not None
+            else _referencing_runs(session, existing.id)
+        ):
             if evidence_changed(existing, item):
                 raise ReviewedEvidenceChangedError(existing.id)
             # Derived metadata is safe to backfill: it is deterministic from the exact
@@ -208,10 +240,13 @@ def capture_collected_batch(
     ).distinct())
     for city in sorted(cities):
         lock_editorial_city(session, city)
+    # В этой транзакции состав ссылок не меняется. Следующая пачка строит новый индекс.
+    references = (_sqlite_review_index(session)
+                  if items and session.get_bind().dialect.name == "sqlite" else None)
     written = review_required = 0
     for item in items:
         try:
-            written += upsert_raw_items(session, [item])
+            written += _upsert_locked(session, [item], references=references)
         except ReviewedEvidenceChangedError as error:
             evidence = {
                 "source_id": item.source_id, "article_id": item.external_id,
@@ -229,7 +264,7 @@ def capture_collected_batch(
                 snapshot_sha256=hashlib.sha256(encoded.encode()).hexdigest(),
                 evidence=evidence,
             ).on_conflict_do_nothing(index_elements=["raw_item_id", "snapshot_sha256"]))
-            _block_changed_evidence(session, error.raw_item_id)
+            _block_changed_evidence(session, error.raw_item_id, references=references)
             review_required += 1
     return written, review_required
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.orm import Session
 
 from relocant_media.collectors.base import RawItem as CollectedRawItem
@@ -25,6 +25,7 @@ from relocant_media.storage.models import (
     Source,
     SourceRevision,
 )
+from relocant_media.storage.sqlite_schema import initialize_sqlite
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SOURCE_PATH = Path("cities/belgrade/sources/city_beograd_news.yaml")
@@ -123,12 +124,60 @@ def test_reviewed_evidence_change_is_preserved_and_explicitly_blocks_post(
     assert db_session.scalar(select(func.count()).select_from(CollectorFailure)) == 1
 
 
+@pytest.fixture
+def local_batch(tmp_path):
+    path = tmp_path / "collection.sqlite3"
+    initialize_sqlite(path)
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    with Session(engine) as session:
+        yield session
+    engine.dispose()
+
+
+def test_one_sqlite_history_read_per_batch_and_fresh_index_next_time(local_batch):
+    session = local_batch
+    source = load_source_file(SOURCE_PATH)
+    sync_source(session, "belgrade", source)
+    items = [CollectedRawItem(source.id, str(i), f"https://example.test/{i}",
+                              f"Тема {i}", f"Текст {i}", None) for i in range(20)]
+    upsert_raw_items(session, items)
+    session.commit()
+    rows = list(session.scalars(select(RawItem).order_by(RawItem.id)))
+    session.add_all(EditorialRun(raw_item_id=row.id, outcome={"status": "skipped"}, evidence={})
+                    for row in rows[:-2])
+    session.commit()
+    reads = []
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith("SELECT") and "FROM editorial_run" in statement:
+            reads.append(statement)
+
+    event.listen(session.bind, "before_cursor_execute", count)
+    try:
+        assert capture_collected_batch(session, items) == (20, 0)
+        assert len(reads) == 1
+    finally:
+        event.remove(session.bind, "before_cursor_execute", count)
+    session.add(EditorialRun(raw_item_id=rows[-2].id, outcome={"status": "ready"},
+                evidence={"documents": [{"raw_item_id": rows[-1].id}]}))
+    session.commit()
+    last = items[-1]
+    changed = CollectedRawItem(source.id, last.external_id, last.url, last.title, "Правка", None)
+    assert capture_collected_batch(session, [changed, changed]) == (0, 2)
+    session.commit()
+    assert rows[-1].body == last.body
+    assert session.get(EditorialRun, rows[-2].id).outcome["status"] == "human_review"
+    assert session.scalar(select(func.count()).select_from(SourceRevision)) == 1
+
+
+@pytest.mark.parametrize("backend", ["db_session", "local_batch"])
 @pytest.mark.parametrize("secondary", [False, True])
 def test_reviewed_changes_preserve_evidence_and_receipts(
-    db_session: Session, secondary: bool,
+    request, backend, secondary: bool,
 ) -> None:
     from datetime import UTC, datetime
 
+    db_session = request.getfixturevalue(backend)
     source = load_source_file(SOURCE_PATH)
     sync_source(db_session, "belgrade", source)
     original = CollectedRawItem(source.id, "changed", "https://example.test/changed",
@@ -268,7 +317,8 @@ def test_ingestion_rejects_unknown_or_empty_selection_before_database(
     session = Mock(spec=Session)
 
     async def run() -> None:
-        async with httpx.AsyncClient() as client:
+        transport = httpx.MockTransport(lambda _: pytest.fail("Не должно быть запросов к сети"))
+        async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(ValueError, match="known source ids"):
                 await ingest_city(
                     "belgrade", Path("cities/belgrade/sources"), session, client,
