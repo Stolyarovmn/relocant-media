@@ -34,6 +34,7 @@ from relocant_media.domain.policy import (
     OWNER_DECISION_REASONS,
     SOURCE_REPLACED_REASON,
 )
+from relocant_media.domain.sensitivity import SENSITIVE_TOPIC_REASON
 from relocant_media.domain.water_bulletin import is_city_water_bulletin
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.sources.registry import load_source_file
@@ -67,6 +68,9 @@ TERMINAL_STATES = frozenset({"published", "blocked"})
 PUBLISHED_TRANSPORT_DUPLICATE = "lifecycle_published_transport_duplicate"
 _QUEUED_FALLBACK_SCOPE = "queued_fallback_reply_raw_id"
 _REVIEW_FORMAT_RECOVERY = "official_review_format_recovery"
+_MANUAL_DRAFT_REASONS = frozenset({
+    "policy_requires_human_review", SENSITIVE_TOPIC_REASON, "borderline_relevance",
+})
 _MODEL_ERRORS = frozenset({
     "StructuredOutputError", "GeminiWorkerError", "GeminiCallTimeout", "GeminiQuotaCooldown",
     "AttemptInterrupted",
@@ -295,7 +299,7 @@ def _validate(data: dict[str, Any]) -> bool:
                 and data.get("state") in {"waiting", "processing", "ready", "waiting_fallback"}
                 and data.get("next_action") in {"prepare", "retry_prepare", "repair",
                     "fallback", "process", "audit_rejection", "deliver", "owner_delivery",
-                    "owner_approval"}
+                    "owner_prepare", "owner_approval"}
                 and _stamp(data["next_attempt_at"]) <= _stamp(data["deadline_at"])
                 and _stamp(data["deadline_at"]) >= _stamp(data["first_seen_at"]))
     except (ValueError, KeyError, TypeError):
@@ -370,6 +374,64 @@ def _wait_for_owner(record: SchedulerRun, *, now: datetime) -> None:
     if record.details.get("next_action") != "owner_approval":
         _set(record, now=now, state="waiting", action="owner_approval",
              reason="waiting_for_owner_approval", next_at=_stamp(record.details["deadline_at"]))
+
+
+def _manual_draft_route(
+    session: Session, record: SchedulerRun, run: EditorialRun, post: Post | None,
+    *, now: datetime, fresh: FreshnessDecision,
+) -> bool:
+    """Keep owner decisions out of automatic retries, including legacy repair tickets."""
+    outcome = run.outcome
+    reason = outcome.get("reason")
+    if reason == "package_requires_review":
+        reason = outcome.get("_owner_reason")
+    if (outcome.get("status") != "human_review" or not isinstance(reason, str)
+            or reason not in _MANUAL_DRAFT_REASONS):
+        return False
+    draft = outcome.get("draft")
+    if (run.delivery_status == "cancelled" and post is not None and post.status == "rejected"):
+        _set(record, now=now, state="blocked", action=None, reason="owner_rejected")
+    elif fresh.action != "keep":
+        _block(session, record, run, post, now=now, reason="source_freshness_not_confirmed")
+    elif (run.delivery_status != "pending" or post is None or post.status != "human_review"
+          or not isinstance(draft, dict) or (draft.get("title"), draft.get("body"))
+          != (post.title, post.body)
+          or "_rich_delivery" in outcome or "_media_delivery" in outcome):
+        _block(session, record, run, post, now=now, reason="owner_review_draft_unavailable")
+    elif "_package" in outcome:
+        # Package integrity and coverage were checked by _refresh. Only the owner worker
+        # can validate the two reviews, send this version and bind an actual decision.
+        _wait_for_owner(record, now=now)
+    elif record.details["next_action"] != "owner_prepare":
+        _set(record, now=now, state="waiting", action="owner_prepare",
+             reason="waiting_for_owner_review_preparation",
+             next_at=_stamp(record.details["deadline_at"]))
+    return True
+
+
+def owner_preparation_due(
+    session: Session, raw_id: int, *, now: datetime, claim: bool = False,
+) -> bool:
+    """Limit independent review attempts without consuming primary or fallback slots."""
+    if is_terminal_blocked(session, raw_id, now=now):
+        return False
+    record = _read_record(session, raw_id)
+    if record is None or record.details.get("next_action") != "owner_prepare":
+        return True  # Existing owner workflows outside the manual draft route.
+    data = record.details
+    attempts = data.get("owner_prepare_attempts", 0)
+    if type(attempts) is not int or not 0 <= attempts < 2:
+        return False
+    if attempts:
+        try:
+            if now < _stamp(data.get("owner_prepare_after")):
+                return False
+        except (TypeError, ValueError):
+            return False
+    if claim:
+        record.details = {**data, "owner_prepare_attempts": attempts+1,
+                          "owner_prepare_after": (now+timedelta(minutes=30)).isoformat()}
+    return True
 
 
 def _restore_unqueued_utility(
@@ -846,6 +908,12 @@ def _refresh(session: Session, raw_id: int, now: datetime) -> SchedulerRun:
         return record
     coverage_reason = None if ready_water else _stored_coverage_reason(run)
     if coverage_reason == "independent_sensitivity_review_required":
+        # Only an already prepared official owner draft may wait for an exact decision.
+        # A new independent risk finding alone never authorizes this route or delivery.
+        if (not owner_approved and run is not None and source.ownership == "official"
+                and run.outcome.get("reason") == "package_requires_review"
+                and _manual_draft_route(session, record, run, post, now=now, fresh=fresh)):
+            return record
         if not owner_approved:
             _block(session, record, run, post, now=now,
                    reason="separate_publication_approval_required")
@@ -886,6 +954,8 @@ def _refresh(session: Session, raw_id: int, now: datetime) -> SchedulerRun:
         if record.details["next_action"] != "deliver":
             _set(record, now=now, state="ready", action="deliver",
                  reason="reviewed_ready", next_at=now)
+    elif _manual_draft_route(session, record, run, post, now=now, fresh=fresh):
+        return record
     elif record.details["next_action"] in {"retry_prepare", "repair", "fallback"}:
         return record
     elif outcome.get("status") in {"skipped", "blocked"}:

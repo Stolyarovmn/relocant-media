@@ -396,6 +396,69 @@ def test_owner_approved_risky_packet_keeps_manual_path_and_evidence(session):
     assert session.get(Post, run.post_id).status == "ready"
 
 
+@pytest.mark.parametrize("path", ["primary", "legacy_repair", "fallback"])
+def test_manual_decision_never_uses_a_repair_slot(session, path):
+    assert before_attempt(session, 1, now=NOW)
+    if path == "fallback":
+        after_error(session, 1, "StructuredOutputError", now=NOW)
+        assert before_attempt(session, 1, now=NOW, channel="fallback")
+    run = editorial(session, status="human_review", reason="policy_requires_human_review",
+                    post=True, draft={"title": "Городская новость", "body": "Проверенный текст"})
+    original = copy.deepcopy(run.outcome)
+    if path == "legacy_repair":
+        row = session.scalar(select(SchedulerRun))
+        row.status = "waiting"
+        row.details = {**row.details, "state": "waiting", "next_action": "repair",
+                       "next_attempt_at": (NOW+timedelta(minutes=5)).isoformat()}
+    else:
+        assert after_result(session, 1, now=NOW)["next_action"] == "owner_prepare"
+    session.commit()
+    later = NOW+timedelta(minutes=8)
+    sweep = sweep_materials(session, city="belgrade", now=later)
+    assert 1 in sweep.excluded_ids
+    assert not (sweep.due_ids or sweep.rejection_audit_ids or sweep.fallback_ids)
+    state = lifecycle_state(session, 1, now=later)
+    assert state["next_action"] == "owner_prepare"
+    assert state["attempts"] == 1
+    assert state["fallback_attempts"] == int(path == "fallback")
+    assert not before_attempt(session, 1, now=later, channel="fallback")
+    assert not before_delivery_attempt(session, 1, now=later)
+    assert run.outcome == original
+    expired = lifecycle_state(session, 1, now=NOW+MATERIAL_TTL)
+    assert expired["reason"] == "material_deadline_exceeded"
+    assert run.outcome["_lifecycle_block"]["previous_reason"] == original["reason"]
+
+
+@pytest.mark.parametrize(("obstacle", "expected"), [
+    ("no_post", "owner_review_draft_unavailable"),
+    ("changed_draft", "owner_review_draft_unavailable"),
+    ("uncertain", "delivery_reconciliation_required"),
+    ("risk", "separate_publication_approval_required"),
+    ("invalid_package", "invalid_reviewed_package"),
+    ("rejected", "owner_rejected"),
+])
+def test_manual_route_preserves_other_blocks_and_owner_rejection(session, obstacle, expected):
+    run = editorial(session, status="human_review", reason="sensitive_topic_requires_human_review",
+                    post=obstacle != "no_post", draft={"title": "Городская новость",
+                                                       "body": "Проверенный текст"})
+    if obstacle == "risk":
+        session.get(Source, "city").high_risk = True
+    elif obstacle == "uncertain":
+        run.delivery_status = "uncertain"
+    elif obstacle == "changed_draft":
+        session.get(Post, run.post_id).title = "Другая версия"
+    elif obstacle == "invalid_package":
+        run.outcome = {**run.outcome, "_package": {}}
+    elif obstacle == "rejected":
+        run.delivery_status = "cancelled"
+        session.get(Post, run.post_id).status = "rejected"
+    state = lifecycle_state(session, 1, now=NOW)
+    assert state["state"] == "blocked" and state["reason"] == expected
+    assert not before_attempt(session, 1, now=NOW)
+    if obstacle == "rejected":
+        assert session.get(Post, run.post_id).status == "rejected"
+
+
 def verified_utility_hold(session):
     run = editorial(session, status="human_review", category="utilities", post=True,
                     reason="package_requires_review")

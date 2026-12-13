@@ -29,6 +29,7 @@ from relocant_media.domain.policy import (
     primary_evidence_kind,
 )
 from relocant_media.domain.presentation import presentation_title
+from relocant_media.domain.sensitivity import SENSITIVE_TOPIC_REASON
 from relocant_media.services.editorial import (
     DeliveryBlockedError,
     _candidate,
@@ -41,6 +42,7 @@ from relocant_media.services.editorial_products import (
     present_draft,
     verify_stored_presentation,
 )
+from relocant_media.services.material_lifecycle import owner_preparation_due
 from relocant_media.services.native_map import bind_native_map_draft
 from relocant_media.storage.locks import lock_editorial_city
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
@@ -51,6 +53,15 @@ REVIEWED_STATES = frozenset({
     (PublicationStatus.HUMAN_REVIEW, "package_requires_review"),
     (PublicationStatus.READY, "package_independently_reviewed"),
 })
+
+
+def owner_reviewable(package: EditorialPackage, outcome: EditorialOutcome) -> bool:
+    """Only an official source can take a sensitivity hold to a human decision."""
+    if (outcome.status, outcome.reason) in REVIEWED_STATES:
+        return True
+    return (outcome.status == PublicationStatus.HUMAN_REVIEW
+            and outcome.reason == SENSITIVE_TOPIC_REASON and package.event is not None
+            and any(doc.ownership == "official" for doc in package.event.documents))
 
 
 def assert_primary_evidence(
@@ -98,11 +109,13 @@ def pending_owner_decision_holds(engine: Engine, *, now: datetime | None = None)
             and isinstance(run.outcome.get("draft"), dict)
             and post.telegram_message_id is None
             and post.published_at is None
+            and run.staging_message_id is None
             and evidence_freshness(
                 item.title, item.body, item.published_at, checked_at,
                 precision=item.published_at_precision, source_type=source_type,
                 verified_at=item.ingested_at,
             ).action == "keep"
+            and owner_preparation_due(session, run.raw_item_id, now=checked_at)
         ]
 
 
@@ -147,6 +160,7 @@ def _build_package(session: Session, raw_item_id: int) -> EditorialPackage:
     assert_primary_evidence(
         [policy.ownership for _, policy in members], outcome.ranking.category, outcome.draft,
         [f"{member.title}\n{member.body}" for member, _ in members],
+        independent_sensitive=outcome.reason == SENSITIVE_TOPIC_REASON,
     )
     primary = EvidenceDocument.model_validate(run.evidence)
     normalized = outcome.model_copy(
@@ -355,6 +369,11 @@ def prepare_owner_decision_holds(
     for raw_item_id in pending_owner_decision_holds(engine, now=now)[:limit]:
         try:
             with Session(engine) as session:
+                if not owner_preparation_due(
+                    session, raw_item_id, now=now or datetime.now(UTC), claim=True,
+                ):
+                    continue
+                session.commit()
                 package = _build_package(session, raw_item_id)
             package = review_with_repairs(
                 package,
@@ -364,7 +383,7 @@ def prepare_owner_decision_holds(
             )
             evaluated = evaluate_package(package)
             if (
-                (evaluated.status, evaluated.reason) not in REVIEWED_STATES
+                not owner_reviewable(package, evaluated)
                 or evaluated.draft is None
                 or any(
                     review.verdict != "approve"

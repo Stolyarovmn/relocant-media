@@ -116,7 +116,14 @@ def _block_changed_evidence(
     for run in runs:
         if run.outcome.get("reason") == SOURCE_REPLACED_REASON:
             continue
+        # The new evidence is queued separately. A closed run is not a new owner task.
+        if (run.outcome.get("status") == "blocked"
+                and isinstance(run.outcome.get("_lifecycle_block"), dict)
+                and str(run.outcome.get("reason", "")).startswith("lifecycle_")):
+            continue
         post = session.get(Post, run.post_id) if run.post_id else None
+        if run.delivery_status == "cancelled" and post is not None and post.status == "rejected":
+            continue
         already_sent = run.delivery_status == "sent" or bool(
             post is not None
             and (post.published_at is not None or post.telegram_message_id is not None)

@@ -134,6 +134,38 @@ def local_batch(tmp_path):
     engine.dispose()
 
 
+@pytest.mark.parametrize("closed", ["lifecycle", "owner"])
+def test_new_evidence_is_recorded_without_reopening_closed_drafts(local_batch, closed):
+    session = local_batch
+    source = load_source_file(SOURCE_PATH)
+    sync_source(session, "belgrade", source)
+    initial = CollectedRawItem(source.id, "a", "https://example.test/a", "Заголовок", "Было", None)
+    upsert_raw_items(session, [initial])
+    session.flush()
+    item = session.scalar(select(RawItem))
+    status = "blocked" if closed == "lifecycle" else "rejected"
+    post = Post(city="belgrade", category="city", status=status,
+                title="Проверено", body="Первая версия", confidence=0.95)
+    session.add(post)
+    session.flush()
+    original = ({"status": "blocked", "reason": "lifecycle_unsupported_repair",
+                 "_lifecycle_block": {"previous_status": "human_review",
+                                      "previous_reason": "policy_requires_human_review"}}
+                if closed == "lifecycle" else
+                {"status": "human_review", "reason": "package_requires_review",
+                 "_owner_review": {"decision": "reject"}})
+    run = EditorialRun(raw_item_id=item.id, post_id=post.id, outcome=original, evidence={},
+                       delivery_status="pending" if closed == "lifecycle" else "cancelled")
+    session.add(run)
+    session.commit()
+    changed = CollectedRawItem(source.id, "a", initial.url, initial.title, "Стало", None)
+    assert capture_collected_batch(session, [changed, changed]) == (0, 2)
+    session.commit()
+    assert session.scalar(select(func.count()).select_from(SourceRevision)) == 1
+    assert session.scalar(select(SourceRevision)).evidence["body"] == "Стало"
+    assert run.outcome == original and post.status == status and item.body == "Было"
+
+
 def test_one_sqlite_history_read_per_batch_and_fresh_index_next_time(local_batch):
     session = local_batch
     source = load_source_file(SOURCE_PATH)

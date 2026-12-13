@@ -150,7 +150,22 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
         lifecycle_rejection = {**blocked, "_lifecycle_block": {
             "previous_status": "skipped", "previous_reason": "ranking_rejected",
         }}
+        manual = {"status": "human_review", "reason": "policy_requires_human_review"}
+        package = {**manual, "_package": {}, "_package_sha256": "a"*64}
+        db.execute("INSERT INTO submission VALUES (6, 'owner_editorial_review', ?, 'pending', ?)",
+                   (json.dumps({"raw_item_id": 606, "package_sha256": "a"*64}),
+                    "2026-11-17T20:00:00Z"))
+        db.execute("INSERT INTO submission VALUES (7, 'owner_editorial_review', ?, 'pending', ?)",
+                   (json.dumps({"raw_item_id": 605, "package_sha256": "b"*64}),
+                    "2026-11-17T20:00:00Z"))
         for item_id, post_id, decision in [
+            (604, 604, manual), (605, 605, package), (606, 606, package),
+            (607, 607, {"status": "blocked", "reason": "lifecycle_unsupported_repair",
+                        "_lifecycle_block": {"previous_status": "human_review",
+                                             "previous_reason": "policy_requires_human_review"}}),
+            (608, None, {"status": "blocked", "reason": "lifecycle_material_deadline_exceeded",
+                         "_lifecycle_block": {"previous_status": "human_review",
+                                              "previous_reason": "PRIVATE"}}),
             (600, None, rejected),
             (601, None, lifecycle_rejection),
             (602, None, blocked),
@@ -173,6 +188,19 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                                    "processed_raw_item_ids": [600, 601, 602, 603]}),
             "2026-11-17T20:00:00+00:00",
         ))
+        for raw, day in [(610, 17), (611, 16)]:
+            date = f"2026-11-{day}T08:00:00Z"
+            db.execute("INSERT INTO raw_item VALUES (?, 'a')", (raw,))
+            db.execute("INSERT INTO editorial_run VALUES (NULL, ?, 'pending', ?, ?)", (
+                raw, json.dumps({"status": "human_review",
+                                 "reason": "source_changed_requires_review"}), date,
+            ))
+            db.execute("""
+                INSERT INTO scheduler_run VALUES
+                (?, ?, 'blocked', ?, ?, 'belgrade', 'material_lifecycle')
+            """, (raw, f"material-lifecycle:belgrade:{raw}", json.dumps({
+                "raw_item_id": raw, "reason": "unsupported_repair", "updated_at": date,
+            }), date))
         for ident, raw, date, city, status, reason, replacement in [
             (2, 500, "2026-11-16T22:15:00Z", "belgrade", "delivered", "sent", 128),
             (3, 501, "2026-11-17T02:25:00Z", "belgrade", "blocked",
@@ -222,6 +250,17 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
     assert observe_day(snapshot, datetime(2026, 11, 16, 2, tzinfo=UTC))[
         "map_button_coverage"]["confirmed_percent"] is None
     assert report["gpt_deferred_count"] == 6
+    assert report["unsupported_repair_closures"] == {"total": 1, "now_source_changed": 1}
+    assert report["owner_review_flow"] == {
+        "without_package": 1, "package_without_pending_review": 1, "pending_exact_version": 1,
+    }
+    assert report["blocked_after_human_review"] == [
+        {"reason": "lifecycle_material_deadline_exceeded", "previous_reason": "other",
+         "has_post": False, "count": 1},
+        {"reason": "lifecycle_unsupported_repair",
+         "previous_reason": "policy_requires_human_review",
+         "has_post": True, "count": 1},
+    ]
     assert report["morning_hold"] == {
         "materials": 3, "published_message_ids": [128], "deadline_exceeded": 1,
     }

@@ -65,9 +65,9 @@ from relocant_media.services.material_lifecycle import (
     ensure_not_terminal,
 )
 from relocant_media.services.owner_review_prepare import (
-    REVIEWED_STATES,
     assert_primary_evidence,
     owner_reason_text,
+    owner_reviewable,
 )
 from relocant_media.services.production_media import (
     PreparedProductionMedia,
@@ -315,6 +315,8 @@ def _validated_pending_package(
     run = session.get(EditorialRun, raw_item_id, populate_existing=True)
     if run is None or run.delivery_status != "pending" or "_package" not in run.outcome:
         raise DeliveryBlockedError("pending reviewed package is required")
+    if run.outcome.get("reason") == "source_changed_requires_review":
+        raise DeliveryBlockedError("changed source requires a new editorial review")
     if run.staging_message_id is not None:
         raise DeliveryBlockedError("staging receipt requires reconciliation")
     post = session.get(Post, run.post_id, populate_existing=True) if run.post_id else None
@@ -352,7 +354,7 @@ def _validated_pending_package(
             presentation=package.presentation,
         )
     if (
-        (outcome.status, outcome.reason) not in REVIEWED_STATES
+        not owner_reviewable(package, outcome)
         or outcome.draft is None
     ):
         raise DeliveryBlockedError("package has blockers beyond owner approval")
@@ -685,7 +687,7 @@ def revise_package(
     ):
         raise DeliveryBlockedError("owner revision failed independent review")
     evaluated = evaluate_package(reviewed)
-    if (evaluated.status, evaluated.reason) not in REVIEWED_STATES:
+    if not owner_reviewable(reviewed, evaluated):
         raise DeliveryBlockedError("owner revision has blockers beyond owner approval")
     return reviewed
 
@@ -730,7 +732,7 @@ def replace_pending_package(
     if revised.event.event_key != event_key(_candidate(item)) or expected != actual:
         raise DeliveryBlockedError("event evidence changed before owner revision persistence")
     evaluated = evaluate_package(revised)
-    if (evaluated.status, evaluated.reason) not in REVIEWED_STATES or evaluated.draft is None:
+    if not owner_reviewable(revised, evaluated) or evaluated.draft is None:
         raise DeliveryBlockedError("revised package is not owner-review eligible")
     fingerprint = _package_sha256(revised)
     metadata = {
@@ -741,6 +743,9 @@ def replace_pending_package(
     }
     run.outcome = {
         **evaluated.model_dump(mode="json"),
+        # A revised version still needs a new, exact owner decision.
+        "status": PublicationStatus.HUMAN_REVIEW.value,
+        "reason": "package_requires_review",
         **metadata,
         "_package": revised.model_dump(mode="json"),
         "_package_sha256": fingerprint,
