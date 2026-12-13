@@ -407,6 +407,55 @@ def test_server_isolates_failed_item_and_keeps_checkpoint_open(queue, tmp_path):
     assert report["remaining_count"] == 11
 
 
+def test_primary_records_exhausted_attempts_without_requesting_gpt_again(queue, tmp_path):
+    from relocant_media.ai.gemini_process import GeminiWorkerError
+    from relocant_media.ops.server_cycle import _fallback_required
+    from relocant_media.services.material_lifecycle import after_error, after_result, before_attempt
+
+    engine, _ = queue
+
+    def fail_again(raw_id):
+        with Session(engine) as worker:
+            early = NOW - timedelta(minutes=10)
+            assert before_attempt(worker, raw_id, now=early)
+            after_error(worker, raw_id, "GeminiWorkerError", now=early)
+            assert before_attempt(worker, raw_id, now=early, channel="fallback")
+            worker.add(EditorialRun(raw_item_id=raw_id, delivery_status="pending",
+                outcome={"status": "human_review", "reason": "selection_ungrounded_evidence"},
+                evidence={}))
+            worker.flush()
+            after_result(worker, raw_id, now=early)
+            assert before_attempt(worker, raw_id, now=NOW)
+            after_error(worker, raw_id, "GeminiWorkerError", now=NOW)
+            worker.commit()
+        error = GeminiWorkerError("PRIVATE")
+        error.phase = "http_error_5xx"
+        raise error
+
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "spent", now=NOW,
+        ingest=ingest_ok, process=fail_again, limit=1, continue_on_error=True,
+        lifecycle_due=lambda: ([], set()))
+    assert report["status"] == "PRIMARY_PARTIAL"
+    error = report["processing_errors"][0]
+    assert error["error_phase"] == "http_error_5xx"
+    assert error["lifecycle_at_error"] == {
+        "state": "blocked", "reason": "attempt_budget_exhausted",
+        "attempts": 2, "fallback_attempts": 1, "audit_attempts": 0,
+    }
+    assert "PRIVATE" not in json.dumps(report)
+    assert _fallback_required(report)
+    report["hosted_gpt_fallback"] = {
+        "status": "no_pending_candidates", "materials": [], "model_calls": 0,
+    }
+    assert not _fallback_required(report)
+    for change in (
+        {"fallback_required": True}, {"gpt_deferred_count": 1}, {"status": "PRIMARY_FAILED"},
+        {"processing_errors": [error, {"raw_item_id": 999}]},
+        {"hosted_gpt_fallback": {"status": "provider_unavailable"}},
+    ):
+        assert _fallback_required({**report, **change})
+
+
 def test_only_the_next_queue_pass_skips_the_invalid_review(queue, tmp_path):
     engine, process = queue
     attempted = []

@@ -149,6 +149,7 @@ from relocant_media.services.event_eligibility import event_content_reason
 from relocant_media.services.event_lifecycle import source_revision_lifecycle_context
 from relocant_media.services.gpt_fallback import pending_gpt_ids
 from relocant_media.services.kpi import record_subscriber_observation
+from relocant_media.services.material_lifecycle import FALLBACK_ATTEMPTS, PRIMARY_ATTEMPTS
 from relocant_media.services.news_roundup import (
     ROUNDUP_CATEGORIES,
     SCAN_LIMIT,
@@ -1660,6 +1661,32 @@ def _prepare_reviewed(
     return result
 
 
+def _fallback_required(result: dict[str, Any]) -> bool:
+    if (result.get("fallback_required") or result.get("status") == "PRIMARY_FAILED"
+            or result.get("gpt_deferred_count")):
+        return True
+    errors = result.get("processing_errors")
+    if not errors:
+        return False
+    # A failed primary cycle still fails the processing audit. An exhausted
+    # material, however, cannot generate another GPT request.
+    hosted = result.get("hosted_gpt_fallback")
+    if (not isinstance(hosted, dict) or hosted.get("status") != "no_pending_candidates"
+            or hosted.get("materials") != [] or type(hosted.get("model_calls")) is not int
+            or hosted["model_calls"] != 0
+            or not isinstance(errors, list)):
+        return True
+    for error in errors:
+        state = error.get("lifecycle_at_error") if isinstance(error, dict) else None
+        if (not isinstance(state, dict) or state.get("state") != "blocked"
+                or state.get("reason") != "attempt_budget_exhausted"
+                or type(state.get("attempts")) is not int or state["attempts"] < PRIMARY_ATTEMPTS
+                or type(state.get("fallback_attempts")) is not int
+                or state["fallback_attempts"] != FALLBACK_ATTEMPTS):
+            return True
+    return False
+
+
 def _process_hosted_gpt(
     engine: Engine, cycle_id: int, output: Path, key: str, *, skip_raw_id: int | None = None,
 ) -> dict[str, Any]:
@@ -2163,10 +2190,7 @@ def main() -> None:
                 except Exception as error:
                     hosted_report = {"status": "failed", "error_type": type(error).__name__}
             result["hosted_gpt_fallback"] = hosted_report
-        result["fallback_required"] = (bool(result.get("fallback_required"))
-                                       or result["status"] == "PRIMARY_FAILED"
-                                       or bool(result.get("processing_errors"))
-                                       or bool(result.get("gpt_deferred_count")))
+        result["fallback_required"] = _fallback_required(result)
         result["sent_message_ids"] = []
         result["channel_transport"] = "disabled"
         if result["status"] in {"PRIMARY_OK", "PRIMARY_PARTIAL"}:

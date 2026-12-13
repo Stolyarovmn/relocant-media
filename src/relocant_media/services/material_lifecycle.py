@@ -1036,6 +1036,21 @@ def defer_for_quota(session: Session, raw_id: int, *, now: datetime,
     return True
 
 
+def _fallback_counter(data: dict[str, Any]) -> tuple[str, int]:
+    if data.get("reason") == FLIGHT_REVIEW_REASON:
+        return "flight_review_attempts", 1
+    return "fallback_attempts", FALLBACK_ATTEMPTS
+
+
+def fallback_attempt_spent(record: SchedulerRun | None) -> bool:
+    """A saved GPT decision may still be waiting for a primary repair."""
+    if record is None:
+        return False
+    counter, limit = _fallback_counter(record.details)
+    used = record.details.get(counter, 0)
+    return type(used) is int and used >= limit
+
+
 def before_attempt(session: Session, raw_id: int, *, now: datetime,
                    channel: Literal["primary", "fallback", "rejection_audit"] = "primary") -> bool:
     now = _now(now)
@@ -1057,11 +1072,12 @@ def before_attempt(session: Session, raw_id: int, *, now: datetime,
     if _fresh(raw, source, now).action != "keep":
         _block(session, record, run, post, now=now, reason="source_freshness_not_confirmed")
         return False
+    # A stale reserve request cannot use up the primary worker's remaining retry.
+    if early_fallback and fallback_attempt_spent(record):
+        return False
     counter, maximum = {"primary": ("attempts", _primary_attempt_limit(data)),
-                        "fallback": ("fallback_attempts", FALLBACK_ATTEMPTS),
+                        "fallback": _fallback_counter(data),
                         "rejection_audit": ("audit_attempts", AUDIT_ATTEMPTS)}[channel]
-    if channel == "fallback" and data.get("reason") == FLIGHT_REVIEW_REASON:
-        counter, maximum = "flight_review_attempts", 1
     if data[counter] >= maximum:
         if channel == "rejection_audit":
             _unconfirmed_rejection_fallback(session, record, run, post, now)
@@ -1681,7 +1697,20 @@ def is_terminal_blocked(session: Session, raw_id: int, *, now: datetime | None =
     """Проверить закрытие без записи, в том числе в read-only preview."""
     if session.get(RawItem, raw_id) is None:
         return True
+    return _closed_record(session, raw_id, _read_record(session, raw_id), now)
+
+
+def can_offer_fallback(session: Session, raw_id: int, *, now: datetime) -> bool:
+    """Check the root ledger before offering a public candidate, without a claim."""
+    if session.get(RawItem, raw_id) is None:
+        return False
     record = _read_record(session, raw_id)
+    return not (fallback_attempt_spent(record) or _closed_record(session, raw_id, record, now))
+
+
+def _closed_record(
+    session: Session, raw_id: int, record: SchedulerRun | None, now: datetime | None,
+) -> bool:
     if record is None:
         return False
     data = record.details

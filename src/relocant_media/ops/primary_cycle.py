@@ -19,9 +19,14 @@ from relocant_media.ai.batch_preselection import provider_handoff
 from relocant_media.ai.jev import jev_enabled, rank_shadow
 from relocant_media.domain.freshness import GUIDE_SOURCE_TYPE
 from relocant_media.ops.candidates_cli import aware_datetime, select_candidates
-from relocant_media.ops.material_errors import isolated_material_error, material_failure
+from relocant_media.ops.material_errors import (
+    isolated_material_error,
+    lifecycle_at_error,
+    material_failure,
+)
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
+from relocant_media.services.material_lifecycle import _read_record
 from relocant_media.storage.models import EditorialRun, RawItem, Source, SourceRevision
 from relocant_media.storage.primary_lock import primary_lock
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
@@ -315,7 +320,11 @@ def run_cycle(
                         raise
                     with Session(engine) as session:
                         failed_id = source_replacement_target(session, raw_id) or raw_id
-                    processing_errors.append({"raw_item_id": failed_id, **material_failure(error)})
+                        record = _read_record(session, failed_id) if lifecycle_due else None
+                        snapshot = lifecycle_at_error(record.details if record else None)
+                    processing_errors.append({
+                        "raw_item_id": failed_id, **material_failure(error), **snapshot,
+                    })
                     continue
                 if result.get("status") == "quota_deferred":
                     quota_deferred.add(raw_id)

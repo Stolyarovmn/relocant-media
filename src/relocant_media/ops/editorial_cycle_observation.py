@@ -22,6 +22,7 @@ from relocant_media.domain.policy import OWNER_DECISION_REASONS
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START, QUIET_ZONE
 from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
 from relocant_media.ops.collection_timing import COLLECTION_GROUPS
+from relocant_media.ops.material_errors import lifecycle_at_error
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
 
 _TOKEN = re.compile(r"[a-zA-Z0-9_.:-]{1,80}")
@@ -454,6 +455,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                 "materials": materials, "errors": [
                     {"raw_item_id": error["raw_item_id"], "type": _token(error.get("error_type")),
                      "site": _token(error.get("error_site")),
+                     **lifecycle_at_error(error.get("lifecycle_at_error")),
                      **({"phase": error["error_phase"]}
                         if _token(error.get("error_phase")) in AI_PHASES else {}),
                      **({"scope": error["scope"]} if error.get("scope") in (

@@ -59,10 +59,10 @@ from relocant_media.services.material_lifecycle import (
     LifecycleBlockedError,
     _read_record,
     _validate,
+    can_offer_fallback,
     can_retry_snapshot,
     ensure_not_terminal,
     fallback_reissued_at,
-    is_terminal_blocked,
     response_deadline,
 )
 from relocant_media.services.native_map import bind_native_map_draft
@@ -275,7 +275,7 @@ def pending_gpt_ids(session: Session, *, now: datetime) -> set[int]:
         ))
         return batch_ids | {item.id for item, source in unresolved
                 if _registered_public(item, source, registry.get(source.id))
-                and not is_terminal_blocked(session, item.id, now=now)
+                and can_offer_fallback(session, item.id, now=now)
                 and (session.get(EditorialRun, item.id, populate_existing=True) is None
                      or flight_review_marker(session.get(EditorialRun, item.id)) is not None
                      or eligible_policy_reassessment(session, item.id, now=now)
@@ -455,7 +455,7 @@ def build_request(
             for raw_id in sorted(failed, key=lambda raw_id: (
                 raw_id not in urgent, raw_id not in flights, raw_id not in official,
             )):
-                if not include_linked_flights and raw_id in flights:
+                if raw_id not in pending or (not include_linked_flights and raw_id in flights):
                     continue
                 existing = session.get(EditorialRun, raw_id, populate_existing=True)
                 if (existing is not None and flight_review_marker(existing) is None

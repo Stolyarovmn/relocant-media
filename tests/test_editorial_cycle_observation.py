@@ -310,9 +310,14 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
         db.execute("INSERT INTO scheduler_run VALUES (1, 'editorial-primary:belgrade', ?, ?, ?)", (
             "partial", json.dumps({"processing_errors": [
                 {"raw_item_id": 7, "error_type": "GeminiWorkerError",
-                 "error_phase": "http_error_429", "scope": "PRIVATE", "message": "PRIVATE"},
+                 "error_phase": "http_error_429", "scope": "PRIVATE", "message": "PRIVATE",
+                 "lifecycle_at_error": {"state": "blocked", "reason": "attempt_budget_exhausted",
+                                        "attempts": 2, "fallback_attempts": 1,
+                                        "audit_attempts": True, "flight_review_attempts": 99,
+                                        "history": "PRIVATE"}},
                 {"raw_item_id": 8, "error_type": "ReviewEvidenceChanged",
-                 "error_phase": "PRIVATE", "scope": "evidence_changed"},
+                 "error_phase": "PRIVATE", "scope": "evidence_changed",
+                 "lifecycle_at_error": {"state": "PRIVATE", "reason": "PRIVATE"}},
             ], "quota_deferred_count": 3, "quota_fallback_count": 2,
             "quota_fallback_ids": [400, 401], "stage_seconds": {
                 "collection": 12.7, "material_review": 0, "candidate_selection": -2,
@@ -330,7 +335,9 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
     assert report["quota_deferred_count"] == 3 and report["quota_fallback_count"] == 2
     assert "quota_fallback_ids" not in report
     assert report["errors"] == [
-        {"raw_item_id": 7, "type": "GeminiWorkerError", "site": None, "phase": "http_error_429"},
+        {"raw_item_id": 7, "type": "GeminiWorkerError", "site": None, "phase": "http_error_429",
+         "lifecycle_at_error": {"state": "blocked", "reason": "attempt_budget_exhausted",
+                                "attempts": 2, "fallback_attempts": 1}},
         {"raw_item_id": 8, "type": "ReviewEvidenceChanged", "site": None,
          "scope": "evidence_changed"},
     ]
