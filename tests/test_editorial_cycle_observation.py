@@ -166,6 +166,9 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
             (608, None, {"status": "blocked", "reason": "lifecycle_material_deadline_exceeded",
                          "_lifecycle_block": {"previous_status": "human_review",
                                               "previous_reason": "PRIVATE"}}),
+            (609, None, {"status": "blocked", "reason": "lifecycle_unsupported_repair",
+                         "_lifecycle_block": {"previous_status": "human_review",
+                                              "previous_reason": "source_changed_requires_review"}}),
             (600, None, rejected),
             (601, None, lifecycle_rejection),
             (602, None, blocked),
@@ -200,6 +203,7 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                 (?, ?, 'blocked', ?, ?, 'belgrade', 'material_lifecycle')
             """, (raw, f"material-lifecycle:belgrade:{raw}", json.dumps({
                 "raw_item_id": raw, "reason": "unsupported_repair", "updated_at": date,
+                "closed_before_selection": True,
             }), date))
         for ident, raw, date, city, status, reason, replacement in [
             (2, 500, "2026-11-16T22:15:00Z", "belgrade", "delivered", "sent", 128),
@@ -250,7 +254,9 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
     assert observe_day(snapshot, datetime(2026, 11, 16, 2, tzinfo=UTC))[
         "map_button_coverage"]["confirmed_percent"] is None
     assert report["gpt_deferred_count"] == 6
-    assert report["unsupported_repair_closures"] == {"total": 1, "now_source_changed": 1}
+    assert report["unsupported_repair_closures"] == {
+        "total": 1, "now_source_changed": 1, "before_selection": 1,
+    }
     assert report["owner_review_flow"] == {
         "without_package": 1, "package_without_pending_review": 1, "pending_exact_version": 1,
     }
@@ -260,6 +266,9 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
         {"reason": "lifecycle_unsupported_repair",
          "previous_reason": "policy_requires_human_review",
          "has_post": True, "count": 1},
+        {"reason": "lifecycle_unsupported_repair",
+         "previous_reason": "source_changed_requires_review",
+         "has_post": False, "count": 1},
     ]
     assert report["morning_hold"] == {
         "materials": 3, "published_message_ids": [128], "deadline_exceeded": 1,

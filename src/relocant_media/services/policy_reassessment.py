@@ -1,7 +1,7 @@
 """Guarded reassessment of unresolved editorial decisions without a draft."""
 import hashlib
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,30 @@ from relocant_media.storage.locks import lock_editorial_city
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
 
 
+def reassessment_route(run: EditorialRun) -> Literal["empty", "map", "reader"] | None:
+    """Necessary conditions from the stored run only. Never permission to retry."""
+    if run.delivery_status != "pending" or run.staging_message_id is not None:
+        return None
+    outcome = run.outcome
+    status, reason = outcome.get("status"), outcome.get("reason")
+    if run.post_id is None:
+        if ("_package" in outcome or any(outcome.get(key) is not None
+                                         for key in ("claims", "verification", "draft"))):
+            return None
+        if ((status, reason) == ("skipped", "ranking_rejected")
+                or status == "human_review" and reason in (
+                    "source_auto_publish_disabled", "selection_ungrounded_evidence")):
+            return "empty"
+    elif (status == "human_review" and "_package" in outcome
+          and "_rich_delivery" not in outcome and "_media_delivery" not in outcome):
+        if reason == "event_place_requires_verification":
+            return "map"
+        if (reason == "package_requires_review" and "_owner_reason" not in outcome
+                and "_autonomous_assessment" not in outcome):
+            return "reader"
+    return None
+
+
 def eligible_map_hold(
     session: Session, raw_item_id: int, *, now: datetime | None = None,
 ) -> bool:
@@ -31,10 +55,7 @@ def eligible_map_hold(
     item = session.get(RawItem, raw_item_id, populate_existing=True)
     source = session.get(Source, item.source_id, populate_existing=True) if item else None
     if (run is None or item is None or source is None or not source.enabled
-            or run.delivery_status != "pending" or run.staging_message_id is not None
-            or run.outcome.get("status") != "human_review"
-            or run.outcome.get("reason") != "event_place_requires_verification"
-            or any(key in run.outcome for key in ("_rich_delivery", "_media_delivery"))):
+            or reassessment_route(run) != "map"):
         return False
     try:
         payload = run.outcome["_package"]
@@ -90,12 +111,7 @@ def eligible_reader_category_hold(
     item = session.get(RawItem, raw_id, populate_existing=True)
     source = session.get(Source, item.source_id, populate_existing=True) if item else None
     if (run is None or item is None or source is None or not source.enabled
-            or run.delivery_status != "pending" or run.staging_message_id is not None
-            or run.outcome.get("reason") != "package_requires_review"
-            or run.outcome.get("status") != "human_review"
-            or "_owner_reason" in run.outcome
-            or "_autonomous_assessment" in run.outcome
-            or any(key in run.outcome for key in ("_rich_delivery", "_media_delivery"))):
+            or reassessment_route(run) != "reader"):
         return False
     try:
         payload = run.outcome["_package"]
@@ -134,22 +150,14 @@ def eligible_empty_policy_hold(
     if run is None or item is None or source is None or not source.enabled:
         return False
     outcome = run.outcome
-    if (run.post_id is not None or run.delivery_status != "pending"
-            or run.staging_message_id is not None
-            or any(outcome.get(key) is not None for key in ("claims", "verification", "draft"))
-            or "_package" in outcome):
+    if reassessment_route(run) != "empty":
         return False
-    status, reason = outcome.get("status"), outcome.get("reason")
-    rejected = (status, reason) == ("skipped", "ranking_rejected")
+    rejected = outcome.get("status") == "skipped"
     utility = rejected and local_utility_notice(item.source_id, item.url, item.title, item.body)
     if "_autonomous_assessment" in outcome:
         previous = outcome.get("_previous_policy_hold", {}).get("outcome", {})
         if not utility or previous.get("reason") != "selection_ungrounded_evidence":
             return False
-    if not rejected and (status != "human_review" or reason not in {
-        "source_auto_publish_disabled", "selection_ungrounded_evidence",
-    }):
-        return False
     if evidence_freshness(item.title, item.body, item.published_at, now or datetime.now(UTC),
                           precision=item.published_at_precision, source_type=source.source_type,
                           verified_at=item.ingested_at).action != "keep":

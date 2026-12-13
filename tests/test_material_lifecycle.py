@@ -20,6 +20,7 @@ from relocant_media.ingestion.persistence import capture_collected_batch, sync_s
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.material_lifecycle import (
     MATERIAL_TTL,
+    RETRY_DELAY,
     TASK_TYPE,
     LifecycleBlockedError,
     admit_queued_fallback,
@@ -884,6 +885,60 @@ def test_visible_water_date_preserves_retry_only_if_the_other_evidence_matches(s
         assert sweep.due_ids == ()
         assert state["state"] == "blocked"
     assert session.get(EditorialRun, raw_id) is None
+
+
+def test_due_unsupported_repairs_free_the_slots_in_one_sweep(session):
+    session.add_all([raw(2), raw(3), raw(4)])
+    session.flush()
+    # Two impossible repairs ahead of a possible reassessment and a technical retry.
+    assert before_attempt(session, 4, now=NOW)
+    after_error(session, 4, "ProviderTimeout", now=NOW)
+    for raw_id, reason in enumerate((
+        "source_changed_requires_review", "facts_review_failed", "selection_ungrounded_evidence",
+    ), start=1):
+        session.add(EditorialRun(raw_item_id=raw_id, delivery_status="pending", created_at=NOW,
+            evidence={}, outcome={"status": "human_review", "reason": reason}))
+    session.flush()
+    initial = sweep_materials(session, city="belgrade", now=NOW)
+    assert initial.due_ids == initial.blocked_ids == ()
+    session.commit()
+    statements = []
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(session.bind, "before_cursor_execute", count)
+    try:
+        sweep = sweep_materials(session, city="belgrade", now=NOW+RETRY_DELAY)
+        assert len(statements) <= 4
+    finally:
+        event.remove(session.bind, "before_cursor_execute", count)
+    assert sweep.due_ids == (3, 4)
+    assert sweep.excluded_ids == {1, 2}
+    assert sweep.blocked_ids == (1, 2)
+    for raw_id in (1, 2):
+        state = lifecycle_state(session, raw_id, now=NOW+RETRY_DELAY)
+        assert state["reason"] == "unsupported_repair" and state["closed_before_selection"]
+        assert state["attempts"] == state["audit_attempts"] == state["fallback_attempts"] == 0
+    old = session.get(EditorialRun, 1).outcome["_lifecycle_block"]
+    assert old["previous_reason"] == "source_changed_requires_review"
+    again = sweep_materials(session, city="belgrade", now=NOW+RETRY_DELAY)
+    assert again.due_ids == (3, 4)
+    assert set(again.blocked_ids) == {1, 2}
+
+
+def test_sweep_does_not_cancel_outstanding_owner_request_for_unsupported_repair(session):
+    run = editorial(session, status="human_review", reason="facts_review_failed", post=True)
+    review = Submission(kind="owner_editorial_review", status="postponed",
+                        payload={"raw_item_id": 1})
+    session.add(review)
+    session.flush()
+    sweep_materials(session, city="belgrade", now=NOW)
+    sweep = sweep_materials(session, city="belgrade", now=NOW+RETRY_DELAY)
+    assert sweep.excluded_ids == {1} and not sweep.blocked_ids and not sweep.due_ids
+    assert review.status == "postponed" and "_lifecycle_closure" not in review.payload
+    assert run.outcome["status"] == "human_review"
 
 
 def test_sweep_bulk_loads_5000_synthetic_items_without_n_plus_one(session):

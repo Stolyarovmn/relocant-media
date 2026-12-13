@@ -452,7 +452,23 @@ def test_uncertain_delivery_is_blocked_without_mutating_receipt(engine):
         assert session.get(EditorialRun, 1).delivery_status == "uncertain"
 
 
-def test_existing_post_without_supported_repair_blocks_without_fictitious_attempt(engine):
+def test_possible_repair_still_requires_exact_evidence_before_attempt(engine):
+    rejected(engine, status="human_review", reason="selection_ungrounded_evidence")
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", Provider(engine), NOW)
+    runtime.reconcile()
+    runtime.now = NOW + core.RETRY_DELAY
+    assert runtime.reconcile().due_ids == (1,)
+    # The fixture has no event key. A recognized reason alone must never authorize a retry.
+    result = runtime.process(1, lambda _: pytest.fail("Missing evidence"))
+    assert result["reason"] == "unsupported_repair"
+    assert ledger(engine)["attempts"] == 0
+    assert not ledger(engine).get("closed_before_selection")
+
+
+@pytest.mark.parametrize("sweep_first", [False, True])
+def test_existing_post_without_supported_repair_blocks_without_fictitious_attempt(
+    engine, sweep_first,
+):
     rejected(engine, status="human_review", reason="facts_review_failed")
     with Session(engine) as session:
         post = Post(city="belgrade", category="transport", status="human_review",
@@ -464,6 +480,9 @@ def test_existing_post_without_supported_repair_blocks_without_fictitious_attemp
     runtime = MaterialLifecycleRuntime(engine, "belgrade", Provider(engine), NOW)
     runtime.reconcile()
     runtime.now = NOW + timedelta(minutes=6)
+    if sweep_first:
+        sweep = runtime.reconcile()
+        assert sweep.due_ids == () and sweep.excluded_ids == {1} and sweep.blocked_ids == (1,)
     result = runtime.process(1, lambda _: pytest.fail("Подготовка вернёт старый run без ремонта"))
     assert result["status"] == "blocked"
     assert result["reason"] == "unsupported_repair"

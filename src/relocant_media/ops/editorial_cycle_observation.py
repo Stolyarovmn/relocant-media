@@ -226,6 +226,12 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                     "lifecycle_owner_review_draft_unavailable",
                 } else "other"
                 prior = before_reason if before_reason in OWNER_DECISION_REASONS else "other"
+                if cause == "lifecycle_unsupported_repair" and before_reason in (
+                    "source_changed_requires_review", "selection_ungrounded_evidence",
+                    "selection_brief_missing", "facts_review_failed",
+                    "event_place_requires_verification",
+                ):
+                    prior = before_reason
                 manual_blocks[cause, prior, bool(has_post)] += count
             if (status == "human_review" and delivery == "pending" and has_post
                     and reason in OWNER_DECISION_REASONS):
@@ -240,7 +246,9 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         # has already replaced the visible editorial outcome in an older snapshot.
         repair_closures = db.execute(
             """SELECT COUNT(*), COUNT(CASE WHEN json_extract(e.outcome, '$.reason')
-                                              = 'source_changed_requires_review' THEN 1 END)
+                                              = 'source_changed_requires_review' THEN 1 END),
+                      COUNT(CASE WHEN json_extract(l.details, '$.closed_before_selection')
+                                      = 1 THEN 1 END)
                FROM scheduler_run AS l
                LEFT JOIN editorial_run AS e ON e.raw_item_id = COALESCE(
                    json_extract(l.details, '$.replacement_raw_item_id'),
@@ -347,6 +355,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         "owner_review_flow": owner_flow,
         "unsupported_repair_closures": {
             "total": repair_closures[0], "now_source_changed": repair_closures[1],
+            "before_selection": repair_closures[2],
         },
         "blocked_after_human_review": [
             {"reason": reason, "previous_reason": prior, "has_post": post, "count": count}
