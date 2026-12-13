@@ -132,7 +132,7 @@ def select_candidates(
                 continue
             deadline = (first_attempt_deadlines or {}).get(item.id)
             if (freshness.action == "keep" and deadline is not None
-                    and until < deadline <= until + LOCAL_DEADLINE_WINDOW
+                    and until < deadline and item.id not in (deferred_raw_ids or ())
                     and source.auto_publish and not source.high_risk
                     and queue_scope(item.title, item.body[:500]) == "local"):
                 local_deadlines[item.id] = deadline
@@ -235,13 +235,19 @@ def select_candidates(
                     item.published_at or item.ingested_at, item.id)
         clusters.sort(key=queue_order, reverse=True)
     shortlist = clusters[:limit]
-    due_cluster = min(
+    # Считаем только представителей доступных событий с первой попыткой.
+    urgent_until = until + LOCAL_DEADLINE_WINDOW
+    local_deadline_count = sum(
+        local_deadlines[group[0].raw_item_id] <= urgent_until
+        for group in clusters if group[0].raw_item_id in local_deadlines
+    )
+    first_local = min(
         (cluster for cluster in clusters if cluster[0].raw_item_id in local_deadlines),
         key=lambda cluster: (local_deadlines[cluster[0].raw_item_id], cluster[0].raw_item_id),
         default=None,
     )
-    if due_cluster is not None and due_cluster not in shortlist:
-        shortlist[-1] = due_cluster
+    if first_local is not None and first_local not in shortlist:
+        shortlist[-1] = first_local
     candidates = []
     for cluster in shortlist:
         representative = cluster[0]
@@ -284,8 +290,10 @@ def select_candidates(
         })
         if item.id in local_closure_ids:
             candidates[-1]["local_road_closure"] = True
-        if cluster is due_cluster:
-            candidates[-1]["local_deadline_first_attempt"] = True
+        if cluster is first_local:
+            candidates[-1]["local_first_attempt"] = True
+            if local_deadlines[item.id] <= urgent_until:
+                candidates[-1]["local_deadline_first_attempt"] = True
 
     missing = base.where(RawItem.published_at.is_(None), Source.source_type != GUIDE_SOURCE_TYPE)
     missing_count = session.scalar(select(func.count()).select_from(missing.subquery())) or 0
@@ -307,6 +315,8 @@ def select_candidates(
         "exported_at": datetime.now(UTC).isoformat(),
         "candidate_count": len(candidates),
         "eligible_count": len(clusters),
+        **({"local_deadline_count": local_deadline_count}
+           if first_attempt_deadlines is not None else {}),
         **({"deferred_event_count": deferred_count} if deferred_raw_ids is not None else {}),
         "truncated": len(clusters) > limit,
         **({"freshness_discarded": dict(freshness_discarded)} if freshness_discarded else {}),

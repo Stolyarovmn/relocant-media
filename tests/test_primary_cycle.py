@@ -124,7 +124,8 @@ def test_belgrade_road_notice_reaches_review_despite_national_volume_and_batch_r
     assert report["remaining_count"] > 30
 
 
-def test_local_first_attempt_near_deadline_reaches_review_outside_model_window(queue, tmp_path):
+@pytest.mark.parametrize("age_hours", [2, 5])
+def test_local_first_attempt_reaches_review_outside_model_window(queue, tmp_path, age_hours):
     engine, process = queue
     profile = load_city_profile("belgrade")
     with Session(engine) as session:
@@ -148,9 +149,9 @@ def test_local_first_attempt_near_deadline_reaches_review_outside_model_window(q
                     published_at_precision="instant", ingested_at=NOW - timedelta(hours=age))
             for i, (title, body, age) in enumerate([
                 ("Radovi u Novom Sadu", "Radovi će uticati i na ljude u Beogradu.", 5),
-                ("Rezultati konkursa u Beogradu", "Detalji ovogodišnjeg konkursa.", 5),
+                ("Rezultati konkursa u Beogradu", "Detalji ovogodišnjeg konkursa.", age_hours),
                 ("U Beogradu otvorena nova galerija", "Svečano otvaranje centra.", 6),
-                ("Promenjen radni raspored u Beogradu", "Nova odluka uprave.", 2),
+                ("Promenjen radni raspored u Beogradu", "Nova odluka uprave.", 1),
             ])
         ]
         session.add_all(inserted)
@@ -187,10 +188,35 @@ def test_local_first_attempt_near_deadline_reaches_review_outside_model_window(q
         ),
     )
     assert report["batch_preselection"]["protected_ids"] == [official_id, local_id]
-    assert report["batch_preselection"]["local_deadline_first_attempt_id"] == local_id
+    assert report["batch_preselection"]["local_first_attempt_id"] == local_id
+    assert ("local_deadline_first_attempt_id" in report["batch_preselection"]) == (age_hours == 5)
     assert report["processed_raw_item_ids"][:2] == [official_id, local_id]
     assert len(report["processed_raw_item_ids"]) == 3
     assert not {outside_id, expired_id, fresh_id} & set(report["processed_raw_item_ids"])
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_only_available_local_deadline_can_trigger_a_small_queue_pass(queue, tmp_path, deferred):
+    engine, process = queue
+    with Session(engine) as session:
+        rows = list(session.scalars(select(RawItem).order_by(RawItem.id).limit(4)))
+        for i, row in enumerate(rows):
+            row.title = f"Beograd: vest {i}"
+            row.published_at_precision = "instant"
+        ids = [row.id for row in rows]
+        session.commit()
+    deadlines = {i: NOW + timedelta(minutes=30+i) for i in ids}
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "small", now=NOW,
+        ingest=ingest_ok, process=process, limit=3, allowed_items=lambda: set(ids),
+        lifecycle_due=lambda: ([], set()), first_attempt_deadlines=lambda: deadlines,
+        deferred_items=lambda session: {ids[-1]} if deferred else set(),
+        locality_aliases=("Beograd",), freshness_timezone="Europe/Belgrade",
+        preselect=lambda pool, n: (pool[:n], {}))
+    assert report["remaining_eligible_count"] == 1
+    assert report["remaining_local_deadline_count"] == int(not deferred)
+    (tmp_path / "small/server-report.json").write_text(json.dumps(report))
+    assert _queue_decision(tmp_path / "small", calls=[]) == (
+        (False, "insufficient_backlog") if deferred else (True, "local_deadline"))
 
 
 def test_same_repair_cannot_displace_a_fresh_item_twice(queue, tmp_path):

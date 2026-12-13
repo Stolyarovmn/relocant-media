@@ -214,18 +214,21 @@ def run_cycle(
                 )][:normal_limit]
                 protected_ids = {item["raw_item_id"] for item in protected}
                 pool = [item for item in candidates if item["raw_item_id"] not in protected_ids]
-                local_due = next((item for item in candidates
-                                  if item.get("local_deadline_first_attempt") is True), None)
+                local_first = next((item for item in candidates
+                                    if item.get("local_first_attempt") is True), None)
                 # Срочное местное перекрытие из СМИ сохраняет последний свободный слот.
-                if (local_due is not None and local_due in pool and len(protected) < normal_limit
-                        and (normal_limit - len(protected) > 1
+                free = normal_limit - len(protected)
+                if (local_first is not None and local_first in pool and free > 0
+                        and (free > 1
                              or not any(item.get("local_road_closure") is True for item in pool))):
-                    protected.append(local_due)
-                    pool.remove(local_due)
-                prioritized_local_id = (
-                    local_due["raw_item_id"] if local_due is not None and local_due in protected
-                    else None
-                )
+                    protected.append(local_first)
+                    pool.remove(local_first)
+                local_selection = {}
+                if local_first is not None and local_first in protected:
+                    local_id = local_first["raw_item_id"]
+                    local_selection["local_first_attempt_id"] = local_id
+                    if local_first.get("local_deadline_first_attempt"):
+                        local_selection["local_deadline_first_attempt_id"] = local_id
                 protected_count = len(protected)
                 batch_slots = normal_limit - len(protected)
                 selected, audit = preselect(pool, batch_slots)
@@ -258,8 +261,10 @@ def run_cycle(
                         heartbeat["fallback_required"] = True
                 manifest["batch_preselection"] = {**audit,
                     "protected_ids": [item["raw_item_id"] for item in protected],
-                    **({"local_deadline_first_attempt_id": prioritized_local_id}
-                       if prioritized_local_id is not None else {})}
+                    **local_selection}
+                if selected and selected[0].get("local_road_closure") is True:
+                    # Пересмотр старой карточки не вытесняет защищённое перекрытие.
+                    protected_count += 1
                 manifest["candidates"] = [*protected, *selected]
                 manifest["candidate_count"] = len(manifest["candidates"])
                 heartbeat["batch_preselection"] = manifest["batch_preselection"]
@@ -361,6 +366,11 @@ def run_cycle(
                     excluded_raw_ids=lifecycle_excluded | due_tail,
                     deferred_raw_ids=gpt_deferred.union(gpt_candidate_ids),
                     priority_raw_ids=priority_ids,
+                    first_attempt_deadlines=(first_attempt_deadlines()
+                                             if first_attempt_deadlines and preselect else None),
+                    locality_aliases=locality_aliases,
+                    local_place_aliases=local_place_aliases,
+                    outside_headline_phrases=outside_headline_phrases,
                     freshness_timezone=freshness_timezone)
                 revision_count = session.scalar(select(func.count()).select_from(
                     SourceRevision).join(RawItem).join(Source).where(Source.city == city))
@@ -394,6 +404,7 @@ def run_cycle(
                 remaining_eligible_count=remaining["eligible_count"],
                 remaining_due_count=len(due_tail),
                 remaining_gpt_event_count=remaining["deferred_event_count"],
+                remaining_local_deadline_count=remaining.get("local_deadline_count", 0),
                 missing_published_at_count=remaining["missing_published_at_count"],
                 review_required=collection.get("review_required", 0),
                 revision_snapshots=revision_count)

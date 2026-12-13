@@ -1114,6 +1114,12 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
                   "isolated_format_error" if primary["scope"] == "material_format"
                   else "isolated_material_error")
     if available < 5:
+        # Небольшая очередь сама по себе не требует ещё одного прохода.
+        # Исключение только для подтверждённых местных событий без первой попытки.
+        local_due = report.get("remaining_local_deadline_count")
+        if (failed_id is None and type(local_due) is int and 0 < local_due <= available
+                and not report.get("submissions_only") and not report.get("scope_limited")):
+            return True, "local_deadline"
         return False, "insufficient_backlog"
     return True, reason
 
