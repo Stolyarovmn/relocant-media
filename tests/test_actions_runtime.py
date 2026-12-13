@@ -1307,6 +1307,67 @@ def _recovered_http_report():
     return report, calls
 
 
+def _closed_citations_report():
+    report, calls = _recovered_http_report()
+    hosted = report["hosted_gpt_fallback"]
+    hosted.update(model_calls=6, materials=[
+        dict(raw_item_id=key, status="blocked", reason="ungrounded_citation",
+             lifecycle_state="blocked", lifecycle_reason="separate_publication_approval_required")
+        for key in (8, 7)
+    ])
+    reserve = calls.pop()
+    for second, task in enumerate(["rank", "claims", "claims"] * 2, start=10):
+        calls.append({**reserve, "task": task,
+                      "occurred_at": f"2026-12-13T09:21:{second}+00:00"})
+    return report, calls
+
+
+@pytest.mark.parametrize("problem", [
+    "missing_card", "duplicate", "mixed", "other_reason", "other_block", "uncommitted",
+    "wrong_task", "missing_call", "wrong_order", "other_model", "before_failure",
+    "not_recovered", "quota", "reserve_error", "missing_stamp", "incomplete_group",
+])
+def test_closed_citations_require_all_receipts_and_consistent_audit(tmp_path, problem):
+    report, calls = _closed_citations_report()
+    hosted = report["hosted_gpt_fallback"]
+    other, failed = hosted["materials"]
+    if problem == "missing_card":
+        failed["raw_item_id"] = 42
+    elif problem == "duplicate":
+        other["raw_item_id"] = 7
+    elif problem == "mixed":
+        other.update(status="skipped", reason="ranking_rejected")
+    elif problem == "other_reason":
+        failed["reason"] = "draft_coverage_ungrounded"
+    elif problem == "other_block":
+        failed["lifecycle_reason"] = "delivery_reconciliation_required"
+    elif problem == "uncommitted":
+        other["lifecycle_state"] = "waiting"
+    elif problem == "wrong_task":
+        calls[-1]["task"] = "draft"
+    elif problem == "missing_call":
+        calls.pop()
+    elif problem == "wrong_order":
+        calls[-1], calls[-2] = calls[-2], calls[-1]
+    elif problem == "other_model":
+        calls[-1]["model"] = "other"
+    elif problem == "before_failure":
+        calls[2]["occurred_at"] = calls[0]["occurred_at"]
+    elif problem == "not_recovered":
+        calls.pop(1)
+    elif problem == "quota":
+        calls[0]["error_phase"] = "http_error_429"
+    elif problem == "reserve_error":
+        calls[-1]["status"] = "failed"
+    elif problem == "missing_stamp":
+        calls[-1].pop("occurred_at")
+    elif problem == "incomplete_group":
+        hosted["model_calls"] -= 1
+        calls.pop()
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert not runtime._queue_decision(tmp_path, calls=calls)[0]
+
+
 def _closed_ranking_report():
     report, calls = _recovered_http_report()
     report["hosted_gpt_fallback"]["materials"][0].update(
@@ -1407,6 +1468,7 @@ def test_http_recovery_requires_model_and_completed_reserve(tmp_path, problem):
     (_isolated_worker_report, "isolated_fallback_error"),
     (_recovered_http_report, "recovered_gemini_5xx"),
     (_closed_ranking_report, "recovered_gemini_5xx"),
+    (_closed_citations_report, "recovered_gemini_5xx"),
 ])
 def test_auto_resumes_for_other_material_after_confirmed_recovery(
         context, tmp_path, monkeypatch, capsys, scenario, reason):
