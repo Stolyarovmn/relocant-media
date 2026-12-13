@@ -521,6 +521,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         route = attempts.get("media_early_route") if isinstance(attempts, dict) else None
         if first_attempts and route in (
             "reserved", "protected", "advanced", "after_miss", "selected",
+            "fallback_advanced", "fallback_after_miss",
             "no_slot", "outside_pool", "not_ranked", "not_eligible", "kept_selection",
         ):
             first_attempts["media_early_route"] = route

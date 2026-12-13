@@ -127,13 +127,35 @@ def test_early_media_use_model_order_without_displacing_other_selected_topics():
     assert choose(rows, Provider(), limit=3)[0] == rows[::-1][:3]
 
 
-def test_early_media_keep_other_classes_and_provider_fallback():
+def test_early_media_keep_other_classes_and_invalid_ranking():
     rows = candidates(6)
     rows[1]["early_media_order"] = 0
     assert choose(rows, Provider(), limit=1)[0] == [rows[-1]]
     rows[0]["later_media"] = True
     selected, audit = choose(rows, Provider(response="bad"), limit=1)
     assert selected == rows[:1] and "advanced_media_id" not in audit
+
+
+def test_provider_failure_uses_nearest_eligible_early_deadline_and_keeps_error():
+    from relocant_media.ai.batch_preselection import provider_handoff
+
+    rows = candidates(9)
+    rows[0]["later_media"] = True
+    rows[2]["early_media_order"] = 2
+    rows[3]["early_media_order"] = 0
+    rows[3]["evidence"]["published_at"] = (NOW + timedelta(days=1)).isoformat()
+    rows[4]["early_media_order"] = False
+    rows[5]["early_media_order"] = 1
+    provider = Provider(error=RuntimeError("PRIVATE"))
+    selected, audit = choose(rows, provider, limit=2)
+    assert len(provider.calls) == 1 and audit["status"] == "fallback"
+    assert provider_handoff(audit) and "PRIVATE" not in json.dumps(audit)
+    assert selected == [rows[5], rows[1]]
+    assert audit["advanced_media_id"] == 6
+    assert audit["deferred_ids"] == [1, 3, 5, 7, 8, 9]
+    del rows[0]["later_media"]
+    selected, audit = choose(rows, provider, limit=2)
+    assert selected == rows[:2] and "advanced_media_id" not in audit
 
 
 def test_provider_error_is_sanitized_and_keeps_current_order():
