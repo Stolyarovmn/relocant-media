@@ -216,6 +216,61 @@ def test_hosted_fallback_uses_reserved_attempt_and_keeps_saved_decision(fallback
     assert calls == [raw_id]
 
 
+def test_spent_gpt_attempt_preserves_primary_repair_even_on_stale_claim(fallback_session):
+    from relocant_media.domain.dedup import event_key
+    from relocant_media.ops.gpt_fallback_worker import FallbackClaimError, _claim_fallback
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+    from relocant_media.services.editorial import _candidate, _snapshot_member
+    from relocant_media.services.editorial import _document as document
+
+    session, raw, run = fallback_session
+    engine, raw_id, cycle_id = session.get_bind(), raw.id, run.id
+    start = NOW - timedelta(minutes=6)
+    assert before_attempt(session, raw_id, now=start)
+    after_error(session, raw_id, "GeminiWorkerError", now=start)
+    session.commit()
+
+    def prepare(selected_id):
+        assert selected_id == raw_id
+        with Session(engine) as worker:
+            item = worker.get(RawItem, raw_id)
+            source = worker.get(Source, item.source_id)
+            evidence = {**document(item).model_dump(mode="json"), "city": source.city,
+                        "documents": [_snapshot_member(item, source)],
+                        "event_key": event_key(_candidate(item))}
+            outcome = {"status": "human_review", "reason": "selection_ungrounded_evidence"}
+            worker.add(EditorialRun(raw_item_id=raw_id, created_at=NOW, evidence=evidence,
+                                    delivery_status="pending", outcome=outcome))
+            worker.commit()
+        return {"raw_item_id": raw_id, **outcome}
+
+    first = run_hosted_fallback(engine, cycle_id, prepare=prepare, check_access=lambda: None,
+                                can_start=lambda: True, clock=lambda: NOW)
+    assert first["materials"][0]["lifecycle_state"] == "waiting"
+    session.expire_all()
+    retry = NOW + timedelta(minutes=6)
+    saved = copy.deepcopy(lifecycle_state(session, raw_id, now=NOW))
+    assert (saved["next_action"], saved["attempts"], saved["fallback_attempts"]) == ("repair", 1, 1)
+    assert raw_id not in gpt_fallback.pending_gpt_ids(session, now=NOW)
+    assert gpt_fallback.build_request(session, now=NOW) is None
+    session.commit()
+    replay = run_hosted_fallback(engine, cycle_id, prepare=prepare, clock=lambda: NOW,
+        check_access=lambda: pytest.fail("No new GPT access"), can_start=lambda: True)
+    assert replay["status"] == "no_pending_candidates"
+
+    # A request exported before the first reply may still arrive after that reply.
+    with pytest.raises(FallbackClaimError):
+        _claim_fallback(session, raw_id, now=NOW)
+    assert not before_attempt(session, raw_id, now=NOW, channel="fallback")
+    assert lifecycle_state(session, raw_id, now=NOW) == saved
+    assert sweep_materials(session, city="belgrade", now=retry).due_ids == (raw_id,)
+    assert before_attempt(session, raw_id, now=retry)
+    closed = after_error(session, raw_id, "GeminiWorkerError", now=retry).details
+    assert (closed["attempts"], closed["fallback_attempts"]) == (2, 1)
+    assert closed["reason"] == "attempt_budget_exhausted"
+    assert gpt_fallback.build_request(session, now=retry) is None
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_hosted_failure_is_scoped_only_for_live_evidence_changes(fallback_session, changed):
     from relocant_media.ai.independent_reviews import require_unchanged_review_sources

@@ -11,6 +11,27 @@ from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.provider import StructuredOutputError
 
 
+def lifecycle_at_error(data: object) -> dict[str, Any]:
+    """Allowlisted ledger snapshot at primary failure, before any hosted GPT claim."""
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, Any] = {}
+    for key in ("attempts", "fallback_attempts", "audit_attempts", "flight_review_attempts"):
+        value = data.get(key)
+        if type(value) is int and 0 <= value <= 3:
+            result[key] = value
+    if data.get("state") in ("waiting", "waiting_fallback", "processing", "blocked", "published"):
+        result["state"] = data["state"]
+    if data.get("reason") in (
+        "attempt_budget_exhausted", "primary_attempt_budget_exhausted", "processing_error",
+        "fallback_attempt_failed", "fallback_deadline_exceeded", "material_deadline_exceeded",
+        "source_or_evidence_changed", "separate_publication_approval_required",
+        "delivery_reconciliation_required", "rejection_audit_error",
+    ):
+        result["reason"] = data["reason"]
+    return {"lifecycle_at_error": result} if result else {}
+
+
 def material_failure(error: Exception) -> dict[str, Any]:
     frame = error.__traceback__
     while frame is not None and frame.tb_next is not None:

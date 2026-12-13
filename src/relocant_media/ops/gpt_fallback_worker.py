@@ -55,6 +55,7 @@ from relocant_media.services.material_lifecycle import (
     LifecycleBlockedError,
     _read_record,
     admit_queued_fallback,
+    fallback_attempt_spent,
 )
 from relocant_media.services.package_import import import_package
 from relocant_media.services.policy_reassessment import (
@@ -343,8 +344,12 @@ def _claim_fallback(
             raise FallbackClaimError("delivery_reconciliation_required")
         return None
     record = _read_record(session, raw_id)
-    if record is not None and record.details.get("state") == "processing":
-        if lifecycle_state(session, raw_id, now=now)["state"] == "processing":
+    if record is not None and (record.details.get("state") == "processing"
+                               or fallback_attempt_spent(record)):
+        # Reconcile receipts and deadlines first. Never archive an already-used
+        # GPT decision or close its waiting primary repair on a stale claim.
+        state = lifecycle_state(session, raw_id, now=now)
+        if state["state"] == "processing" or fallback_attempt_spent(record):
             _deny_fallback_claim(session, raw_id, "attempt_not_available")
     retry_snapshot = can_retry_snapshot(session, raw_id, now=now)
     if retry_snapshot and not archive_for_retry(session, raw_id, now=now):

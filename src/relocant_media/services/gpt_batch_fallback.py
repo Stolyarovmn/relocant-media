@@ -39,7 +39,11 @@ from relocant_media.services.gpt_fallback import (
     build_request,
     refresh_target,
 )
-from relocant_media.services.material_lifecycle import FALLBACK_WAIT, is_terminal_blocked
+from relocant_media.services.material_lifecycle import (
+    FALLBACK_WAIT,
+    can_offer_fallback,
+    is_terminal_blocked,
+)
 from relocant_media.sources.registry import SourceConfig
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 
@@ -193,7 +197,7 @@ def _briefs(
     return {
         item.id: brief
         for item, source in rows
-        if not is_terminal_blocked(session, item.id, now=now)
+        if can_offer_fallback(session, item.id, now=now)
         and (brief := _brief(item, source, now=now, profile=profile, registry=registry))
         is not None
     }
