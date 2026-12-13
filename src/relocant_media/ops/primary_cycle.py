@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import json
 import os
-import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,8 +16,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.batch_preselection import provider_handoff
 from relocant_media.ai.jev import jev_enabled, rank_shadow
-from relocant_media.domain.freshness import GUIDE_SOURCE_TYPE
-from relocant_media.ops.candidates_cli import aware_datetime, select_candidates
+from relocant_media.ops.candidates_cli import aware_datetime, protected_source, select_candidates
 from relocant_media.ops.material_errors import (
     isolated_material_error,
     lifecycle_at_error,
@@ -181,6 +179,8 @@ def run_cycle(
                 # Просроченные/закрытые материалы и ещё не наступившие повторы
                 # исключаются независимо от наличия резервного обработчика.
                 deferred = gpt_deferred | lifecycle_excluded | isolated | set(due_ids)
+                deadlines = (dict(first_attempt_deadlines())
+                             if first_attempt_deadlines and preselect else None)
                 manifest = select_candidates(session, city=city,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]),
@@ -191,8 +191,7 @@ def run_cycle(
                     locality_aliases=locality_aliases,
                     local_place_aliases=local_place_aliases,
                     local_sports_club_aliases=local_sports_club_aliases,
-                    first_attempt_deadlines=(first_attempt_deadlines()
-                                             if first_attempt_deadlines and preselect else None),
+                    first_attempt_deadlines=deadlines,
                     outside_headline_phrases=outside_headline_phrases,
                     freshness_timezone=freshness_timezone,
                     source_priorities=candidate_priorities() if candidate_priorities else None)
@@ -201,16 +200,14 @@ def run_cycle(
             gpt_waiting = False
             gpt_candidate_ids: list[int] = []
             protected_count = 0
+            early_ids: set[int] = set()
             if preselect is not None:
                 next_stage("batch_preselection")
                 candidates = manifest["candidates"]
                 protected = [candidate for candidate in candidates if (
                     candidate["raw_item_id"] in priority_ids
-                    or candidate["source"]["type"] == GUIDE_SOURCE_TYPE
-                    or candidate["source"]["ownership"] == "official" and re.search(
-                        r"obustav|izmen.*saobra|preusmer|затвор|обустав|измен.*саобра",
-                        candidate["evidence"]["title"], re.IGNORECASE,
-                    )
+                    or protected_source(candidate["source"]["ownership"],
+                                        candidate["source"]["type"], candidate["evidence"]["title"])
                 )][:normal_limit]
                 protected_ids = {item["raw_item_id"] for item in protected}
                 pool = [item for item in candidates if item["raw_item_id"] not in protected_ids]
@@ -229,6 +226,17 @@ def run_cycle(
                     local_selection["local_first_attempt_id"] = local_id
                     if local_first.get("local_deadline_first_attempt"):
                         local_selection["local_deadline_first_attempt_id"] = local_id
+                rescue = next((item for item in candidates if item.get("first_attempt_rescue")),
+                              None)
+                # Оставляем обычному отбору хотя бы одно место, в том числе для перекрытия.
+                if rescue is not None:
+                    if rescue in pool and normal_limit - len(protected) >= 2:
+                        protected.append(rescue)
+                        pool.remove(rescue)
+                    if rescue in protected:
+                        local_selection["first_attempt_rescue_id"] = rescue["raw_item_id"]
+                        local_selection["first_attempt_rescue_scope"] = rescue[
+                            "first_attempt_rescue"]
                 protected_count = len(protected)
                 batch_slots = normal_limit - len(protected)
                 selected, audit = preselect(pool, batch_slots)
@@ -266,6 +274,16 @@ def run_cycle(
                     # Пересмотр старой карточки не вытесняет защищённое перекрытие.
                     protected_count += 1
                 manifest["candidates"] = [*protected, *selected]
+                if (rescue is not None and rescue in protected
+                        and rescue["raw_item_id"] not in protected_ids
+                        and selected and selected[0].get("local_road_closure") is True):
+                    # Последний добавленный кандидат не обгоняет срочное перекрытие.
+                    manifest["candidates"] = [*protected[:-1], selected[0], rescue, *selected[1:]]
+                if ("local_deadline_first_attempt_id" in local_selection
+                        or "first_attempt_rescue_id" in local_selection):
+                    # До возможной паузы по квоте успеваем начать срочные темы.
+                    early_ids = {item["raw_item_id"]
+                                 for item in manifest["candidates"][:protected_count]}
                 manifest["candidate_count"] = len(manifest["candidates"])
                 heartbeat["batch_preselection"] = manifest["batch_preselection"]
             if reassessment_ids is not None and not gpt_waiting:
@@ -275,8 +293,11 @@ def run_cycle(
                 occupied.update(corrections)
                 policy_holds = [i for i in dict.fromkeys(policy_holds)
                                 if i not in occupied and (allowed is None or i in allowed)]
-                # Repair one previously stalled decision even if the fresh queue is full.
-                if corrections and protected_count < normal_limit:
+                # Для пересмотра выделяем одно место. При срочной нагрузке два
+                # назначенных повтора уже исчерпали резерв, свободные места можно занять.
+                if (corrections and protected_count < normal_limit
+                        and (not early_ids or len(retry_ids) < 2
+                             or len(manifest["candidates"]) < normal_limit)):
                     manifest["candidates"].insert(0, {
                         "raw_item_id": corrections[0], "reassessment": True,
                     })
@@ -295,6 +316,8 @@ def run_cycle(
                 ]
                 manifest["candidate_count"] = len(manifest["candidates"])
                 heartbeat["lifecycle_due_count"] = len(due)
+            if early_ids:
+                manifest["candidates"].sort(key=lambda item: item["raw_item_id"] not in early_ids)
             reassessments = sum(c.get("reassessment") is True for c in manifest["candidates"])
             heartbeat["queue_selection"] = {
                 "fresh": len(manifest["candidates"]) - len(retry_ids) - reassessments,
@@ -351,6 +374,26 @@ def run_cycle(
                     processed.append(raw_id)
             next_stage("remaining_scan")
             with Session(engine) as session:
+                if deadlines is not None:
+                    # Отбор и даже вызов process не доказывают начало попытки.
+                    # Квота или истечение срока могут остановить её до захвата.
+                    first_ids = [row["raw_item_id"] for row in manifest["candidates"]
+                                 if row["raw_item_id"] in deadlines]
+                    started = 0
+                    for first_id in first_ids:
+                        record = _read_record(session, first_id)
+                        attempts = record.details.get("attempts") if record else None
+                        if type(attempts) is int and attempts > 0:
+                            started += 1
+                    heartbeat["first_attempts"] = {
+                        "selected": len(first_ids), "started": started,
+                        "urgent_local": manifest["local_deadline_count"],
+                        "urgent_media": manifest["media_deadline_count"],
+                    }
+                    if first_ids:
+                        closest = min(deadlines[key] for key in first_ids)
+                        heartbeat["first_attempts"]["min_seconds_at_window_end"] = max(
+                            0, int((closest - aware_datetime(window["until"])).total_seconds()))
                 # Повторный sweep учитывает только что завершённые попытки.
                 if lifecycle_due:
                     remaining_due, lifecycle_excluded = lifecycle_due()
@@ -405,6 +448,7 @@ def run_cycle(
                 remaining_due_count=len(due_tail),
                 remaining_gpt_event_count=remaining["deferred_event_count"],
                 remaining_local_deadline_count=remaining.get("local_deadline_count", 0),
+                remaining_media_deadline_count=remaining.get("media_deadline_count", 0),
                 missing_published_at_count=remaining["missing_published_at_count"],
                 review_required=collection.get("review_required", 0),
                 revision_snapshots=revision_count)

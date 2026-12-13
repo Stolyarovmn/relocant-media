@@ -21,7 +21,7 @@ from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.material_lifecycle import lifecycle_state
 from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
 from relocant_media.sources.registry import load_source_file
-from relocant_media.storage.models import EditorialRun, RawItem
+from relocant_media.storage.models import EditorialRun, RawItem, Source
 from relocant_media.storage.sqlite_schema import initialize_sqlite
 
 editorial_session = _editorial_session
@@ -193,6 +193,178 @@ def test_local_first_attempt_reaches_review_outside_model_window(queue, tmp_path
     assert report["processed_raw_item_ids"][:2] == [official_id, local_id]
     assert len(report["processed_raw_item_ids"]) == 3
     assert not {outside_id, expired_id, fresh_id} & set(report["processed_raw_item_ids"])
+
+
+@pytest.mark.parametrize("second_local", [True, False])
+def test_two_first_attempts_before_retries_even_beyond_shortlist(queue, tmp_path, second_local):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id).limit(3)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = []
+        for i, title in enumerate([
+            "Radovi u Novom Sadu", "Prijave za studente", "Promene u Beogradu",
+            "Izložba u Beogradu" if second_local else "Rezultati konkursa",
+            "Izmena u Beogradu", "Već zatvoreno", "Ranije objavljeno",
+        ]):
+            rows.append(RawItem(
+                source_id=media.id, external_id=f"older-{i}", url=f"https://nova.rs/old/{i}/",
+                title=title, body=f"Detalji saopštenja {i}.", published_at_precision="instant",
+                published_at=NOW - timedelta(hours=5), ingested_at=NOW - timedelta(hours=5)))
+        session.add_all(rows)
+        for i in range(35):
+            session.add(RawItem(
+                source_id=media.id, external_id=f"newer-{i}", url=f"https://nova.rs/new/{i}/",
+                title=f"Novi rezultati {i}", body=f"Novosti sa takmičenja {i}.",
+                published_at=NOW - timedelta(minutes=10), published_at_precision="instant"))
+        session.flush()
+        outside, other, local, second, held, expired, later = [r.id for r in rows]
+        session.commit()
+    deadlines = {key: NOW + timedelta(minutes=minutes) for key, minutes in (
+        (outside, 3), (other, 25), (local, 15), (second, 80), (held, 5), (expired, 0),
+        (later, 61))}
+    called = []
+    batch = []
+
+    def process_with_quota(raw_id):
+        called.append(raw_id)
+        return process(raw_id) if len(called) <= 2 else {"status": "quota_deferred"}
+
+    def preselect(pool, slots):
+        batch.append(slots)
+        return pool[:slots], {}
+
+    report = run_cycle(
+        engine, city="belgrade", output=tmp_path / "pressure", now=NOW,
+        ingest=ingest_ok, process=process_with_quota, newest_first=True, preselect=preselect,
+        lifecycle_due=lambda: (ids[:2], {expired}), deferred_items=lambda session: {held},
+        first_attempt_deadlines=lambda: deadlines, reassessment_ids=lambda: ([ids[2]], []),
+        freshness_timezone="Europe/Belgrade", locality_aliases=("Beograd",),
+        outside_headline_phrases=("u Novom Sadu",),
+    )
+    expected = [local, second if second_local else other]
+    assert called[:2] == expected
+    assert report["processed_raw_item_ids"] == expected
+    assert len(called) == len(set(called)) == 5 and set(ids[:2]) <= set(called)
+    assert report["batch_preselection"]["full_review_ids"] == called
+    assert batch == [1]
+    assert report["queue_selection"] == {"fresh": 3, "retries_and_audits": 2, "reassessments": 0}
+    assert report["quota_deferred_count"] == 3
+    assert not {outside, expired, held, later} & set(called)
+    assert report["batch_preselection"]["first_attempt_rescue_scope"] == (
+        "local" if second_local else "media")
+    assert report["first_attempts"]["urgent_local"] == (2 if second_local else 1)
+    assert report["first_attempts"]["urgent_media"] == 1
+    assert report["remaining_media_deadline_count"] == int(second_local)
+
+
+def test_extra_deadline_preserves_private_and_transport_order(queue, tmp_path):
+    engine, process = queue
+    profile = load_city_profile("belgrade")
+    with Session(engine) as session:
+        tip, warning, retry = list(session.scalars(select(RawItem).order_by(RawItem.id).limit(3)))
+        warning.title = "Obustava saobraćaja u Geteovoj ulici"
+        media = load_source_file(Path("cities/belgrade/sources/media_n1_srbija.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = [
+            RawItem(source_id=media.id, external_id=str(i), url=f"https://n1info.rs/vesti/{i}/",
+                    title=title, body=body, published_at=NOW - timedelta(hours=4),
+                    published_at_precision="instant")
+            for i, (title, body) in enumerate([
+                ("Na Zvezdari deo ulice zatvoren zbog bezbednosti",
+                 "Saobraćajna policija zatvorila je deo ulice kod raskrsnice na Zvezdari."),
+                ("Statistika za ovu godinu", "Objavljene su nove procene."),
+            ])
+        ]
+        session.add_all(rows)
+        session.flush()
+        priority, disruption, repeated = tip.id, warning.id, retry.id
+        road, deadline = [r.id for r in rows]
+        session.commit()
+
+    def pick_road(pool, slots):
+        assert slots == 1
+        return [next(row for row in pool if row.get("local_road_closure"))], {}
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "mixed", now=NOW,
+        ingest=ingest_ok, process=process, newest_first=True, preselect=pick_road,
+        lifecycle_due=lambda: ([repeated], set()), priority_items=lambda: {priority},
+        first_attempt_deadlines=lambda: {deadline: NOW + timedelta(minutes=30)},
+        locality_aliases=profile.geography.city_aliases,
+        local_place_aliases=load_queue_place_aliases("belgrade"),
+        freshness_timezone=profile.timezone)
+    assert result["processed_raw_item_ids"] == [priority, disruption, road, deadline, repeated]
+
+
+def test_first_attempt_counter_uses_claim_even_on_failure_but_not_quota(queue, tmp_path):
+    engine, _ = queue
+    with Session(engine) as session:
+        rows = list(session.scalars(select(RawItem).order_by(RawItem.id).limit(3)))
+        for i, row in enumerate(rows):
+            row.title = f"Beograd: obaveštenje za grupu {i}"
+            row.published_at_precision = "instant"
+            row.ingested_at = row.published_at = NOW - timedelta(hours=5, minutes=15-i)
+            lifecycle_state(session, row.id, now=row.ingested_at)
+        ids = [row.id for row in rows]
+        session.commit()
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=NOW)
+    deadlines = {}
+
+    def reconcile():
+        sweep = runtime.reconcile()
+        deadlines.clear()
+        deadlines.update(sweep.first_attempt_deadlines)
+        return list(sweep.due_ids), set(sweep.excluded_ids)
+
+    def fail(_):
+        raise ValueError("Ошибка после начала попытки")
+
+    def process(raw_id):
+        if raw_id == ids[0]:
+            return runtime.process(raw_id, fail)
+        return {"status": "quota_deferred"}
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "claims", now=NOW,
+        ingest=ingest_ok, process=process, continue_on_error=True, allowed_items=lambda: set(ids),
+        lifecycle_due=reconcile, first_attempt_deadlines=lambda: deadlines,
+        locality_aliases=("Beograd",), freshness_timezone="Europe/Belgrade",
+        preselect=lambda pool, n: (pool[:n], {}))
+    assert result["processed_raw_item_ids"] == []
+    assert result["quota_deferred_count"] == 2
+    assert result["first_attempts"] == {"selected": 3, "started": 1, "urgent_local": 3,
+                                        "urgent_media": 0, "min_seconds_at_window_end": 2700}
+    assert result["remaining_local_deadline_count"] == 2
+
+
+@pytest.mark.parametrize("restricted", ["high_risk", "manual", "outside", "late", "deferred"])
+def test_urgent_media_respects_source_geography_and_deadline(queue, tmp_path, restricted):
+    engine, process = queue
+    with Session(engine) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_n1_srbija.yaml"))
+        sync_source(session, "belgrade", media)
+        source = session.get(Source, media.id)
+        if restricted == "high_risk":
+            source.high_risk = True
+        if restricted == "manual":
+            source.auto_publish = False
+        row = RawItem(source_id=media.id, external_id="old", url="https://n1info.rs/old/",
+                      title="Radovi u Novom Sadu" if restricted == "outside" else "Nove mere",
+                      body="Veza sa Beogradom" if restricted == "outside" else "Vest",
+                      published_at=NOW - timedelta(hours=5), published_at_precision="instant")
+        session.add(row)
+        session.commit()
+        key = row.id
+    deadline = NOW + timedelta(seconds=3601 if restricted == "late" else 600)
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "skip", now=NOW,
+        ingest=ingest_ok, process=process, newest_first=True,
+        preselect=lambda pool, n: (pool[:n], {}),
+        deferred_items=lambda session: {key} if restricted == "deferred" else set(),
+        first_attempt_deadlines=lambda: {key: deadline}, freshness_timezone="Europe/Belgrade",
+        locality_aliases=("Beograd",), outside_headline_phrases=("u Novom Sadu",))
+    assert key not in result["processed_raw_item_ids"]
+    assert result["remaining_media_deadline_count"] == 0
+    assert "first_attempt_rescue_id" not in result["batch_preselection"]
 
 
 @pytest.mark.parametrize("deferred", [True, False])

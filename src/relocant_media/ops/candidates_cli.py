@@ -27,6 +27,16 @@ from relocant_media.storage.models import EditorialRun, RawItem, Source
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
 
 LOCAL_DEADLINE_WINDOW = timedelta(hours=2)
+# В аудите интервал между полными проходами достигал 51 минуты.
+FIRST_ATTEMPT_WINDOW = timedelta(hours=1)
+_TRANSPORT_DISRUPTION = re.compile(
+    r"obustav|izmen.*saobra|preusmer|затвор|обустав|измен.*саобра", re.I,
+)
+
+
+def protected_source(ownership: str, source_type: str, title: str) -> bool:
+    return (source_type == GUIDE_SOURCE_TYPE
+            or ownership == "official" and bool(_TRANSPORT_DISRUPTION.search(title)))
 
 
 def aware_datetime(value: str) -> datetime:
@@ -115,9 +125,11 @@ def select_candidates(
     freshness_discarded: Counter[str] = Counter()
     retained = []
     local_deadlines: dict[int, datetime] = {}
+    media_deadlines: dict[int, datetime] = {}
     queue_scope = queue_scope_matcher(
         (*locality_aliases, *local_place_aliases), outside_headline_phrases,
     )
+    outside_title = queue_scope_matcher((), outside_headline_phrases)
     for item, source in queried:
         assert item.published_at is not None
         if (freshness_timezone is not None and source.ownership in {"official", "media"}
@@ -133,9 +145,16 @@ def select_candidates(
             deadline = (first_attempt_deadlines or {}).get(item.id)
             if (freshness.action == "keep" and deadline is not None
                     and until < deadline and item.id not in (deferred_raw_ids or ())
-                    and source.auto_publish and not source.high_risk
-                    and queue_scope(item.title, item.body[:500]) == "local"):
-                local_deadlines[item.id] = deadline
+                    and source.auto_publish and not source.high_risk):
+                scope = queue_scope(item.title, item.body[:500])
+                if scope == "local":
+                    local_deadlines[item.id] = deadline
+                elif (scope == "unknown" and source.ownership == "media"
+                      and source.source_type == "news_media"
+                      and deadline <= until + FIRST_ATTEMPT_WINDOW
+                      and outside_title(item.title, "") != "outside"):
+                    # Упоминание Белграда в тексте не отменяет чужой город в заголовке.
+                    media_deadlines[item.id] = deadline
         if item.published_at_precision == "day":
             lower, upper = publication_interval(item.published_at, "day")
             if lower < until and upper > since:
@@ -209,8 +228,7 @@ def select_candidates(
         ) -> tuple[int, int, int, int, datetime | None, int]:
             item, source = by_id[group[0].raw_item_id]
             # Direct transport disruptions retain precedence over leisure mentions.
-            disruption = re.search(r"obustav|izmen.*saobra|preusmer|затвор|обустав|измен.*саобра",
-                                   item.title.casefold())
+            disruption = _TRANSPORT_DISRUPTION.search(item.title)
             private_priority = any(member.raw_item_id in priority_ids for member in group)
             guide = source.source_type == GUIDE_SOURCE_TYPE
             lead = item.title + "\n" + item.body[:500]
@@ -237,17 +255,32 @@ def select_candidates(
     shortlist = clusters[:limit]
     # Считаем только представителей доступных событий с первой попыткой.
     urgent_until = until + LOCAL_DEADLINE_WINDOW
-    local_deadline_count = sum(
-        local_deadlines[group[0].raw_item_id] <= urgent_until
-        for group in clusters if group[0].raw_item_id in local_deadlines
-    )
-    first_local = min(
-        (cluster for cluster in clusters if cluster[0].raw_item_id in local_deadlines),
-        key=lambda cluster: (local_deadlines[cluster[0].raw_item_id], cluster[0].raw_item_id),
-        default=None,
-    )
-    if first_local is not None and first_local not in shortlist:
-        shortlist[-1] = first_local
+    representatives = {group[0].raw_item_id: group for group in clusters}
+    local = sorted((deadline, key) for key, deadline in local_deadlines.items()
+                   if key in representatives)
+    urgent = [(deadline, key) for deadline, key in local if deadline <= urgent_until]
+    media_due = sorted((deadline, key) for key, deadline in media_deadlines.items()
+                       if key in representatives)
+    first_local = local[0][1] if local else None
+    # Одно дополнительное место. Сначала второе срочное городское событие.
+    rescue = urgent[1:2] or media_due[:1]
+    rescue_id = rescue[0][1] if rescue else None
+    reserved: set[int] = set()
+    for key in (first_local, rescue_id):
+        if key is None:
+            continue
+        reserved.add(key)
+        if representatives[key] in shortlist:
+            continue
+        for index in reversed(range(len(shortlist))):
+            slot = shortlist[index]
+            item, source = by_id[slot[0].raw_item_id]
+            if (item.id in reserved or item.id in local_closure_ids
+                    or any(member.raw_item_id in priority_ids for member in slot)
+                    or protected_source(source.ownership, source.source_type, item.title)):
+                continue
+            shortlist[index] = representatives[key]
+            break
     candidates = []
     for cluster in shortlist:
         representative = cluster[0]
@@ -290,10 +323,13 @@ def select_candidates(
         })
         if item.id in local_closure_ids:
             candidates[-1]["local_road_closure"] = True
-        if cluster is first_local:
+        if item.id == first_local:
             candidates[-1]["local_first_attempt"] = True
             if local_deadlines[item.id] <= urgent_until:
                 candidates[-1]["local_deadline_first_attempt"] = True
+        if item.id == rescue_id:
+            candidates[-1]["first_attempt_rescue"] = (
+                "local" if item.id in local_deadlines else "media")
 
     missing = base.where(RawItem.published_at.is_(None), Source.source_type != GUIDE_SOURCE_TYPE)
     missing_count = session.scalar(select(func.count()).select_from(missing.subquery())) or 0
@@ -315,7 +351,7 @@ def select_candidates(
         "exported_at": datetime.now(UTC).isoformat(),
         "candidate_count": len(candidates),
         "eligible_count": len(clusters),
-        **({"local_deadline_count": local_deadline_count}
+        **({"local_deadline_count": len(urgent), "media_deadline_count": len(media_due)}
            if first_attempt_deadlines is not None else {}),
         **({"deferred_event_count": deferred_count} if deferred_raw_ids is not None else {}),
         "truncated": len(clusters) > limit,
