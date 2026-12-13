@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from relocant_media.ai.diagnostics import AI_PHASES
+from relocant_media.ai.diagnostics import AI_PHASES, review_format_summary
 from relocant_media.domain.audience import local_road_closure, local_utility_notice
 from relocant_media.domain.event_map_policy import event_map_review_reason
 from relocant_media.domain.flight_notices import city_carriers
@@ -534,6 +534,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                 "materials": materials, "errors": [
                     {"raw_item_id": error["raw_item_id"], "type": _token(error.get("error_type")),
                      "site": _token(error.get("error_site")),
+                     **review_format_summary(error.get("review_format")),
                      **lifecycle_at_error(error.get("lifecycle_at_error")),
                      **({"phase": error["error_phase"]}
                         if _token(error.get("error_phase")) in AI_PHASES else {}),

@@ -19,7 +19,7 @@ from relocant_media.ai.channel_style import (
     writing_context,
     writing_instruction,
 )
-from relocant_media.ai.diagnostics import ReviewEvidenceChanged
+from relocant_media.ai.diagnostics import REVIEW_FORMAT_CODES, ReviewEvidenceChanged
 from relocant_media.ai.draft_coverage import (
     FACTS_COVERAGE_INSTRUCTION,
     DraftFactsCheck,
@@ -93,6 +93,38 @@ READER_REPORT_REVIEW = (
 )
 
 
+def _format_problems(error: ValidationError, schema: dict[str, Any]) -> list[dict[str, str]]:
+    """Только пути из нашей схемы. Имена лишних полей и текст ответа недоверенные."""
+    problems: list[dict[str, str]] = []
+    for issue in error.errors(include_url=False, include_context=False, include_input=False):
+        node = schema
+        path = ""
+        for part in issue["loc"]:
+            if "anyOf" in node:
+                node = next((v for v in node["anyOf"] if v.get("type") != "null"), {})
+            if "$ref" in node:
+                node = schema.get("$defs", {}).get(node["$ref"].rsplit("/", 1)[-1], {})
+            if isinstance(part, int) and "items" in node and 0 <= part <= 9999:
+                path += f"[{part}]"
+                node = node["items"]
+            elif isinstance(part, str) and part in node.get("properties", {}):
+                path = f"{path}.{part}" if path else part
+                node = node["properties"][part]
+            else:
+                break
+        code = issue["type"] if issue["type"] in REVIEW_FORMAT_CODES else "other"
+        if code == "too_short" and any(p["path"].startswith(path + "[") for p in problems):
+            # Валидатор уже исключил неразобранный элемент. Требуем исправить его
+            # вместо подсказки о добавлении нового сегмента в неизменный текст.
+            continue
+        problem = {"path": path or "$", "code": code}
+        if problem not in problems:
+            problems.append(problem)
+        if len(problems) == 6:
+            break
+    return problems
+
+
 def _ask_review(
     provider: StructuredAIProvider, role: str, instructions: str, payload: dict[str, Any],
     response_model: type[_FactsResponse] | type[_UtilityResponse],
@@ -112,6 +144,7 @@ def _ask_review(
     except ValidationError as error:
         if not retry_format:
             raise StructuredOutputError(f"invalid independent {role} review") from error
+        problems = _format_problems(error, schema)
         fields = sorted({
             location[0] for issue in error.errors(
                 include_url=False, include_context=False, include_input=False,
@@ -128,14 +161,15 @@ def _ask_review(
         return request(
             " Повтори независимое ревью того же текста и источников. Предыдущий ответ "
             "не соответствует схеме. Верни один JSON-объект со всеми обязательными полями; "
-            "формат проверки указан в response_format_correction. Соблюдай точные типы, "
+            "в response_format_correction.problems указаны пути и коды ошибок. "
+            "Для extra_forbidden указан объект с лишними полями. Соблюдай точные типы, "
             "перечисления и вложенные поля. Если фактов не хватает, верни корректный "
             "hold или reject с препятствиями, сохранив обязательные поля.",
-            {**payload, "response_format_correction": correction},
+            {**payload, "response_format_correction": {**correction, "problems": problems}},
         )
     except ValidationError as error:
         message = f"invalid independent {role} review after format retry"
-        raise StructuredOutputError(message) from error
+        raise StructuredOutputError(message, stage=f"independent_{role}") from error
 
 
 def _evidence(document: EvidenceDocument) -> dict[str, object]:
