@@ -657,6 +657,36 @@ def test_changed_source_skips_primary_and_reserve_only_in_extra_pass(queue, tmp_
     assert not extra["window_complete"]
 
 
+def test_extra_pass_skips_the_5xx_item_even_if_retry_is_due(queue, tmp_path):
+    from relocant_media.ai.gemini_process import GeminiWorkerError
+
+    engine, process = queue
+    attempted = []
+
+    def review(raw_id):
+        attempted.append(raw_id)
+        if len(attempted) == 1:
+            error = GeminiWorkerError("PRIVATE")
+            error.phase = "http_error_5xx"
+            error.call_started_at = NOW.isoformat()
+            raise error
+        return process(raw_id)
+
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "full", now=NOW,
+                       ingest=ingest_ok, process=review, continue_on_error=True)
+    assert report["processing_errors"][0]["scope"] == "gemini_5xx"
+    assert "PRIVATE" not in json.dumps(report)
+    bad = attempted[0]
+    extra = run_cycle(engine, city="belgrade", output=tmp_path / "extra",
+                      now=NOW + timedelta(minutes=12), refresh_until=True, close_window=False,
+                      ingest=lambda: {"queue_only": True, "failures": 0}, process=process,
+                      lifecycle_due=lambda: ([bad], set()), priority_items=lambda: {bad},
+                      reassessment_ids=lambda: ([bad], [bad]))
+    assert extra["queue_isolated_raw_item_id"] == bad
+    assert len(extra["processed_raw_item_ids"]) == 5
+    assert set(extra["processed_raw_item_ids"]).isdisjoint(attempted)
+
+
 def test_incomplete_provider_response_is_not_a_local_validation_error(queue, tmp_path):
     engine, process = queue
     attempted = []

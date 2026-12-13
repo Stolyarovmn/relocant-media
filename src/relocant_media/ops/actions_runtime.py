@@ -63,6 +63,7 @@ from relocant_media.ops.material_errors import (
     isolated_material_error,
     local_validation_failure,
     recovered_response,
+    resolved_by_reserve,
 )
 from relocant_media.ops.newsroom_merge import merge
 from relocant_media.ops.serverless_snapshot import open_draft_routes
@@ -1063,9 +1064,12 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
     if report.get("processing_errors") != [] and failed_id is None:
         return False, "processing_error"
     primary = report["processing_errors"][0] if failed_id else {}
-    if primary.get("scope") == "gemini_response":
-        if not recovered_response(primary, calls):
+    if primary.get("scope") in ("gemini_response", "gemini_5xx"):
+        if calls is None or not recovered_response(primary, calls):
             return False, "model_or_observation_failure"
+        if primary["scope"] == "gemini_5xx" and not resolved_by_reserve(
+                hosted, primary["raw_item_id"], calls):
+            return False, "fallback_unconfirmed"
     elif calls is not None and _failed_calls(calls):
         return False, "model_or_observation_failure"
     materials = hosted.get("materials", [])
@@ -1106,6 +1110,7 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
         if primary.get("excluded_from_queue") is not True:
             available -= 1
         reason = ("isolated_fallback_error" if failures else
+                  "recovered_gemini_5xx" if primary["scope"] == "gemini_5xx" else
                   "isolated_format_error" if primary["scope"] == "material_format"
                   else "isolated_material_error")
     if available < 5:
