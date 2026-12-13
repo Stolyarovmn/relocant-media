@@ -455,6 +455,45 @@ def test_media_pressure_outside_shortlist_with_quota_and_two_technical_retries(q
     assert result["quota_deferred_count"] == 4
 
 
+@pytest.mark.parametrize("urgent_count,exposed,newer_local", [
+    (4, 1, False), (10, 10, False), (13, 10, False), (10, 3, True),
+])
+def test_imminent_media_reach_model_beyond_first_thirty(
+    queue, tmp_path, urgent_count, exposed, newer_local,
+):
+    engine, process = queue
+    with Session(engine) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = [RawItem(source_id=media.id, external_id=f"press-{i}", title=f"Rezultati {i}",
+                        url=f"https://nova.rs/press/{i}/", body=f"Podaci iz izveštaja {i}",
+                        published_at=NOW - timedelta(minutes=340 if i < urgent_count else 5),
+                        published_at_precision="instant") for i in range(urgent_count + 35)]
+        if newer_local:
+            for row in rows[urgent_count:]:
+                row.title += " u Beogradu"
+        session.add_all(rows)
+        session.flush()
+        ids = [r.id for r in rows]
+        session.commit()
+    deadlines = {key: NOW + timedelta(minutes=20 if i < urgent_count else 350)
+                 for i, key in enumerate(ids)}
+    offered = []
+
+    def order(pool, n):
+        offered.extend(item["raw_item_id"] for item in pool)
+        return pool[:n], {}
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "compare", now=NOW,
+        ingest=ingest_ok, process=process, newest_first=True, preselect=order,
+        locality_aliases=("Beograd",),
+        first_attempt_deadlines=lambda: deadlines, freshness_timezone="Europe/Belgrade")
+    protected = result["batch_preselection"]["protected_ids"]
+    assert len(set(offered + protected)) == 30
+    assert set(offered + protected).intersection(ids[:urgent_count]) == set(ids[:exposed])
+    assert len(result["processed_raw_item_ids"]) == 5
+
+
 def test_first_attempt_counter_uses_claim_even_on_failure_but_not_quota(queue, tmp_path):
     engine, _ = queue
     with Session(engine) as session:

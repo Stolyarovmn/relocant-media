@@ -512,6 +512,9 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
             if isinstance(attempts, dict) and type(attempts.get(key)) is int
             and 0 <= attempts[key] <= limit
         }
+        submitted = batch.get("media_30m_submitted") if isinstance(batch, dict) else None
+        if first_attempts and type(submitted) is int and 0 <= submitted <= 10:
+            first_attempts["media_30m_submitted"] = submitted
         stage_seconds = _safe_durations(details.get("stage_seconds"), _PRIMARY_STAGES)
         collection_seconds = _safe_durations(details.get("collection_seconds"), COLLECTION_GROUPS)
         discarded = details.get("queue_freshness_discarded")

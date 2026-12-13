@@ -130,6 +130,7 @@ def select_candidates(
     local_deadlines: dict[int, datetime] = {}
     city_deadlines: dict[int, datetime] = {}
     media_deadlines: dict[int, datetime] = {}
+    ordinary_media: set[int] = set()
     queue_scope = queue_scope_matcher(
         (*locality_aliases, *local_place_aliases), outside_headline_phrases,
     )
@@ -153,15 +154,18 @@ def select_candidates(
                 scope = queue_scope(item.title, item.body[:500])
                 if scope == "local":
                     local_deadlines[item.id] = deadline
-                elif (scope == "unknown" and deadline <= until + FIRST_ATTEMPT_WINDOW
-                      and outside_title(item.title, "") != "outside"):
+                elif scope == "unknown" and outside_title(item.title, "") != "outside":
                     # География остаётся неизвестной. Происхождение задаёт только
                     # порядок отбора и не служит доказательством места события.
-                    if (source.ownership == "official" and source.source_type in
+                    if (deadline <= until + FIRST_ATTEMPT_WINDOW
+                            and source.ownership == "official" and source.source_type in
                             ("official_city_news", "official_municipal_news")):
                         city_deadlines[item.id] = deadline
                     elif source.ownership == "media" and source.source_type == "news_media":
-                        media_deadlines[item.id] = deadline
+                        if deadline <= until + FIRST_ATTEMPT_WINDOW:
+                            media_deadlines[item.id] = deadline
+                        elif prioritize_expiring:
+                            ordinary_media.add(item.id)
         if item.published_at_precision == "day":
             lower, upper = publication_interval(item.published_at, "day")
             if lower < until and upper > since:
@@ -282,9 +286,15 @@ def select_candidates(
         pressure_ids = [key for stamp, key in near_deadline[1:] if stamp <= before_collection][:2]
         if allow_extra_audit_slot and not pressure_ids:
             pressure_ids = [near_deadline[1][1]]
+    # Обычная позиция модели тоже должна видеть темы, которые не доживут
+    # до следующего сбора. Меняем только хвост общей ленты СМИ, максимум треть окна.
+    imminent_media = [key for stamp, key in media_due if stamp <= before_collection]
+    compare_ids = (imminent_media[:10] if prioritize_expiring and limit == 30
+                   and len(imminent_media) >= 5 else [])
+    protected_ids = (first_local, rescue_id, *pressure_ids)
     reserved: set[int] = set()
-    for key in (first_local, rescue_id, *pressure_ids):
-        if key is None:
+    for key in (*protected_ids, *compare_ids):
+        if key is None or key in reserved:
             continue
         reserved.add(key)
         if representatives[key] in shortlist:
@@ -292,6 +302,8 @@ def select_candidates(
         for index in reversed(range(len(shortlist))):
             slot = shortlist[index]
             item, source = by_id[slot[0].raw_item_id]
+            if key not in protected_ids and item.id not in ordinary_media:
+                continue
             if (item.id in reserved or item.id in local_closure_ids
                     or any(member.raw_item_id in priority_ids for member in slot)
                     or protected_source(source.ownership, source.source_type, item.title)):
@@ -352,6 +364,8 @@ def select_candidates(
             candidates[-1]["first_attempt_priority"] = pressure_ids.index(item.id)
         if item.id in media_deadlines:
             candidates[-1]["urgent_media"] = True
+        if item.id in compare_ids:
+            candidates[-1]["queue_deadline_30m"] = True
 
     missing = base.where(RawItem.published_at.is_(None), Source.source_type != GUIDE_SOURCE_TYPE)
     missing_count = session.scalar(select(func.count()).select_from(missing.subquery())) or 0
@@ -374,7 +388,7 @@ def select_candidates(
         "candidate_count": len(candidates),
         "eligible_count": len(clusters),
         **({"local_deadline_count": len(urgent), "media_deadline_count": len(media_due),
-            "media_30m_count": sum(stamp <= before_collection for stamp, _ in media_due),
+            "media_30m_count": len(imminent_media),
             "city_source_deadline_count": len(city_due)}
            if first_attempt_deadlines is not None else {}),
         **({"deferred_event_count": deferred_count} if deferred_raw_ids is not None else {}),
