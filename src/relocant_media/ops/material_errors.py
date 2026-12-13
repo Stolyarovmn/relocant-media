@@ -1,6 +1,7 @@
 """Bounded diagnostics for one editorial item. No exception text or model payloads."""
 
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,9 @@ def material_failure(error: Exception) -> dict[str, Any]:
         # A bad worker response is only a candidate. The scheduler must also confirm
         # that the same model subsequently returned a valid response for another call.
         result.update(scope="gemini_response", call_started_at=error.call_started_at)
+    elif (type(error) is GeminiWorkerError and error.phase == "http_error_5xx"
+          and error.call_started_at and not error.quota):
+        result.update(scope="gemini_5xx", call_started_at=error.call_started_at)
     return result
 
 
@@ -75,32 +79,77 @@ def isolated_material_error(report: dict[str, Any]) -> int | None:
     if type(raw_id) is not int or raw_id <= 0 or raw_id in processed:
         return None
     if local_validation_failure(error) or (
-        error.get("error_type") == "GeminiWorkerError" and error.get("scope") == "gemini_response"
-        and error.get("error_phase") == "http_body_received"
+        error.get("error_type") == "GeminiWorkerError"
+        and (error.get("scope"), error.get("error_phase")) in (
+            ("gemini_response", "http_body_received"), ("gemini_5xx", "http_error_5xx"))
         and isinstance(error.get("call_started_at"), str) and error["call_started_at"]
     ):
         return raw_id
     return None
 
 
+def _later_same_task(failed: dict[str, Any], success: dict[str, Any]) -> bool:
+    # Parallel reviews may finish out of order. Require a new request after the failure.
+    task = failed.get("task")
+    duration = failed.get("duration_seconds")
+    if (not isinstance(task, str) or not task or task != success.get("task")
+            or not isinstance(duration, (int, float)) or isinstance(duration, bool)
+            or not 0 <= duration <= 86400):
+        return False
+    try:
+        start = datetime.fromisoformat(failed["occurred_at"])
+        later = datetime.fromisoformat(success["occurred_at"])
+        # Durations in the call log are rounded to milliseconds.
+        return (start.tzinfo is not None and later.tzinfo is not None
+                and (later - start).total_seconds() > duration + 0.001)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def recovered_response(error: dict[str, Any], calls: object) -> bool:
     """Do not bypass a second failure, an incomplete audit or a provider outage."""
     if not isinstance(calls, list) or not calls or len(calls) >= 200:
         return False
-    failed_model = None
+    failed: dict[str, Any] | None = None
     recovered = False
     for call in calls:
         if not isinstance(call, dict):
             return False
         if call.get("status") == "completed" and not call.get("error_phase"):
-            if (failed_model and call.get("provider") == "gemini"
-                    and call.get("model") == failed_model):
+            if (failed and call.get("provider") == "gemini"
+                    and call.get("model") == failed["model"]
+                    and (error["scope"] != "gemini_5xx" or _later_same_task(failed, call))):
                 recovered = True
             continue
-        if (failed_model or call.get("status") != "failed" or call.get("provider") != "gemini"
-                or call.get("error_phase") != "http_body_received"
+        if (failed or call.get("status") != "failed" or call.get("provider") != "gemini"
+                or call.get("error_phase") != error["error_phase"]
                 or call.get("occurred_at") != error.get("call_started_at")
                 or not isinstance(call.get("model"), str) or not call["model"]):
             return False
-        failed_model = call["model"]
+        failed = call
     return recovered
+
+
+def resolved_by_reserve(hosted: dict[str, Any], raw_id: int, calls: list[Any]) -> bool:
+    """After a 5xx require an audited, committed decision for this exact item."""
+    count = hosted.get("model_calls")
+    materials = hosted.get("materials")
+    if (hosted.get("status") != "processed" or type(count) is not int or count < 1
+            or count != sum(call.get("provider") == "openai" and call.get("status") == "completed"
+                            for call in calls if isinstance(call, dict))
+            or not isinstance(materials, list)):
+        return False
+    matches = []
+    for row in materials:
+        if (not isinstance(row, dict) or type(row.get("raw_item_id")) is not int
+                or row.get("status") not in ("ready", "human_review", "blocked", "skipped")):
+            return False
+        if row["raw_item_id"] == raw_id:
+            matches.append((row["status"], row.get("lifecycle_state"), row.get("lifecycle_reason")))
+    return len(matches) == 1 and matches[0] in (
+        ("human_review", "blocked", "separate_publication_approval_required"),
+        ("human_review", "waiting", "waiting_for_owner_approval"),
+        ("ready", "ready", "reviewed_ready"),
+        ("skipped", "blocked", "fallback_editorial_rejection"),
+        ("blocked", "blocked", "fallback_editorial_rejection"),
+    )

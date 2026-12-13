@@ -1274,10 +1274,73 @@ def _isolated_worker_report():
     return report, calls
 
 
-def test_auto_resumes_for_other_material_after_confirmed_recovery(
-        context, tmp_path, monkeypatch, capsys):
-    store, _ = context
+def _recovered_http_report():
     report, calls = _isolated_worker_report()
+    report["processing_errors"][0].update(scope="gemini_5xx", error_phase="http_error_5xx")
+    calls[0].update(task="rank", duration_seconds=2.004, error_phase="http_error_5xx")
+    calls[1].update(task="rank")
+    calls.append({"provider": "openai", "model": "reserve", "status": "completed",
+                  "task": "rank", "occurred_at": "2026-12-13T09:21:09+00:00"})
+    report["hosted_gpt_fallback"].update(model_calls=1, materials=[{
+        "raw_item_id": 7, "status": "human_review", "reason": "policy_requires_human_review",
+        "lifecycle_state": "blocked", "lifecycle_reason": "separate_publication_approval_required",
+    }])
+    return report, calls
+
+
+@pytest.mark.parametrize("problem", [
+    "other_task", "other_model", "overlap", "missing_time", "mismatched_stamp", "quota",
+    "second_failure", "no_gemini_recovery", "unrelated_fallback", "missing_fallback",
+    "unresolved", "duplicate", "incomplete_audit", "fallback_failure", "budget", "small_queue",
+])
+def test_http_recovery_requires_model_and_completed_reserve(tmp_path, problem):
+    report, calls = _recovered_http_report()
+    hosted = report["hosted_gpt_fallback"]
+    fallback = hosted["materials"][0]
+    if problem == "other_task":
+        calls[1]["task"] = "draft"
+    elif problem == "other_model":
+        calls[1]["model"] = "other"
+    elif problem == "overlap":
+        calls[0]["duration_seconds"] = 5
+    elif problem == "missing_time":
+        calls[1].pop("occurred_at")
+    elif problem == "mismatched_stamp":
+        calls[0]["occurred_at"] = calls[1]["occurred_at"]
+    elif problem == "quota":
+        calls[0]["error_phase"] = "http_error_429"
+    elif problem == "second_failure":
+        calls.append(calls[0])
+    elif problem == "no_gemini_recovery":
+        calls.pop(1)
+    elif problem == "unrelated_fallback":
+        fallback["raw_item_id"] = 12
+    elif problem == "missing_fallback":
+        report.pop("hosted_gpt_fallback")
+    elif problem == "unresolved":
+        fallback.update(lifecycle_state="waiting", lifecycle_reason="technical_review_hold")
+    elif problem == "duplicate":
+        hosted["materials"].append(fallback)
+    elif problem == "incomplete_audit":
+        calls.pop()
+    elif problem == "fallback_failure":
+        hosted["materials"].append({"raw_item_id": 12, "status": "failed"})
+    elif problem == "budget":
+        hosted["status"] = "budget_or_provider_unavailable"
+    else:
+        report["remaining_eligible_count"] = 5
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert not runtime._queue_decision(tmp_path, calls=calls)[0]
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    (_isolated_worker_report, "isolated_fallback_error"),
+    (_recovered_http_report, "recovered_gemini_5xx"),
+])
+def test_auto_resumes_for_other_material_after_confirmed_recovery(
+        context, tmp_path, monkeypatch, capsys, scenario, reason):
+    store, _ = context
+    report, calls = scenario()
 
     def child(command, env):
         path = Path(command[command.index("--output") + 1])
@@ -1289,7 +1352,7 @@ def test_auto_resumes_for_other_material_after_confirmed_recovery(
     monkeypatch.setattr(runtime, "run_child", child)
     assert execute(context, tmp_path / "full", monkeypatch, mode="auto") == 0
     assert store.state["queue_pass_pending"] is True
-    assert "isolated_fallback_error" in capsys.readouterr().out
+    assert reason in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("problem", [
@@ -1352,7 +1415,7 @@ def test_single_closed_reserve_error_from_an_earlier_cycle(tmp_path, available):
     assert runtime._queue_decision(tmp_path, calls=[])[0] is (available == 6)
 
 
-def test_worker_response_is_bound_to_an_actual_completed_http_body(tmp_path, monkeypatch):
+def test_worker_error_is_bound_to_its_audited_http_phase(tmp_path, monkeypatch):
     from relocant_media.ai.gemini_process import GeminiWorkerError, IsolatedGeminiProvider
     from relocant_media.ops.material_errors import material_failure
     from relocant_media.ops.server_cycle import ServerAI
@@ -1360,11 +1423,11 @@ def test_worker_response_is_bound_to_an_actual_completed_http_body(tmp_path, mon
     output = tmp_path / "ai-calls.jsonl"
     provider = ServerAI(IsolatedGeminiProvider("test", model="test"), audit_path=output,
                         provider_name="gemini", model_id="test")
-    for phase, kind, isolated in [
-        ("http_body_received", "StructuredOutputError", True),
-        ("http_body_received", "ValueError", False),
-        ("http_error_429", "StructuredOutputError", False),
-        ("http_error_5xx", "GeminiHTTPRejected", False),
+    for phase, kind, scope in [
+        ("http_body_received", "StructuredOutputError", "gemini_response"),
+        ("http_body_received", "ValueError", None),
+        ("http_error_429", "StructuredOutputError", None),
+        ("http_error_5xx", "GeminiHTTPRejected", "gemini_5xx"),
     ]:
         response = subprocess.CompletedProcess([], 1, json.dumps({"error_type": kind}),
                                                json.dumps({"phase": phase}))
@@ -1373,12 +1436,12 @@ def test_worker_response_is_bound_to_an_actual_completed_http_body(tmp_path, mon
             provider.generate_json(task="verify", system_instruction="", prompt="PRIVATE",
                                    response_schema={})
         row = material_failure(caught.value)
-        assert ("scope" in row) is isolated
+        assert row.get("scope") == scope
         assert row["error_phase"] == phase
-        if isolated:
+        if scope:
             call = json.loads(output.read_text().splitlines()[-1])
             assert row["call_started_at"] == call["occurred_at"]
-            assert row["scope"] == "gemini_response"
+            assert row["error_phase"] == call["error_phase"]
         assert "PRIVATE" not in output.read_text() + json.dumps(row)
 
 

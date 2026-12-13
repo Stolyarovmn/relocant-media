@@ -296,7 +296,8 @@ class ServerAI:
             return response
         except Exception as error:
             record.update(status="failed", error_type=type(error).__name__)
-            if type(error) is GeminiWorkerError and error.invalid_response:
+            if type(error) is GeminiWorkerError and (
+                    error.invalid_response or error.phase == "http_error_5xx"):
                 error.call_started_at = record["occurred_at"]
             phase = getattr(error, "phase", None)
             if phase in AI_PHASES:
