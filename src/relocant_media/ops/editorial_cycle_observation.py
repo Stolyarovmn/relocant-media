@@ -515,7 +515,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                      **({"phase": error["error_phase"]}
                         if _token(error.get("error_phase")) in AI_PHASES else {}),
                      **({"scope": error["scope"]} if error.get("scope") in (
-                         "material_format", "evidence_changed", "gemini_response",
+                         "material_format", "evidence_changed", "gemini_response", "gemini_5xx",
                      ) else {})}
                     for error in details.get("processing_errors", [])[:5]
                 ]}
