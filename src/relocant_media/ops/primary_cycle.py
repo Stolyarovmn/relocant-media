@@ -56,6 +56,16 @@ def _can_defer_rejection_audit(session: Session, raw_id: int, now: datetime) -> 
         return False
 
 
+def _missed_early_media(previous: dict[str, Any] | None) -> bool:
+    attempts = previous.get("first_attempts") if previous else None
+    if not isinstance(attempts, dict):
+        return False
+    size = attempts.get("media_early")
+    started = attempts.get("media_early_started")
+    return (type(size) is int and size >= 5 and type(started) is int and started == 0
+            and attempts.get("media_early_route") != "after_miss")
+
+
 def begin_window(
     session: Session, *, city: str, now: datetime, refresh_until: bool = False,
     submissions_only: bool = False,
@@ -306,11 +316,20 @@ def run_cycle(
                         advanced_media_id = advance["raw_item_id"]
                         protected.append(advance)
                         pool.remove(advance)
-                if any("early_media_order" in row for row in protected):
-                    for row in pool:
-                        row.pop("later_media", None)
+                has_early = any("early_media_order" in row for row in protected)
                 protected_count = len(protected)
                 batch_slots = normal_limit - len(protected)
+                if has_early:
+                    for row in pool:
+                        row.pop("later_media", None)
+                elif (batch_slots == 1 and len(retry_ids) == 2
+                      and "local_first_attempt_id" in local_selection
+                      and _missed_early_media(previous)):
+                    # Сохраняем первое местное место. При повторном заторе
+                    # может подождать ещё одна местная тема с запасом свыше двух часов.
+                    for row in pool:
+                        if row.get("later_local_media") is True:
+                            row["later_media"] = True
                 selected, audit = preselect(pool, batch_slots)
                 if advanced_media_id is None:
                     advanced_media_id = audit.get("advanced_media_id")
@@ -320,6 +339,24 @@ def run_cycle(
                         or any(not any(item is original for original in pool)
                                for item in selected)):
                     raise ValueError("preselection returned invalid candidate objects")
+                if manifest.get("early_media_count", 0) >= 5:
+                    if has_early:
+                        route = "reserved" if advanced_media_id is not None else "protected"
+                    elif advanced_media_id is not None:
+                        route = "after_miss" if audit.get("late_local_deferred") else "advanced"
+                    elif any("early_media_order" in row for row in selected):
+                        route = "selected"
+                    elif not batch_slots:
+                        route = "no_slot"
+                    elif not any("early_media_order" in row for row in pool):
+                        route = "outside_pool"
+                    elif audit.get("status") != "ranked":
+                        route = "not_ranked"
+                    elif not audit.get("early_media_eligible"):
+                        route = "not_eligible"
+                    else:
+                        route = "kept_selection"
+                    manifest["media_early_route"] = route
                 if (defer_failed_batch and audit.get("status") == "fallback"
                         and provider_handoff(audit) and batch_slots):
                     # Только исходные кандидаты из того же окна, которые прошли
@@ -490,6 +527,8 @@ def run_cycle(
                         closest = min(deadlines[key] for key in first_ids)
                         heartbeat["first_attempts"]["min_seconds_at_window_end"] = max(
                             0, int((closest - aware_datetime(window["until"])).total_seconds()))
+                    if route_name := manifest.get("media_early_route"):
+                        heartbeat["first_attempts"]["media_early_route"] = route_name
                     if advanced_media_started and advanced_media_id is not None:
                         heartbeat["first_attempts"]["media_advanced_seconds"] = int(
                             (deadlines[advanced_media_id] - aware_datetime(window["until"]))

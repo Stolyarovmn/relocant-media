@@ -378,6 +378,7 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
                                "media_30m": 8, "media_selected": 2, "media_started": 6,
                                "media_30m_started": 1,
                                "media_early": 11, "media_early_started": 1,
+                               "media_early_route": "after_miss",
                                "media_advanced_started": 1, "media_advanced_seconds": 4200,
                                "urgent_media": True, "min_seconds_at_window_end": 120,
                                "PRIVATE": "PRIVATE"},
@@ -414,6 +415,7 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
                                         "media_30m": 8, "media_selected": 2,
                                         "media_30m_started": 1,
                                         "media_early": 11, "media_early_started": 1,
+                                        "media_early_route": "after_miss",
                                         "media_advanced_started": 1, "media_advanced_seconds": 4200,
                                         "media_30m_submitted": 6,
                                         "min_seconds_at_window_end": 120}

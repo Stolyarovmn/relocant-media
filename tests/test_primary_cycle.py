@@ -15,7 +15,7 @@ from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.domain.city_profile import load_city_profile, load_queue_place_aliases
 from relocant_media.ingestion.persistence import sync_source
 from relocant_media.ops.actions_runtime import _queue_decision
-from relocant_media.ops.primary_cycle import begin_window, run_cycle
+from relocant_media.ops.primary_cycle import _missed_early_media, begin_window, run_cycle
 from relocant_media.ops.server_cycle import queue_priorities
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.material_lifecycle import lifecycle_state
@@ -554,9 +554,10 @@ def test_queue_pass_with_longer_local_deadlines_gets_one_early_media_attempt(
         assert seen[2] == rows[0]
 
 
-@pytest.mark.parametrize("quota", [False, True])
-def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, tmp_path, quota):
+@pytest.mark.parametrize("mode", ["ordinary", "quota", "late_local", "utility"])
+def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, tmp_path, mode):
     engine, process = queue
+    quota = mode == "quota"
     with Session(engine) as session:
         due = list(session.scalars(select(RawItem.id).order_by(RawItem.id).limit(2)))
         media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
@@ -564,8 +565,11 @@ def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, t
         ids = []
         for i, minutes in enumerate([76] * 7 + [119] * 4 + [355] * 35):
             stamp = NOW - timedelta(minutes=360 - minutes)
+            suffix = " u Beogradu" if minutes == 119 else ""
+            if i >= 43 and mode in ("late_local", "utility"):
+                suffix = " u Beogradu" if mode == "late_local" else " bez vode u Beogradu"
             row = RawItem(source_id=media.id, external_id=f"wave-{i}",
-                          title=f"Rezultat {i}" + (" u Beogradu" if minutes == 119 else ""),
+                          title=f"Rezultat {i}" + suffix,
                           body=f"Detalji za vest {i}", url=f"https://nova.rs/wave/{i}/",
                           ingested_at=stamp, published_at=stamp, published_at_precision="instant")
             session.add(row)
@@ -604,10 +608,18 @@ def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, t
                 pool, PreferRecent(), profile=profile, limit=n, now=now))
         chosen = result["batch_preselection"]["full_review_ids"]
         assert chosen[:4] == [*ids[7 + 2 * turn:9 + 2 * turn], *due]
-        assert len(set(chosen)) == 5 and chosen[-1] in ids[:7]
-        advanced.add(chosen[-1])
+        assert len(set(chosen)) == 5
         attempts = result["first_attempts"]
-        assert attempts["media_early"] == 7 - (0 if quota else turn)
+        assert attempts["media_early"] == 7 - (turn if mode == "ordinary" else 0)
+        if mode == "utility" or mode == "late_local" and not turn:
+            assert chosen[-1] in ids[-3:]
+            assert attempts["media_early_route"] == "kept_selection"
+            assert attempts["media_advanced_started"] == 0
+            return
+        assert chosen[-1] in ids[:7]
+        advanced.add(chosen[-1])
+        assert attempts["media_early_route"] == (
+            "after_miss" if mode == "late_local" else "advanced")
         assert attempts["media_early_started"] == int(not quota)
         assert attempts["media_advanced_started"] == int(not quota)
         assert attempts.get("media_advanced_seconds") == (
@@ -616,7 +628,17 @@ def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, t
 
     run_pass(0)
     run_pass(1)
-    assert len(advanced) == (1 if quota else 2)
+    assert len(advanced) == {"ordinary": 2, "quota": 1, "late_local": 1, "utility": 0}[mode]
+
+
+def test_early_media_require_real_previous_pressure_and_no_consecutive_deferral():
+    previous = {"media_early": 5, "media_early_started": 0}
+    assert _missed_early_media({"first_attempts": previous})
+    for overrides in ({"media_early": 4}, {"media_early_started": False},
+                      {"media_early_started": 1}, {"media_early_route": "after_miss"}):
+        assert not _missed_early_media({"first_attempts": previous | overrides})
+    assert not _missed_early_media(None)
+    assert not _missed_early_media({"first_attempts": {"media_early": 8}})
 
 
 def test_first_attempt_counter_uses_claim_even_on_failure_but_not_quota(queue, tmp_path):
