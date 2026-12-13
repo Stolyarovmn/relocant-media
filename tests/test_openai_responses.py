@@ -37,6 +37,19 @@ def test_gpt_reserve_uses_fixed_api_endpoint_and_does_not_store_requests():
         assert json.loads(answer) == {"ok": True} and reserve.calls == 1
 
 
+def test_elapsed_cycle_is_not_an_api_error_and_does_not_consume_a_call(monkeypatch):
+    elapsed = 0
+    monkeypatch.setattr(openai_responses, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    with httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected HTTP"))) as c:
+        reserve = OpenAIResponsesProvider(c, "test-key")
+        assert reserve.can_start()
+        elapsed = openai_responses.MAX_SECONDS
+        with pytest.raises(openai_responses.OpenAICycleBudgetExceeded):
+            reserve.generate_json(task="review", prompt="", system_instruction="",
+                                  response_schema={})
+        assert reserve.stop_reason == "time_budget" and reserve.calls == 0
+
+
 def test_gpt_draft_repair_requests_strict_output():
     def handle(request):
         body = json.loads(request.content)
