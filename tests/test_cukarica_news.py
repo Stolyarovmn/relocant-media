@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
+from relocant_media.collectors.base import ArticleBatchError
 from relocant_media.collectors.cukarica_news import (
     CukaricaExtractionError,
     CukaricaNewsCollector,
@@ -32,6 +33,48 @@ def article_html():
 
 def list_html():
     return (FIXTURES / "cukarica_news.html").read_text(encoding="utf-8")
+
+
+def no_excerpt():
+    before, remaining = article_html().split("<!-- Excerpt -->")
+    _, after = remaining.split("<!-- Content -->")
+    return before + "<!-- Excerpt -->\n   <!-- Content -->" + after
+
+
+def test_optional_excerpt_requires_an_intact_body_section():
+    html = no_excerpt()
+    item = parse_cukarica_article(html, source(), ARTICLE_URL)
+    assert item.body.startswith("Позивају се произвођачи")
+    assert "19. до 23. октобра" not in item.body and "Подели вест" not in item.body
+    assert item.source_html == html
+    for invalid in ("", "<!-- Unknown -->", "<div></div><!-- Content -->",
+                    "lost text<!-- Content -->", "<!-- Content --><!-- Content -->"):
+        with pytest.raises(CukaricaExtractionError):
+            parse_cukarica_article(html.replace("<!-- Content -->", invalid), source(), ARTICLE_URL)
+    with pytest.raises(CukaricaExtractionError):
+        parse_cukarica_article(html.replace('class="page-content"', 'class="other"'),
+                               source(), ARTICLE_URL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_broken", [True, False])
+async def test_collect_keeps_valid_neighbours_and_reports_broken_cards(all_broken):
+    def handler(request):
+        if request.url.path == "/":
+            return httpx.Response(200, text=list_html())
+        broken = all_broken or "/669-" in request.url.path
+        return httpx.Response(200, text="invalid" if broken else no_excerpt())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        collector = CukaricaNewsCollector(source(), client)
+        if all_broken:
+            with pytest.raises(ArticleBatchError) as caught:
+                await collector.collect()
+            assert len(caught.value.item_failures) == 3
+        else:
+            assert [item.external_id for item in await collector.collect()] == ["668", "667"]
+            assert len(collector.item_failures) == 1
+            assert "/669-" in collector.item_failures[0]["url"]
 
 
 def test_article_keeps_lead_full_body_and_local_publication_time():

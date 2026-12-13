@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from bs4 import BeautifulSoup, Comment, Tag
 
-from relocant_media.collectors.base import RawItem
+from relocant_media.collectors.base import ArticleBatchError, RawItem, article_failure
 from relocant_media.domain.publication_time import local_clock_precision
 from relocant_media.sources.registry import SourceConfig
 
@@ -89,14 +89,23 @@ def parse_cukarica_article(html: str, source: SourceConfig, url: str) -> RawItem
     ]
     if len(excerpts) != 1:
         raise CukaricaExtractionError("article excerpt marker missing or ambiguous")
-    excerpt = excerpts[0].find_next_sibling("div")
-    if (
-        not isinstance(excerpt, Tag) or excerpt.parent is not root or not _text(excerpt)
-        or excerpt is content or content.parent is not root
-        or not any(sibling is content for sibling in excerpt.find_next_siblings())
-    ):
+    marker = excerpts[0]
+    if marker.parent is not root or content.parent is not root:
+        raise CukaricaExtractionError("invalid article section layout")
+    excerpt = marker.find_next_sibling("div")
+    parts: list[str] = []
+    if excerpt is content:
+        # Статья 759: перед полным текстом идут два соседних маркера без вводки.
+        siblings = (s for s in marker.next_siblings if isinstance(s, Tag) or str(s).strip())
+        section = next(siblings, None)
+        if (not isinstance(section, Comment) or section.strip() != "Content"
+                or next(siblings, None) is not content):
+            raise CukaricaExtractionError("article excerpt missing")
+    elif (isinstance(excerpt, Tag) and _text(excerpt)
+          and any(sibling is content for sibling in excerpt.find_next_siblings())):
+        parts.append(_text(excerpt))
+    else:
         raise CukaricaExtractionError("article excerpt missing")
-    parts = [_text(excerpt)]
     body = content.get_text("\n", strip=True)
     if not body:
         raise CukaricaExtractionError("article body missing")
@@ -122,6 +131,7 @@ class CukaricaNewsCollector:
         _allowed_url(str(source.url))
         self._source = source
         self._client = client
+        self.item_failures: list[dict[str, str]] = []
 
     async def _get(self, url: str) -> httpx.Response:
         # Validate every redirect before issuing a request, even with a redirect-enabled client.
@@ -147,6 +157,15 @@ class CukaricaNewsCollector:
         return item
 
     async def collect(self) -> list[RawItem]:
+        self.item_failures.clear()
         response = await self._get(str(self._source.url))
         entries = parse_cukarica_news_list(response.text, self._source)
-        return [await self.collect_url(item.url) for item in entries]
+        items = []
+        for entry in entries:
+            try:
+                items.append(await self.collect_url(entry.url))
+            except CukaricaExtractionError as error:
+                self.item_failures.append(article_failure(entry.url, error))
+        if not items and self.item_failures:
+            raise ArticleBatchError("all municipal articles failed extraction", self.item_failures)
+        return items

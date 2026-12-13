@@ -56,6 +56,7 @@ from relocant_media.collectors.beograd_news import parse_beograd_news_list
 from relocant_media.collectors.bgprevoz_changes import BgprevozChangesCollector
 from relocant_media.collectors.bgsaobracaj_notices import SOURCE_ID as TRAFFIC_SECRETARIAT_SOURCE
 from relocant_media.collectors.cukarica_news import (
+    CukaricaExtractionError,
     CukaricaNewsCollector,
     parse_cukarica_article,
     parse_cukarica_news_list,
@@ -1022,7 +1023,11 @@ async def collect_sources(
                                     or item.published_at < now - timedelta(days=7)):
                                 result["discarded_before_article_fetch"] += 1
                                 continue
-                            await full_article(source_id, item.url)
+                            try:
+                                await full_article(source_id, item.url)
+                            except CukaricaExtractionError:
+                                # Ошибка разметки одной статьи не отменяет соседние новости.
+                                result["failures"] += 1
             except Exception:
                 result["failures"] += 1
         if not submissions_only:
