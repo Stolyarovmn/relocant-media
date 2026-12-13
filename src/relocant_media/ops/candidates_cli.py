@@ -29,6 +29,7 @@ from relocant_media.storage.sqlite_schema import verify_sqlite_schema
 LOCAL_DEADLINE_WINDOW = timedelta(hours=2)
 # В аудите интервал между полными проходами достигал 51 минуты.
 FIRST_ATTEMPT_WINDOW = timedelta(hours=1)
+NEXT_COLLECTION_WINDOW = timedelta(minutes=30)
 _TRANSPORT_DISRUPTION = re.compile(
     r"obustav|izmen.*saobra|preusmer|затвор|обустав|измен.*саобра", re.I,
 )
@@ -90,7 +91,8 @@ def select_candidates(
     local_sports_club_aliases: tuple[str, ...] = (),
     freshness_timezone: str | None = None,
     first_attempt_deadlines: dict[int, datetime] | None = None,
-    can_defer_rejection_audit: bool = False,
+    prioritize_expiring: bool = False,
+    allow_extra_audit_slot: bool = False,
     outside_headline_phrases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Only SELECT; the caller supplies a consistent read-only transaction."""
@@ -272,11 +274,16 @@ def select_candidates(
     # Одно дополнительное место. Сначала второе срочное городское событие.
     near_deadline = urgent[1:] + city_due + media_due
     rescue_id = near_deadline[0][1] if near_deadline else None
-    instead_of_audit = None
-    if can_defer_rejection_audit and len(urgent) + len(city_due) + len(media_due) >= 5:
-        instead_of_audit = near_deadline[1][1]
+    before_collection = until + NEXT_COLLECTION_WINDOW
+    pressure_ids: list[int] = []
+    if prioritize_expiring and len(urgent) + len(city_due) + len(media_due) >= 5:
+        # До следующего сбора может не быть другого прохода. Не рассчитываем
+        # на успешное восстановление модели или на наличие свободной квоты.
+        pressure_ids = [key for stamp, key in near_deadline[1:] if stamp <= before_collection][:2]
+        if allow_extra_audit_slot and not pressure_ids:
+            pressure_ids = [near_deadline[1][1]]
     reserved: set[int] = set()
-    for key in (first_local, rescue_id, instead_of_audit):
+    for key in (first_local, rescue_id, *pressure_ids):
         if key is None:
             continue
         reserved.add(key)
@@ -341,8 +348,10 @@ def select_candidates(
             candidates[-1]["first_attempt_rescue"] = (
                 "local" if item.id in local_deadlines else
                 "city_source" if item.id in city_deadlines else "media")
-        if item.id == instead_of_audit:
-            candidates[-1]["first_attempt_instead_of_audit"] = True
+        if item.id in pressure_ids:
+            candidates[-1]["first_attempt_priority"] = pressure_ids.index(item.id)
+        if item.id in media_deadlines:
+            candidates[-1]["urgent_media"] = True
 
     missing = base.where(RawItem.published_at.is_(None), Source.source_type != GUIDE_SOURCE_TYPE)
     missing_count = session.scalar(select(func.count()).select_from(missing.subquery())) or 0
@@ -365,6 +374,7 @@ def select_candidates(
         "candidate_count": len(candidates),
         "eligible_count": len(clusters),
         **({"local_deadline_count": len(urgent), "media_deadline_count": len(media_due),
+            "media_30m_count": sum(stamp <= before_collection for stamp, _ in media_due),
             "city_source_deadline_count": len(city_due)}
            if first_attempt_deadlines is not None else {}),
         **({"deferred_event_count": deferred_count} if deferred_raw_ids is not None else {}),

@@ -374,10 +374,12 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
                                    "first_attempt_rescue_scope": "city_source"},
             "first_attempts": {"selected": 3, "started": 2, "urgent_local": 4,
                                "urgent_city_source": 1,
+                               "media_30m": 8, "media_selected": 2, "media_started": 6,
                                "urgent_media": True, "min_seconds_at_window_end": 120,
                                "PRIVATE": "PRIVATE"},
             "remaining_media_deadline_count": 5,
             "remaining_city_source_deadline_count": 0,
+            "remaining_media_30m_count": 4,
             "rejection_audit_deferred": True,
             "quota_fallback_ids": [400, 401], "stage_seconds": {
                 "collection": 12.7, "material_review": 0, "candidate_selection": -2,
@@ -401,9 +403,11 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
     assert report["local_first_attempt_completed"] is False
     assert report["remaining_media_deadline_count"] == 5
     assert report["remaining_city_source_deadline_count"] == 0
+    assert report["remaining_media_30m_count"] == 4
     assert report["rejection_audit_deferred"] is True
     assert report["first_attempts"] == {"selected": 3, "started": 2, "urgent_local": 4,
                                         "urgent_city_source": 1,
+                                        "media_30m": 8, "media_selected": 2,
                                         "min_seconds_at_window_end": 120}
     assert report["first_attempt_rescue_scope"] == "city_source"
     assert "91342" not in json.dumps(report)
