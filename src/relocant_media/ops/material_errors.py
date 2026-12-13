@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -173,6 +174,37 @@ def recovered_claims(report: dict[str, Any], calls: object) -> bool:
     return found
 
 
+def _closed_citation_blocks(materials: list[Any], calls: list[Any]) -> bool:
+    """Резерв последовательно обработал только отказы из-за неподтверждённых цитат."""
+    # Идентификаторы проверены в resolved_by_reserve. Смешанную пачку без
+    # однозначного соответствия вызовов каждой карточке не интерпретируем.
+    if (len({row["raw_item_id"] for row in materials}) != len(materials)
+            or any(row["raw_item_id"] <= 0 or row.get("status") != "blocked"
+                   or row.get("reason") != "ungrounded_citation"
+                   or row.get("lifecycle_state") != "blocked"
+                   or row.get("lifecycle_reason") != "separate_publication_approval_required"
+                   for row in materials)):
+        return False
+    # На этом пути нет кэша GPT. Каждому решению соответствуют одна оценка
+    # и две неудачные проверки привязки цитат к источнику.
+    expected = ["rank", "claims", "claims"] * len(materials)
+    reserve = [c for c in calls if c.get("provider") == "openai"]
+    if (reserve != calls[-len(expected):] or [c.get("task") for c in reserve] != expected
+            or not isinstance(reserve[0].get("model"), str) or not reserve[0]["model"]
+            or any(c.get("model") != reserve[0]["model"] or c.get("status") != "completed"
+                   or c.get("error_phase") for c in reserve)):
+        return False
+    failure = next((c for c in calls if c.get("provider") == "gemini"
+                    and c.get("error_phase") == "http_error_5xx"), None)
+    if not failure or not _later_same_task(failure, reserve[0]):
+        return False
+    try:
+        stamps = [datetime.fromisoformat(c["occurred_at"]) for c in reserve]
+        return all(a < b for a, b in pairwise(stamps))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def resolved_by_reserve(hosted: dict[str, Any], raw_id: int, calls: list[Any]) -> bool:
     """After a 5xx require an audited, committed decision for this exact item."""
     count = hosted.get("model_calls")
@@ -191,6 +223,8 @@ def resolved_by_reserve(hosted: dict[str, Any], raw_id: int, calls: list[Any]) -
             matches.append((row["status"], row.get("lifecycle_state"), row.get("lifecycle_reason")))
     if len(matches) != 1:
         return False
+    if matches[0] == ("blocked", "blocked", "separate_publication_approval_required"):
+        return _closed_citation_blocks(materials, calls)
     if matches[0] == ("skipped", "blocked", "separate_publication_approval_required"):
         # При отказе на оценке темы запрет категории фиксируется раньше общей
         # причины отказа. Только однозначная связь единственного вызова резерва
