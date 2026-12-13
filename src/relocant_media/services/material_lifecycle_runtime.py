@@ -84,27 +84,12 @@ class MaterialLifecycleRuntime:
         with Session(self.engine) as session:
             sweep = core.sweep_materials(session, city=self.city, now=self._time(),
                                          reissue_event_fallback=reissue_event_fallback)
-            records = {row.details.get("raw_item_id"): row.details
-                       for row in session.scalars(select(SchedulerRun).where(
-                           SchedulerRun.city == self.city,
-                           SchedulerRun.task_type == core.TASK_TYPE,
-                       ).order_by(SchedulerRun.id))}
-            due = []
-            first_attempt_deadlines = {}
-            for raw_id in sweep.due_ids:
-                state = records[raw_id]
-                if "lifecycle_root_raw_id" in state:
-                    state = records[state["lifecycle_root_raw_id"]]
-                # Новые материалы выбирает обычный selector, сохраняя его guards.
-                if state["next_action"] == "prepare" and state["attempts"] == 0:
-                    if state["fallback_attempts"] == state["audit_attempts"] == 0:
-                        deadline = datetime.fromisoformat(state["deadline_at"])
-                        first_attempt_deadlines[raw_id] = deadline
-                else:
-                    due.append(raw_id)
+            # Первую попытку назначает обычный отбор, повторные идут в отдельные слоты.
+            due = tuple(i for i in sweep.due_ids if i not in sweep.first_attempt_deadlines)
             session.commit()
-        return core.LifecycleSweep(tuple(due), sweep.rejection_audit_ids, sweep.fallback_ids,
-                                   sweep.excluded_ids, sweep.blocked_ids, first_attempt_deadlines)
+        return core.LifecycleSweep(due, sweep.rejection_audit_ids, sweep.fallback_ids,
+                                   sweep.excluded_ids, sweep.blocked_ids,
+                                   sweep.first_attempt_deadlines)
 
     def provider_for(self, raw_id: int) -> StructuredAIProvider:
         """Delegate берёт этот provider снаружи PublicPreparationCache."""

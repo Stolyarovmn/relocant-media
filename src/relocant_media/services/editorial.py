@@ -161,6 +161,7 @@ class ReviewedEventInputs:
 
     def __init__(self) -> None:
         self._documents: dict[int, tuple[bytes, _StoredDocuments]] = {}
+        self._packages: dict[tuple[int, str, str], tuple[EventCandidate, ...]] = {}
         self._candidates: dict[tuple[int, str, str, str, str, str | None], EventCandidate] = {}
 
     def documents(self, run: EditorialRun) -> _StoredDocuments:
@@ -188,32 +189,45 @@ class ReviewedEventInputs:
             self._candidates[key] = candidate
         return candidate
 
-
-def _possible_saved_package_match(run: EditorialRun, anchor: EvidenceDocument, city: str) -> bool:
-    """Только резерв для сверки transport, без восстановления evidence или нового допуска."""
-    payload = run.outcome.get("_package")
-    expected = run.outcome.get("_package_sha256")
-    if not isinstance(payload, dict) or not isinstance(expected, str) or len(expected) != 64:
-        return False
-    try:
+    def package_candidates(self, run: EditorialRun, city: str) -> tuple[EventCandidate, ...]:
+        """Кэшируем разбор документа, но каждый раз сверяем содержимое пакета с хешем."""
+        payload = run.outcome.get("_package")
+        expected = run.outcome.get("_package_sha256")
+        if not isinstance(payload, dict) or not isinstance(expected, str) or len(expected) != 64:
+            return ()
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True,
                              separators=(",", ":")).encode()
         if len(encoded) > 512*1024 or hashlib.sha256(encoded).hexdigest() != expected:
-            return False
+            return ()
+        key = run.raw_item_id, city, expected
+        if key in self._packages:
+            return self._packages[key]
         from relocant_media.ai.package import EditorialPackage
 
         package = EditorialPackage.model_validate_json(encoded)
         if package.raw_item_id != run.raw_item_id or package.city != city:
-            return False
+            return ()
         saved = package.event.documents if package.event is not None else (package.evidence,)
         if not 1 <= len(saved) <= 10:
-            return False
+            return ()
         documents = [EvidenceDocument.model_validate(document.model_dump(
             include=set(EvidenceDocument.model_fields))) for document in saved]
         if sum(len(doc.title)+len(doc.body) for doc in documents) > 120_000:
-            return False
-        return any(same_event(_document_candidate(anchor, 1), _document_candidate(doc, 2))
-                   for doc in documents)
+            return ()
+        candidates = tuple(self.candidate(doc, run.raw_item_id) for doc in documents)
+        if len(self._packages) >= 1024:
+            self._packages.clear()
+        self._packages[key] = candidates
+        return candidates
+
+
+def _possible_saved_package_match(
+    run: EditorialRun, anchor: EventCandidate, city: str, inputs: ReviewedEventInputs | None,
+) -> bool:
+    """Только резерв для сверки transport, без восстановления evidence или нового допуска."""
+    try:
+        saved = (inputs or ReviewedEventInputs()).package_candidates(run, city)
+        return any(same_event(anchor, doc) for doc in saved)
     except (ValueError, TypeError, ValidationError):
         return False
 
@@ -251,10 +265,6 @@ def reviewed_event_proof(
                 or created is None or current is None
                 or not timedelta() <= current-created <= timedelta(hours=6)):
             return None
-        from relocant_media.services.material_lifecycle import is_terminal_blocked
-
-        if is_terminal_blocked(session, target.id, now=now or datetime.now(UTC)):
-            return None
     try:
         documents = (inputs.documents(run) if inputs is not None
                      else _stored_duplicate_documents(run.raw_item_id, run.evidence))
@@ -288,7 +298,7 @@ def reviewed_event_proof(
         elif (late_place is not None
               or any(same_event(anchor_candidate, saved) for saved in saved_candidates)
               or _possible_saved_package_match(
-                  run, anchor_document, anchor_source.city)
+                  run, anchor_candidate, anchor_source.city, inputs)
               or anchor_candidate.resolved_canonical_url == canonicalize_url(target.url)
               or same_event(anchor_candidate, candidate_for(_document(target), target.id))):
             kind = "delivery_reconciliation"
@@ -297,6 +307,11 @@ def reviewed_event_proof(
     else:
         if (not saved_match or run.delivery_status != "pending" or post is None
                 or not target_source.enabled or run.evidence.get("city") != anchor_source.city):
+            return None
+        # Только совпадение требует чтения журнала. Статус и срок не кэшируем.
+        from relocant_media.services.material_lifecycle import is_terminal_blocked
+
+        if is_terminal_blocked(session, target.id, now=now or datetime.now(UTC)):
             return None
         try:
             outcome = EditorialOutcome.model_validate(run.outcome)
