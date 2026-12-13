@@ -93,6 +93,7 @@ def select_candidates(
     first_attempt_deadlines: dict[int, datetime] | None = None,
     prioritize_expiring: bool = False,
     allow_extra_audit_slot: bool = False,
+    queue_only: bool = False,
     outside_headline_phrases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Only SELECT; the caller supplies a consistent read-only transaction."""
@@ -286,6 +287,11 @@ def select_candidates(
         pressure_ids = [key for stamp, key in near_deadline[1:] if stamp <= before_collection][:2]
         if allow_extra_audit_slot and not pressure_ids:
             pressure_ids = [near_deadline[1][1]]
+        if queue_only and not pressure_ids and len(media_due) >= 5:
+            # До следующего дополнительного прохода эти темы могут не дожить.
+            # На свободное место сначала претендуют местные и городские до часа.
+            pressure_ids = [key for stamp, key in near_deadline[1:]
+                            if stamp <= until + FIRST_ATTEMPT_WINDOW][:1]
     # Обычная позиция модели тоже должна видеть темы, которые не доживут
     # до следующего сбора. Меняем только хвост общей ленты СМИ, максимум треть окна.
     imminent_media = [key for stamp, key in media_due if stamp <= before_collection]

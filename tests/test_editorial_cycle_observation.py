@@ -376,6 +376,7 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
             "first_attempts": {"selected": 3, "started": 2, "urgent_local": 4,
                                "urgent_city_source": 1,
                                "media_30m": 8, "media_selected": 2, "media_started": 6,
+                               "media_30m_started": 1,
                                "urgent_media": True, "min_seconds_at_window_end": 120,
                                "PRIVATE": "PRIVATE"},
             "remaining_media_deadline_count": 5,
@@ -409,6 +410,7 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
     assert report["first_attempts"] == {"selected": 3, "started": 2, "urgent_local": 4,
                                         "urgent_city_source": 1,
                                         "media_30m": 8, "media_selected": 2,
+                                        "media_30m_started": 1,
                                         "media_30m_submitted": 6,
                                         "min_seconds_at_window_end": 120}
     assert report["first_attempt_rescue_scope"] == "city_source"

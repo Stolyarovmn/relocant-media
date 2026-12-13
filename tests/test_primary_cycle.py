@@ -451,6 +451,7 @@ def test_media_pressure_outside_shortlist_with_quota_and_two_technical_retries(q
     assert result["first_attempts"]["media_30m"] == 2
     assert result["first_attempts"]["media_selected"] == 2
     assert result["first_attempts"]["media_started"] == 1
+    assert result["first_attempts"]["media_30m_started"] == 1
     assert result["remaining_media_30m_count"] == 1
     assert result["quota_deferred_count"] == 4
 
@@ -494,6 +495,56 @@ def test_imminent_media_reach_model_beyond_first_thirty(
     assert len(result["processed_raw_item_ids"]) == 5
 
 
+@pytest.mark.parametrize("extra,count,minutes,retries,expected", [
+    (True, 12, 42, 1, 1), (True, 5, 60, 1, 1), (False, 12, 42, 1, 0),
+    (True, 4, 42, 1, 0), (True, 12, 61, 1, 0), (True, 12, 42, 2, 0),
+])
+def test_queue_pass_with_longer_local_deadlines_gets_one_early_media_attempt(
+    queue, tmp_path, extra, count, minutes, retries, expected,
+):
+    engine, _ = queue
+    with Session(engine) as session:
+        due = list(session.scalars(select(RawItem.id).order_by(RawItem.id).limit(retries)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = []
+        for i in range(count + 5 + 35):
+            local = count <= i < count + 5
+            age = 360 - minutes if i < count else 241 if local else 5
+            stamp = NOW - timedelta(minutes=age)
+            row = RawItem(source_id=media.id, external_id=f"later-{i}",
+                          title=f"Rezultat {i}" + (" u Beogradu" if local else ""),
+                          body=f"Podaci za temu {i}", url=f"https://nova.rs/later/{i}/",
+                          ingested_at=stamp, published_at=stamp, published_at_precision="instant")
+            session.add(row)
+            session.flush()
+            lifecycle_state(session, row.id, now=stamp)
+            rows.append(row.id)
+        session.commit()
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=NOW)
+    seen = []
+
+    def process(raw_id):
+        seen.append(raw_id)
+        if raw_id in due:
+            return {"status": "skipped"}
+        return runtime.process(raw_id, lambda _: {"status": "skipped"})
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "early", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": extra}, close_window=not extra,
+        process=process, newest_first=True, lifecycle_due=lambda: (due, set()),
+        locality_aliases=("Beograd",), preselect=lambda pool, n: (pool[:n], {}),
+        first_attempt_deadlines=lambda: runtime.reconcile().first_attempt_deadlines,
+        freshness_timezone="Europe/Belgrade")
+    assert len(set(seen)) == 5 and set(due) <= set(seen)
+    assert seen[:2] == rows[count:count + 2]
+    assert result["first_attempts"]["media_started"] == expected
+    assert result["first_attempts"]["media_30m_started"] == 0
+    assert not result.get("rejection_audit_deferred")
+    if expected:
+        assert seen[2] == rows[0]
+
+
 def test_first_attempt_counter_uses_claim_even_on_failure_but_not_quota(queue, tmp_path):
     engine, _ = queue
     with Session(engine) as session:
@@ -531,6 +582,7 @@ def test_first_attempt_counter_uses_claim_even_on_failure_but_not_quota(queue, t
     assert result["quota_deferred_count"] == 2
     assert result["first_attempts"] == {"selected": 3, "started": 1, "urgent_local": 3,
                                         "media_30m": 0, "media_selected": 0, "media_started": 0,
+                                        "media_30m_started": 0,
                                         "urgent_city_source": 0,
                                         "urgent_media": 0, "min_seconds_at_window_end": 2700}
     assert result["remaining_local_deadline_count"] == 2

@@ -16,7 +16,12 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.batch_preselection import provider_handoff
 from relocant_media.ai.jev import jev_enabled, rank_shadow
-from relocant_media.ops.candidates_cli import aware_datetime, protected_source, select_candidates
+from relocant_media.ops.candidates_cli import (
+    NEXT_COLLECTION_WINDOW,
+    aware_datetime,
+    protected_source,
+    select_candidates,
+)
 from relocant_media.ops.material_errors import (
     isolated_material_error,
     lifecycle_at_error,
@@ -226,6 +231,7 @@ def run_cycle(
                     first_attempt_deadlines=deadlines,
                     prioritize_expiring=prioritize_expiring,
                     allow_extra_audit_slot=queue_only and can_defer_audit,
+                    queue_only=queue_only,
                     outside_headline_phrases=outside_headline_phrases,
                     freshness_timezone=freshness_timezone,
                     source_priorities=candidate_priorities() if candidate_priorities else None)
@@ -432,12 +438,16 @@ def run_cycle(
                                  if row.get("urgent_media") is True}
                     started = 0
                     media_started = 0
+                    media_30m_started = 0
+                    before_collection = aware_datetime(window["until"]) + NEXT_COLLECTION_WINDOW
                     for first_id in first_ids:
                         record = _read_record(session, first_id)
                         attempts = record.details.get("attempts") if record else None
                         if type(attempts) is int and attempts > 0:
                             started += 1
-                            media_started += int(first_id in media_ids)
+                            if first_id in media_ids:
+                                media_started += 1
+                                media_30m_started += int(deadlines[first_id] <= before_collection)
                     heartbeat["first_attempts"] = {
                         "selected": len(first_ids), "started": started,
                         "urgent_local": manifest["local_deadline_count"],
@@ -446,6 +456,7 @@ def run_cycle(
                         "media_30m": manifest["media_30m_count"],
                         "media_selected": len(media_ids),
                         "media_started": media_started,
+                        "media_30m_started": media_30m_started,
                     }
                     if first_ids:
                         closest = min(deadlines[key] for key in first_ids)
