@@ -143,6 +143,36 @@ def recovered_response(error: dict[str, Any], calls: object) -> bool:
     return recovered
 
 
+def recovered_claims(report: dict[str, Any], calls: object) -> bool:
+    """Повтор самой операции завершён внутри первичного разбора той же карточки."""
+    stamp = report.get("recovered_claims_at")
+    processed = report.get("processed_raw_item_ids")
+    if (not isinstance(stamp, str) or not stamp or report.get("processing_errors") != []
+            or report.get("submissions_only") or report.get("scope_limited")
+            or not isinstance(processed, list) or not processed
+            or not all(type(i) is int and i > 0 for i in processed)
+            or not isinstance(calls, list) or not 2 <= len(calls) < 200):
+        return False
+    found = False
+    for index, call in enumerate(calls):
+        if not isinstance(call, dict):
+            return False
+        if call.get("status") == "completed" and not call.get("error_phase"):
+            continue
+        if (found or index + 1 == len(calls) or call.get("status") != "failed"
+                or call.get("occurred_at") != stamp or call.get("provider") != "gemini"
+                or call.get("task") != "claims" or call.get("error_phase") != "http_error_5xx"
+                or not isinstance(call.get("model"), str) or not call["model"]):
+            return False
+        following = calls[index + 1]
+        if (not isinstance(following, dict) or following.get("provider") != "gemini"
+                or following.get("model") != call["model"]
+                or not _later_same_task(call, following) or call["duration_seconds"] > 10):
+            return False
+        found = True
+    return found
+
+
 def resolved_by_reserve(hosted: dict[str, Any], raw_id: int, calls: list[Any]) -> bool:
     """After a 5xx require an audited, committed decision for this exact item."""
     count = hosted.get("model_calls")

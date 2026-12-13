@@ -62,6 +62,7 @@ from relocant_media.ops.map_republication import review_request as map_review_re
 from relocant_media.ops.material_errors import (
     isolated_material_error,
     local_validation_failure,
+    recovered_claims,
     recovered_response,
     resolved_by_reserve,
 )
@@ -1064,7 +1065,11 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
     if report.get("processing_errors") != [] and failed_id is None:
         return False, "processing_error"
     primary = report["processing_errors"][0] if failed_id else {}
-    if primary.get("scope") in ("gemini_response", "gemini_5xx"):
+    claims_recovered = "recovered_claims_at" in report
+    if claims_recovered:
+        if not recovered_claims(report, calls):
+            return False, "model_or_observation_failure"
+    elif primary.get("scope") in ("gemini_response", "gemini_5xx"):
         if calls is None or not recovered_response(primary, calls):
             return False, "model_or_observation_failure"
         if primary["scope"] == "gemini_5xx" and not resolved_by_reserve(
@@ -1077,6 +1082,8 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
         return False, "fallback_error"
     failures = [row for row in materials if row.get("status") == "failed"]
     if failures:
+        if claims_recovered:
+            return False, "fallback_error"
         failed = failures[0]
         # The lease must have been closed by this very attempt, before any delivery.
         reserve_id = failed.get("raw_item_id")
@@ -1105,7 +1112,7 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
     if type(held) is not int or not 0 <= held <= deferred:
         return False, "invalid_counts"
     available = remaining - held
-    reason = "backlog"
+    reason = "recovered_claims_5xx" if claims_recovered else "backlog"
     if failed_id is not None:
         if primary.get("excluded_from_queue") is not True:
             available -= 1
@@ -1117,7 +1124,8 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
         # Небольшая очередь сама по себе не требует ещё одного прохода.
         # Исключение только для подтверждённых местных событий без первой попытки.
         local_due = report.get("remaining_local_deadline_count")
-        if (failed_id is None and type(local_due) is int and 0 < local_due <= available
+        if (not claims_recovered and failed_id is None
+                and type(local_due) is int and 0 < local_due <= available
                 and not report.get("submissions_only") and not report.get("scope_limited")):
             return True, "local_deadline"
         return False, "insufficient_backlog"

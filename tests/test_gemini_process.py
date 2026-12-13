@@ -14,6 +14,22 @@ from relocant_media.ai.gemini_process import (
 ARGS = dict(task="rank", system_instruction="Check", prompt="{}", response_schema={})
 
 
+@pytest.mark.parametrize("status,headers,eligible", [
+    (500, {}, True), (502, {}, True), (503, {}, True), (504, {}, True),
+    (501, {}, False), (429, {}, False), (403, {}, False),
+    (503, {"Retry-After": "600"}, False), (502, {"Retry-After-Ms": "0"}, False),
+    (500, {"Retry-After": "invalid"}, False),
+])
+def test_transient_response_flag_excludes_server_delays(status, headers, eligible):
+    import httpx
+
+    from relocant_media.ai.gemini_process import GeminiHTTPRejected, _trace_response
+
+    with pytest.raises(GeminiHTTPRejected) as error:
+        _trace_response(httpx.Response(status, headers=headers))
+    assert error.value.transient_http is eligible
+
+
 def test_hung_sdk_worker_is_killed_within_total_deadline(monkeypatch):
     original = subprocess.run
 
