@@ -1795,7 +1795,10 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
         row[0].id: (row[0], row[1], row[2], row[3])
         for row in session.execute(query.order_by(RawItem.id))}
     reviews = _owner_reviews(session)
+    review_ids = {row.payload.get("raw_item_id") for row in reviews
+                  if type(row.payload.get("raw_item_id")) is int}
     from relocant_media.services.editorial import ReviewedEventInputs, _reviewed_event_candidates
+    from relocant_media.services.policy_reassessment import reassessment_route
 
     cache = _SweepCache(objects, records, reviews, _reviewed_event_candidates(session, city),
                         ReviewedEventInputs())
@@ -1825,6 +1828,19 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
                     or not data.get("next_attempt_at")
                     or now < _stamp(data["next_attempt_at"])):
                 excluded.add(raw_id)
+                continue
+            # Do not spend a retry slot on a run with no possible repair route.
+            # The worker still checks current evidence and eligibility before claiming.
+            if (data["state"] == "waiting" and data["next_action"] == "repair"
+                    and run is not None and reassessment_route(run) is None):
+                excluded.add(raw_id)
+                # Never cancel a live owner decision on either end of a replacement.
+                if not review_ids.intersection((
+                    data["raw_item_id"], data.get("replacement_raw_item_id"), raw_id,
+                )):
+                    _block(session, record, run, post, now=now, reason="unsupported_repair")
+                    record.details = {**record.details, "closed_before_selection": True}
+                    blocked.append(raw_id)
                 continue
             if data["next_action"] == "audit_rejection":
                 audits.append(raw_id)
