@@ -1701,6 +1701,7 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
     selected_closed = closed_ids if raw_ids is None else closed_ids & raw_ids
     due: list[int] = []
     recovery_due: list[int] = []
+    first_deadlines: dict[int, datetime] = {}
     audits, fallback, excluded = [], [], set(selected_closed)
     blocked = [raw_id for raw_id in selected_closed
                if _read_record_from_cache(cache, city, raw_id).details.get("state") == "blocked"]
@@ -1732,13 +1733,17 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
                 excluded.add(raw_id)
             elif data["next_action"] in {"prepare", "retry_prepare", "repair"}:
                 (recovery_due if data["reason"] == _REVIEW_FORMAT_RECOVERY else due).append(raw_id)
+                # _refresh уже вернул состояние корневой записи, включая замены.
+                if (data["next_action"] == "prepare" and data["attempts"] == 0
+                        and data["fallback_attempts"] == data["audit_attempts"] == 0):
+                    first_deadlines[raw_id] = _stamp(data["deadline_at"])
             else:
                 excluded.add(raw_id)
     finally:
         session.info.pop("material_lifecycle_cache", None)
     session.flush()
     return LifecycleSweep(tuple(recovery_due + due), tuple(audits), tuple(fallback),
-                          frozenset(excluded), tuple(blocked))
+                          frozenset(excluded), tuple(blocked), first_deadlines)
 
 
 def _read_record_from_cache(cache: _SweepCache, city: str, raw_id: int) -> SchedulerRun:

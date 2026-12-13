@@ -103,6 +103,33 @@ def test_reusing_inputs_rechecks_deadline_and_invalidated_evidence(engine):
         assert proof(session, inputs=inputs) is None
 
 
+def test_remaining_scan_reads_changed_transport_and_keeps_unrelated_order(engine):
+    seed_duplicate(engine)
+    with Session(engine) as session:
+        session.delete(session.get(EditorialRun, 1))
+        run = session.get(EditorialRun, 2)
+        run.outcome = {"status": "skipped", "reason": "ranking_rejected"}
+        for i in (3, 4):
+            session.add(RawItem(id=i, source_id="official", external_id=str(i),
+                url=f"https://example.test/item/{i}", title=f"Новое событие {i}",
+                body=f"Другая тема для города {i}.", published_at=NOW-timedelta(minutes=i),
+                published_at_precision="instant", ingested_at=NOW))
+        session.commit()
+
+        def ids():
+            manifest = select_candidates(session, city="belgrade", since=NOW-timedelta(hours=2),
+                                         until=NOW, limit=5)
+            return [row["raw_item_id"] for row in manifest["candidates"]]
+
+        before = ids()
+        assert set(before) == {1, 3, 4}
+        # Во время обработки появилась неопределённая отправка того же события.
+        run.delivery_status = "uncertain"
+        session.commit()
+        assert ids() == [i for i in before if i != 1]
+        assert run.delivery_status == "uncertain"
+
+
 def test_exact_early_skip_is_confirmed_without_rank_documents_or_model(engine):
     seed_duplicate(engine)
     runtime = MaterialLifecycleRuntime(engine, "belgrade", NoModels(), NOW)
@@ -398,6 +425,14 @@ def test_hash_bound_saved_package_only_restores_transport_reconciliation(engine,
         result = proof(session)
         assert (result.kind if result else None) == (
             "delivery_reconciliation" if valid_hash else None)
+        inputs = ReviewedEventInputs()
+        assert proof(session, inputs=inputs) == result
+        if valid_hash:
+            # Даже правка вложенного поля с прежним хешем аннулирует исходный пакет.
+            current = session.get(EditorialRun, 2)
+            current.outcome["_package"]["evidence"]["title"] = "Подмена"
+            assert proof(session, inputs=inputs) is None
+            session.rollback()
     if valid_hash:
         result = MaterialLifecycleRuntime(engine, "belgrade", NoModels(), NOW).process(
             1, lambda _: pytest.fail("Сохранённый пакет не разрешает новый выпуск"))

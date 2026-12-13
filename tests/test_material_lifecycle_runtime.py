@@ -74,6 +74,25 @@ def engine(tmp_path):
     engine.dispose()
 
 
+def test_first_deadline_is_preserved_until_attempt_then_retry_has_its_own_slot(engine):
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", Provider(engine), NOW)
+    first = runtime.reconcile()
+    assert first.first_attempt_deadlines == {1: NOW + core.MATERIAL_TTL}
+    assert first.due_ids == ()
+    runtime.now = NOW + timedelta(minutes=1)
+    assert runtime.reconcile().first_attempt_deadlines == first.first_attempt_deadlines
+
+    def fail(_):
+        raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        runtime.process(1, fail)
+    runtime.now += core.RETRY_DELAY
+    retry = runtime.reconcile()
+    assert retry.due_ids == (1,)
+    assert not retry.first_attempt_deadlines
+
+
 def rejected(engine, **changes):
     with Session(engine) as session:
         raw = session.get(RawItem, 1)

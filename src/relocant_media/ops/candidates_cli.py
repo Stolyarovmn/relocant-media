@@ -18,7 +18,11 @@ from relocant_media.domain.dedup import EventCandidate, cluster_events, event_ke
 from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE, evidence_freshness
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.domain.queue_locality import queue_scope_matcher
-from relocant_media.services.editorial import _reviewed_event_item
+from relocant_media.services.editorial import (
+    ReviewedEventInputs,
+    _reviewed_event_candidates,
+    _reviewed_event_match,
+)
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
 
@@ -157,15 +161,17 @@ def select_candidates(
 
     by_id: dict[int, tuple[RawItem, Source]] = {}
     event_inputs: list[EventCandidate] = []
-    for item, source in rows:
-        # Тот же read-only proof, что и перед полным pipeline. Старый отказ/закрытие
-        # не подавляет свежую тему; реальные квитанции и uncertain остаются защитой.
-        # Helper предварительно сужает SQL до Post/transport, не читая архив skipped.
-        with session.no_autoflush:
-            if _reviewed_event_item(session, anchor=item, anchor_source=source) is not None:
+    # Один снимок истории на этот запрос. После обработки пересчёт читает историю
+    # заново, включая только что сохранённые решения и квитанции.
+    with session.no_autoflush:
+        targets = _reviewed_event_candidates(session, city) if rows else []
+        inputs = ReviewedEventInputs()
+        for item, source in rows:
+            if _reviewed_event_match(session, anchor=item, anchor_source=source,
+                                     candidates=targets, inputs=inputs) is not None:
                 continue
-        by_id[item.id] = (item, source)
-        event_inputs.append(_event_candidate(item))
+            by_id[item.id] = (item, source)
+            event_inputs.append(_event_candidate(item))
 
     clusters = cluster_events(event_inputs)
     local_closure_ids: set[int] = set()
