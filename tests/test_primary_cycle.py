@@ -297,6 +297,107 @@ def test_extra_deadline_preserves_private_and_transport_order(queue, tmp_path):
     assert result["processed_raw_item_ids"] == [priority, disruption, road, deadline, repeated]
 
 
+@pytest.mark.parametrize("source_id", ["city_beograd_news", "cukarica_news"])
+@pytest.mark.parametrize("outside", [False, True])
+def test_city_source_deadline_without_city_name_is_not_a_locality_claim(
+    queue, tmp_path, source_id, outside,
+):
+    engine, process = queue
+    with Session(engine) as session:
+        for name in (source_id, "media_nova"):
+            sync_source(session, "belgrade",
+                        load_source_file(Path(f"cities/belgrade/sources/{name}.yaml")))
+        rows = [
+            RawItem(source_id=name, external_id=f"urgent-{i}", title=title, body=body,
+                    url=f"https://example.test/urgent/{i}", published_at=NOW - timedelta(hours=5),
+                    published_at_precision="day" if i == 1 else "instant")
+            for i, (name, title, body) in enumerate([
+                ("media_nova", "Rezultati u Beogradu", "Konkurs za studente."),
+                (source_id, "Radovi u Novom Sadu" if outside else "Nove prijave za učenike",
+                 "Vest za Beograd" if outside else "Škole primaju prijave od sutra."),
+                ("media_nova", "Izveštaj o rezultatima", "Rezultati ovogodišnjeg takmičenja."),
+            ])
+        ]
+        session.add_all(rows)
+        session.flush()
+        local, official, media = [row.id for row in rows]
+        session.commit()
+    deadlines = {local: NOW + timedelta(minutes=50), official: NOW + timedelta(minutes=45),
+                 media: NOW + timedelta(minutes=30)}
+    report = run_cycle(
+        engine, city="belgrade", output=tmp_path / "official", now=NOW,
+        ingest=ingest_ok, process=process, limit=3, newest_first=True,
+        preselect=lambda pool, n: (pool[:n], {}), first_attempt_deadlines=lambda: deadlines,
+        locality_aliases=("Beograd",), outside_headline_phrases=("u Novom Sadu",),
+        freshness_timezone="Europe/Belgrade",
+    )
+    assert report["processed_raw_item_ids"][:2] == [local, media if outside else official]
+    assert report["first_attempts"]["urgent_local"] == 1
+    assert report["first_attempts"]["urgent_city_source"] == int(not outside)
+    assert report["batch_preselection"]["first_attempt_rescue_scope"] == (
+        "media" if outside else "city_source")
+
+
+@pytest.mark.parametrize("extra,age_hours,count,reason,shift", [
+    (True, 1, 5, "ranking_rejected", True),
+    (False, 1, 5, "ranking_rejected", False),
+    (True, 4, 5, "ranking_rejected", False),
+    (True, 1, 4, "ranking_rejected", False),
+    (True, 1, 5, "event_already_reviewed", False),
+])
+def test_only_safe_rejection_audit_yields_to_first_attempts(
+    queue, tmp_path, extra, age_hours, count, reason, shift,
+):
+    engine, process = queue
+    with Session(engine) as session:
+        retry, correction = session.scalars(select(RawItem.id).order_by(RawItem.id).limit(2))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = [RawItem(source_id=media.id, external_id=f"article-{i}", title=f"Vest {i}",
+                        url=f"https://nova.rs/article/{i}/", body=f"Podaci za sektor {i}",
+                        published_at=NOW - timedelta(hours=age_hours),
+                        published_at_precision="instant") for i in range(count + 1)]
+        session.add_all(rows)
+        session.flush()
+        audit, *urgent = [row.id for row in rows]
+        session.add(EditorialRun(raw_item_id=audit, delivery_status="pending", evidence={},
+                                 outcome={"status": "skipped", "reason": reason}))
+        session.flush()
+        state = lifecycle_state(session, audit, now=NOW - timedelta(hours=age_hours))
+        assert state["next_action"] == "audit_rejection"
+        session.commit()
+    due = [retry, audit]
+    deadlines = {key: NOW + timedelta(minutes=i + 10) for i, key in enumerate(urgent)}
+
+    def handle(raw_id):
+        if raw_id in due:
+            due.remove(raw_id)
+            return {"raw_item_id": raw_id}
+        return process(raw_id)
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "pressure", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": extra}, process=handle, newest_first=True,
+        reassessment_ids=lambda: ([correction], []),
+        lifecycle_due=lambda: (list(due), {audit}), preselect=lambda pool, n: (pool[:n], {}),
+        first_attempt_deadlines=lambda: deadlines, freshness_timezone="Europe/Belgrade")
+    seen = result["processed_raw_item_ids"]
+    assert len(seen) == len(set(seen)) == 5 and retry in seen
+    assert result["queue_selection"]["reassessments"] == 0
+    assert (audit not in seen) == shift
+    assert result["remaining_due_count"] == int(shift)
+    assert result["queue_selection"]["fresh"] == (4 if shift else 3)
+    assert result.get("rejection_audit_deferred", False) == shift
+    if shift:
+        assert seen[:2] == urgent[:2]
+        with Session(engine) as session:
+            assert lifecycle_state(session, audit, now=NOW) == state
+        next_cycle = run_cycle(engine, city="belgrade", output=tmp_path / "next",
+            now=NOW + timedelta(minutes=25), ingest=ingest_ok, process=handle, refresh_until=True,
+            lifecycle_due=lambda: (list(due), {audit}), preselect=lambda pool, n: (pool[:n], {}),
+            first_attempt_deadlines=lambda: deadlines, freshness_timezone="Europe/Belgrade")
+        assert audit in next_cycle["processed_raw_item_ids"]
+
+
 def test_first_attempt_counter_uses_claim_even_on_failure_but_not_quota(queue, tmp_path):
     engine, _ = queue
     with Session(engine) as session:
@@ -333,6 +434,7 @@ def test_first_attempt_counter_uses_claim_even_on_failure_but_not_quota(queue, t
     assert result["processed_raw_item_ids"] == []
     assert result["quota_deferred_count"] == 2
     assert result["first_attempts"] == {"selected": 3, "started": 1, "urgent_local": 3,
+                                        "urgent_city_source": 0,
                                         "urgent_media": 0, "min_seconds_at_window_end": 2700}
     assert result["remaining_local_deadline_count"] == 2
 

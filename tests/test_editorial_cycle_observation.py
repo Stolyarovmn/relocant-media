@@ -371,11 +371,14 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
             "remaining_due_count": 11, "remaining_gpt_event_count": 2,
             "remaining_eligible_count": 34, "remaining_local_deadline_count": 2,
             "batch_preselection": {"local_first_attempt_id": 7, "first_attempt_rescue_id": 91342,
-                                   "first_attempt_rescue_scope": "local"},
+                                   "first_attempt_rescue_scope": "city_source"},
             "first_attempts": {"selected": 3, "started": 2, "urgent_local": 4,
+                               "urgent_city_source": 1,
                                "urgent_media": True, "min_seconds_at_window_end": 120,
                                "PRIVATE": "PRIVATE"},
             "remaining_media_deadline_count": 5,
+            "remaining_city_source_deadline_count": 0,
+            "rejection_audit_deferred": True,
             "quota_fallback_ids": [400, 401], "stage_seconds": {
                 "collection": 12.7, "material_review": 0, "candidate_selection": -2,
                 "batch_preselection": True, "remaining_scan": 100_000,
@@ -397,9 +400,12 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
     assert report["remaining_local_deadline_count"] == 2
     assert report["local_first_attempt_completed"] is False
     assert report["remaining_media_deadline_count"] == 5
+    assert report["remaining_city_source_deadline_count"] == 0
+    assert report["rejection_audit_deferred"] is True
     assert report["first_attempts"] == {"selected": 3, "started": 2, "urgent_local": 4,
+                                        "urgent_city_source": 1,
                                         "min_seconds_at_window_end": 120}
-    assert report["first_attempt_rescue_scope"] == "local"
+    assert report["first_attempt_rescue_scope"] == "city_source"
     assert "91342" not in json.dumps(report)
     assert report["errors"] == [
         {"raw_item_id": 7, "type": "GeminiWorkerError", "site": None, "phase": "http_error_429",

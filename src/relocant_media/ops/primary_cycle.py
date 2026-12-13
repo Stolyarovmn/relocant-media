@@ -30,6 +30,27 @@ from relocant_media.storage.primary_lock import primary_lock
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
 
 
+def _can_defer_rejection_audit(session: Session, raw_id: int, now: datetime) -> bool:
+    """В дополнительном проходе можно оставить в очереди только несрочную проверку отказа."""
+    record = _read_record(session, raw_id)
+    run = session.get(EditorialRun, raw_id)
+    if (record is None or run is None or run.post_id is not None
+            or run.staging_message_id is not None or run.delivery_status != "pending"
+            or run.outcome.get("status") != "skipped"
+            or run.outcome.get("reason") != "ranking_rejected"):
+        return False
+    data = record.details
+    if (data.get("raw_item_id") != raw_id or data.get("state") != "waiting"
+            or data.get("next_action") != "audit_rejection"
+            or data.get("reason") != "rejection_requires_audit"
+            or data.get("audit_attempts") != 0 or data.get("delivery_attempts") != 0):
+        return False
+    try:
+        return aware_datetime(data.get("deadline_at", "")) > now + timedelta(hours=2)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def begin_window(
     session: Session, *, city: str, now: datetime, refresh_until: bool = False,
     submissions_only: bool = False,
@@ -172,6 +193,7 @@ def run_cycle(
             due = [i for i in dict.fromkeys(due_ids) if i not in isolated
                    and (allowed is None or i in allowed)]
             retry_ids = due[:min(lifecycle_retry_slots, limit)]
+            two_retries_reserved = len(retry_ids) >= 2
             normal_limit = limit - len(retry_ids)
             with Session(engine) as session:
                 gpt_pending = deferred_items(session) if deferred_items else set()
@@ -192,6 +214,11 @@ def run_cycle(
                     local_place_aliases=local_place_aliases,
                     local_sports_club_aliases=local_sports_club_aliases,
                     first_attempt_deadlines=deadlines,
+                    can_defer_rejection_audit=bool(
+                        collection.get("queue_only") is True and limit == 5
+                        and not submissions_only and not defer_failed_batch and deadlines
+                        and allowed is None and len(retry_ids) == 2
+                        and _can_defer_rejection_audit(session, retry_ids[1], now)),
                     outside_headline_phrases=outside_headline_phrases,
                     freshness_timezone=freshness_timezone,
                     source_priorities=candidate_priorities() if candidate_priorities else None)
@@ -226,6 +253,7 @@ def run_cycle(
                     local_selection["local_first_attempt_id"] = local_id
                     if local_first.get("local_deadline_first_attempt"):
                         local_selection["local_deadline_first_attempt_id"] = local_id
+                base_protected_count = len(protected)
                 rescue = next((item for item in candidates if item.get("first_attempt_rescue")),
                               None)
                 # Оставляем обычному отбору хотя бы одно место, в том числе для перекрытия.
@@ -237,6 +265,17 @@ def run_cycle(
                         local_selection["first_attempt_rescue_id"] = rescue["raw_item_id"]
                         local_selection["first_attempt_rescue_scope"] = rescue[
                             "first_attempt_rescue"]
+                extra = next((item for item in pool
+                              if item.get("first_attempt_instead_of_audit") is True), None)
+                if (extra is not None and len(retry_ids) == 2
+                        and "first_attempt_rescue_id" in local_selection):
+                    # Только меняем состав пятёрки. Сам отказ остаётся в списке due
+                    # и не получает ни решения, ни дополнительной попытки.
+                    retry_ids = retry_ids[:1]
+                    normal_limit += 1
+                    protected.append(extra)
+                    pool.remove(extra)
+                    heartbeat["rejection_audit_deferred"] = True
                 protected_count = len(protected)
                 batch_slots = normal_limit - len(protected)
                 selected, audit = preselect(pool, batch_slots)
@@ -270,15 +309,13 @@ def run_cycle(
                 manifest["batch_preselection"] = {**audit,
                     "protected_ids": [item["raw_item_id"] for item in protected],
                     **local_selection}
-                if selected and selected[0].get("local_road_closure") is True:
-                    # Пересмотр старой карточки не вытесняет защищённое перекрытие.
-                    protected_count += 1
                 manifest["candidates"] = [*protected, *selected]
-                if (rescue is not None and rescue in protected
-                        and rescue["raw_item_id"] not in protected_ids
-                        and selected and selected[0].get("local_road_closure") is True):
-                    # Последний добавленный кандидат не обгоняет срочное перекрытие.
-                    manifest["candidates"] = [*protected[:-1], selected[0], rescue, *selected[1:]]
+                if selected and selected[0].get("local_road_closure") is True:
+                    # Защита от пересмотра и приоритет перед дополнительными позициями.
+                    protected_count += 1
+                    manifest["candidates"] = [
+                        *protected[:base_protected_count], selected[0],
+                        *protected[base_protected_count:], *selected[1:]]
                 if ("local_deadline_first_attempt_id" in local_selection
                         or "first_attempt_rescue_id" in local_selection):
                     # До возможной паузы по квоте успеваем начать срочные темы.
@@ -296,7 +333,7 @@ def run_cycle(
                 # Для пересмотра выделяем одно место. При срочной нагрузке два
                 # назначенных повтора уже исчерпали резерв, свободные места можно занять.
                 if (corrections and protected_count < normal_limit
-                        and (not early_ids or len(retry_ids) < 2
+                        and (not early_ids or not two_retries_reserved
                              or len(manifest["candidates"]) < normal_limit)):
                     manifest["candidates"].insert(0, {
                         "raw_item_id": corrections[0], "reassessment": True,
@@ -388,6 +425,7 @@ def run_cycle(
                     heartbeat["first_attempts"] = {
                         "selected": len(first_ids), "started": started,
                         "urgent_local": manifest["local_deadline_count"],
+                        "urgent_city_source": manifest["city_source_deadline_count"],
                         "urgent_media": manifest["media_deadline_count"],
                     }
                     if first_ids:
@@ -448,6 +486,7 @@ def run_cycle(
                 remaining_due_count=len(due_tail),
                 remaining_gpt_event_count=remaining["deferred_event_count"],
                 remaining_local_deadline_count=remaining.get("local_deadline_count", 0),
+                remaining_city_source_deadline_count=remaining.get("city_source_deadline_count", 0),
                 remaining_media_deadline_count=remaining.get("media_deadline_count", 0),
                 missing_published_at_count=remaining["missing_published_at_count"],
                 review_required=collection.get("review_required", 0),
