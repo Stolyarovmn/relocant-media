@@ -499,6 +499,17 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         local_first = batch.get("local_first_attempt_id") if isinstance(batch, dict) else None
         local_due = (batch.get("local_deadline_first_attempt_id")
                      if isinstance(batch, dict) else None)
+        rescue_scope = (batch.get("first_attempt_rescue_scope")
+                        if isinstance(batch, dict) else None)
+        attempts = details.get("first_attempts")
+        first_attempts = {
+            key: attempts[key] for key, limit in (
+                ("selected", 5), ("started", 5), ("urgent_local", 1_000_000),
+                ("urgent_media", 1_000_000), ("min_seconds_at_window_end", 86_400),
+            )
+            if isinstance(attempts, dict) and type(attempts.get(key)) is int
+            and 0 <= attempts[key] <= limit
+        }
         stage_seconds = _safe_durations(details.get("stage_seconds"), _PRIMARY_STAGES)
         collection_seconds = _safe_durations(details.get("collection_seconds"), COLLECTION_GROUPS)
         discarded = details.get("queue_freshness_discarded")
@@ -515,9 +526,13 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                  and 0 <= selection[name] <= 5}
         return {"scheduler_run_id": cycle_id, "status": _token(status),
                 **({"queue_selection": slots} if slots else {}),
+                **({"first_attempts": first_attempts} if first_attempts else {}),
+                **({"first_attempt_rescue_scope": rescue_scope}
+                   if rescue_scope in ("local", "media") else {}),
                 **{key: details[key] for key in ("remaining_eligible_count", "remaining_due_count",
                                                 "remaining_gpt_event_count",
-                                                "remaining_local_deadline_count")
+                                                "remaining_local_deadline_count",
+                                                "remaining_media_deadline_count")
                    if type(details.get(key)) is int and 0 <= details[key] <= 1_000_000},
                 "gpt_batch_waiting": waiting_for_gpt,
                 **({"local_first_attempt_completed":
