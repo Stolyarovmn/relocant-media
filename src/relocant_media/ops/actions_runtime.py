@@ -1095,7 +1095,12 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
     deferred = report.get("gpt_deferred_count")
     if type(remaining) is not int or type(deferred) is not int or min(remaining, deferred) < 0:
         return False, "invalid_counts"
-    available = remaining - deferred
+    # Older checkpoints only counted raw IDs. New scans count the intersection
+    # of the GPT reserve with the remaining events, once per fully deferred event.
+    held = report.get("remaining_gpt_event_count", deferred)
+    if type(held) is not int or not 0 <= held <= deferred:
+        return False, "invalid_counts"
+    available = remaining - held
     reason = "backlog"
     if failed_id is not None:
         if primary.get("excluded_from_queue") is not True:

@@ -193,6 +193,109 @@ def test_local_first_attempt_near_deadline_reaches_review_outside_model_window(q
     assert not {outside_id, expired_id, fresh_id} & set(report["processed_raw_item_ids"])
 
 
+def test_same_repair_cannot_displace_a_fresh_item_twice(queue, tmp_path):
+    engine, process = queue
+    with Session(engine) as session:
+        held = session.scalar(select(RawItem.id).order_by(RawItem.id).limit(1))
+        session.add(EditorialRun(raw_item_id=held, delivery_status="pending", evidence={},
+            outcome={"status": "human_review", "reason": "selection_ungrounded_evidence"}))
+        session.commit()
+    seen = []
+
+    def review(raw_id):
+        seen.append(raw_id)
+        return {"raw_item_id": raw_id} if raw_id == held else process(raw_id)
+
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "duplicate", now=NOW,
+        ingest=ingest_ok, process=review, preselect=lambda pool, n: (pool[:n], {}),
+        lifecycle_due=lambda: ([], set()) if seen else ([held], set()),
+        reassessment_ids=lambda: ([held, held], [held]))
+    assert seen[0] == held and len(seen) == len(set(seen)) == 5
+    assert report["queue_selection"] == {"fresh": 4, "retries_and_audits": 1, "reassessments": 0}
+    assert report["remaining_count"] == 7
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_retry_tail_stays_out_of_first_attempts_and_counts_once(queue, tmp_path, batch):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    done = []
+
+    def handle(raw_id):
+        done.append(raw_id)
+        return process(raw_id)
+
+    def due():
+        return [i for i in ids[:5] if i not in done] + [ids[4]], {ids[1], ids[4]}
+
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "due", now=NOW,
+        ingest=ingest_ok, process=handle, lifecycle_due=due,
+        reassessment_ids=lambda: (ids[:3], ids[3:5]),
+        preselect=(lambda pool, n: (pool[:n], {})) if batch else None)
+    assert done == ids[:2] + ids[5:8]
+    assert report["queue_selection"] == {"fresh": 3, "retries_and_audits": 2, "reassessments": 0}
+    assert report["remaining_eligible_count"] == 4
+    assert report["remaining_due_count"] == 3
+    assert report["remaining_count"] == 7
+
+
+def test_correction_cannot_escape_allowed_scope(queue, tmp_path):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    priority = set(ids[2:7])
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "priority", now=NOW,
+        ingest=ingest_ok, process=process, allowed_items=lambda: priority,
+        preselect=lambda pool, n: (pool[:n], {}),
+        reassessment_ids=lambda: (ids[:2], []))
+    assert set(report["processed_raw_item_ids"]) == priority
+    assert report["queue_selection"]["reassessments"] == 0
+
+
+def test_protected_work_keeps_all_slots_when_no_local_deadline_exists(queue, tmp_path):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    priority = set(ids[:5])
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "full-priority", now=NOW,
+        ingest=ingest_ok, process=process, priority_items=lambda: priority,
+        preselect=lambda pool, n: (pool[:n], {}), reassessment_ids=lambda: ([ids[-1]], []))
+    assert set(report["processed_raw_item_ids"]) == priority
+    assert report["queue_selection"]["reassessments"] == 0
+
+
+def test_deferred_ids_outside_remaining_queue_do_not_cancel_pass(queue, tmp_path):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    output = tmp_path / "available"
+    report = run_cycle(engine, city="belgrade", output=output, now=NOW, ingest=ingest_ok,
+        process=process, allowed_items=lambda: set(ids[:10]),
+        deferred_items=lambda session: set(ids[10:]))
+    assert report["remaining_eligible_count"] == 5
+    assert report["remaining_gpt_event_count"] == 0 and report["gpt_deferred_count"] == 2
+    (output / "server-report.json").write_text(json.dumps(report))
+    assert _queue_decision(output) == (True, "backlog")
+
+
+@pytest.mark.parametrize(("held", "events"), [(1, 0), (2, 1)])
+def test_reserve_only_removes_an_event_with_no_other_source(queue, tmp_path, held, events):
+    engine, process = queue
+    with Session(engine) as session:
+        items = list(session.scalars(select(RawItem).order_by(RawItem.id)))
+        items[1].url = items[0].url
+        ids = [item.id for item in items]
+        session.commit()
+    report = run_cycle(engine, city="belgrade", output=tmp_path / "group", now=NOW,
+        ingest=ingest_ok, process=process, limit=1, newest_first=True,
+        deferred_items=lambda session: set(ids[:held]))
+    assert report["processed_raw_item_ids"][0] not in ids[:2]
+    assert report["remaining_eligible_count"] == 10
+    assert report["gpt_deferred_count"] == held
+    assert report["remaining_gpt_event_count"] == events
+
+
 def test_twelve_candidates_are_drained_in_three_windows_without_losing_tail(queue, tmp_path):
     engine, process = queue
     reports = [run_cycle(engine, city="belgrade", output=tmp_path / str(i),
@@ -556,6 +659,7 @@ def test_cycle_keeps_gpt_deferred_item_pending_and_processes_other_candidates(qu
     assert len(report["processed_raw_item_ids"]) == 2
     assert reserved not in report["processed_raw_item_ids"]
     assert report["gpt_deferred_count"] == 1 and report["remaining_count"] == 10
+    assert report["remaining_gpt_event_count"] == 1
 
 
 def test_jev_shadow_annotates_manifest_without_changing_selection(

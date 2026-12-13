@@ -168,23 +168,25 @@ def run_cycle(
             priority_ids = priority_items() if priority_items else set()
             due_ids, lifecycle_excluded = lifecycle_due() if lifecycle_due else ([], set())
             allowed = allowed_items() if allowed_items else None
-            retry_ids = [raw_id for raw_id in dict.fromkeys(due_ids)
-                         if raw_id not in isolated and (allowed is None or raw_id in allowed)][
-                             :min(lifecycle_retry_slots, limit)]
+            # Reserve the entire due set for its own route, including the tail.
+            # A second selection as a correction would evict a fresh item before deduplication.
+            # An audit is due on its own route even when excluded from ordinary selection.
+            due = [i for i in dict.fromkeys(due_ids) if i not in isolated
+                   and (allowed is None or i in allowed)]
+            retry_ids = due[:min(lifecycle_retry_slots, limit)]
             normal_limit = limit - len(retry_ids)
             with Session(engine) as session:
                 gpt_pending = deferred_items(session) if deferred_items else set()
                 gpt_deferred = gpt_pending - set(due_ids)
                 # Просроченные/закрытые материалы и ещё не наступившие повторы
                 # исключаются независимо от наличия резервного обработчика.
-                deferred = gpt_deferred | lifecycle_excluded | isolated
+                deferred = gpt_deferred | lifecycle_excluded | isolated | set(due_ids)
                 manifest = select_candidates(session, city=city,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]),
-                    limit=30 if preselect else limit, newest_first=newest_first,
+                    limit=30 if preselect else max(1, normal_limit), newest_first=newest_first,
                     priority_raw_ids=priority_ids,
-                    allowed_raw_ids=allowed_items() if allowed_items else None,
-                    excluded_raw_ids=deferred | set(retry_ids),
+                    allowed_raw_ids=allowed, excluded_raw_ids=deferred,
                     recent_source_counts=recent_source_counts() if recent_source_counts else None,
                     locality_aliases=locality_aliases,
                     local_place_aliases=local_place_aliases,
@@ -224,7 +226,7 @@ def run_cycle(
                     local_due["raw_item_id"] if local_due is not None and local_due in protected
                     else None
                 )
-                protected_count = len(protected) if prioritized_local_id is not None else 0
+                protected_count = len(protected)
                 batch_slots = normal_limit - len(protected)
                 selected, audit = preselect(pool, batch_slots)
                 if (len(selected) > batch_slots
@@ -262,18 +264,19 @@ def run_cycle(
                 manifest["candidate_count"] = len(manifest["candidates"])
                 heartbeat["batch_preselection"] = manifest["batch_preselection"]
             if reassessment_ids is not None and not gpt_waiting:
-                selected_ids = {candidate["raw_item_id"] for candidate in manifest["candidates"]}
-                corrections = [i for i in corrections
-                               if i not in selected_ids and i not in deferred]
-                policy_holds = [i for i in policy_holds
-                                if i not in selected_ids and i not in deferred]
+                occupied = deferred | {c["raw_item_id"] for c in manifest["candidates"]}
+                corrections = [i for i in dict.fromkeys(corrections)
+                               if i not in occupied and (allowed is None or i in allowed)]
+                occupied.update(corrections)
+                policy_holds = [i for i in dict.fromkeys(policy_holds)
+                                if i not in occupied and (allowed is None or i in allowed)]
                 # Repair one previously stalled decision even if the fresh queue is full.
                 if corrections and protected_count < normal_limit:
                     manifest["candidates"].insert(0, {
                         "raw_item_id": corrections[0], "reassessment": True,
                     })
                     del manifest["candidates"][normal_limit:]
-                slots = normal_limit - len(manifest["candidates"])
+                slots = max(0, normal_limit - len(manifest["candidates"]))
                 manifest["candidates"].extend({"raw_item_id": i, "reassessment": True}
                     for i in (corrections[1:] + policy_holds)[:slots])
                 manifest["candidate_count"] = len(manifest["candidates"])
@@ -281,14 +284,17 @@ def run_cycle(
             if due_ids:
                 # Места для наступивших повторов и проверки отказов. Новый
                 # поток сохраняет штатный отбор, но не вытесняет старые ошибки.
-                retry_set = set(retry_ids)
                 manifest["candidates"] = [
                     *({"raw_item_id": raw_id, "lifecycle_retry": True} for raw_id in retry_ids),
-                    *(item for item in manifest["candidates"]
-                      if item["raw_item_id"] not in retry_set),
-                ][:limit]
+                    *manifest["candidates"][:normal_limit],
+                ]
                 manifest["candidate_count"] = len(manifest["candidates"])
-                heartbeat["lifecycle_due_count"] = len(due_ids)
+                heartbeat["lifecycle_due_count"] = len(due)
+            reassessments = sum(c.get("reassessment") is True for c in manifest["candidates"])
+            heartbeat["queue_selection"] = {
+                "fresh": len(manifest["candidates"]) - len(retry_ids) - reassessments,
+                "retries_and_audits": len(retry_ids), "reassessments": reassessments,
+            }
             if preselect is not None:
                 heartbeat["batch_preselection"]["full_review_ids"] = [
                     candidate["raw_item_id"] for candidate in manifest["candidates"]]
@@ -345,19 +351,25 @@ def run_cycle(
                     remaining_due, lifecycle_excluded = lifecycle_due()
                 else:
                     remaining_due = []
+                remaining_allowed = allowed_items() if allowed_items else None
+                due_tail = {i for i in remaining_due
+                            if remaining_allowed is None or i in remaining_allowed}
                 remaining = select_candidates(session, city=city,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]), limit=1,
-                    allowed_raw_ids=allowed_items() if allowed_items else None,
-                    excluded_raw_ids=lifecycle_excluded, priority_raw_ids=priority_ids,
+                    allowed_raw_ids=remaining_allowed,
+                    excluded_raw_ids=lifecycle_excluded | due_tail,
+                    deferred_raw_ids=gpt_deferred.union(gpt_candidate_ids),
+                    priority_raw_ids=priority_ids,
                     freshness_timezone=freshness_timezone)
                 revision_count = session.scalar(select(func.count()).select_from(
                     SourceRevision).join(RawItem).join(Source).where(Source.city == city))
-            additional_remaining = (len(remaining_due) if lifecycle_due else
+            additional_remaining = (len(due_tail) if lifecycle_due else
                 sum(map(len, reassessment_ids())) if reassessment_ids else 0)
             if len(processing_errors) == 1 and processing_errors[0].get("scope"):
                 failed_id = processing_errors[0]["raw_item_id"]
-                if failed_id in lifecycle_excluded or failed_id in gpt_deferred:
+                if (failed_id in lifecycle_excluded or failed_id in gpt_deferred
+                        or failed_id in due_tail):
                     processing_errors[0]["excluded_from_queue"] = True
             fallback_ids = sorted(lifecycle_fallback_items())[:limit] if (
                 lifecycle_fallback_items) else []
@@ -380,6 +392,8 @@ def run_cycle(
                 lifecycle_excluded_count=len(lifecycle_excluded),
                 remaining_count=remaining["eligible_count"] + additional_remaining,
                 remaining_eligible_count=remaining["eligible_count"],
+                remaining_due_count=len(due_tail),
+                remaining_gpt_event_count=remaining["deferred_event_count"],
                 missing_published_at_count=remaining["missing_published_at_count"],
                 review_required=collection.get("review_required", 0),
                 revision_snapshots=revision_count)

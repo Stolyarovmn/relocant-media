@@ -224,7 +224,34 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                 "raw_item_id": raw, "reason": reason, "replacement_raw_item_id": replacement,
                 "morning_hold": {"at": date, "private": "PRIVATE"},
             }), date, city))
+        db.execute("ALTER TABLE raw_item ADD COLUMN ingested_at")
+        db.execute("UPDATE raw_item SET ingested_at='2026-11-16T23:01:00Z' WHERE id IN (600,601)")
+        db.execute("UPDATE raw_item SET ingested_at='2026-11-16T22:59:00Z' WHERE id=602")
+        db.execute("""
+            INSERT INTO scheduler_run VALUES
+            (0, 'editorial-primary:belgrade', 'partial', ?, ?, 'belgrade', 'editorial_primary')
+        """, (json.dumps({"processed_raw_item_ids": [601, 610]}), "2026-11-17T08:00:00Z"))
+        closed = "2026-11-17T16:00:00Z"
+        for ident, change in [
+            (700, {}), (701, {"reason": "event_expired"}),
+            (702, {"first_seen_at": closed}), (703, {"attempts": 1}),
+            (704, {"fallback_attempts": 1}), (705, {"reason": "event_duplicate_confirmed"}),
+            (706, {"raw_item_id": 600}), (707, {"lifecycle_root_raw_id": 700}),
+            (708, {"updated_at": "2026-11-17T22:00:00Z"}),
+        ]:
+            data = {"raw_item_id": ident, "state": "blocked", "attempts": 0,
+                    "fallback_attempts": 0, "audit_attempts": 0, "delivery_attempts": 0,
+                    "reason": "material_deadline_exceeded", "updated_at": closed,
+                    "first_seen_at": "2026-11-17T10:00:00Z", **change}
+            db.execute("""
+                INSERT INTO scheduler_run VALUES
+                (?, ?, 'blocked', ?, ?, 'belgrade', 'material_lifecycle')
+            """, (ident, f"material-lifecycle:belgrade:{ident}", json.dumps(data), closed))
     report = observe_day(snapshot, datetime(2026, 11, 17, 21, tzinfo=UTC))
+    assert report["daily_queue_flow"] == {
+        "raw_ingested": 2, "primary_processed": 6, "primary_processed_distinct": 5,
+        "deadline_before_first_attempt": 1, "stale_before_first_attempt": 1,
+    }
     assert report["local_date"] == "2026-11-17"
     assert report["standalone_published_count"] == 13
     assert report["published_message_ids"] == [
@@ -319,6 +346,10 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
                  "error_phase": "PRIVATE", "scope": "evidence_changed",
                  "lifecycle_at_error": {"state": "PRIVATE", "reason": "PRIVATE"}},
             ], "quota_deferred_count": 3, "quota_fallback_count": 2,
+            "queue_selection": {"fresh": 3, "retries_and_audits": 2,
+                                "reassessments": True, "PRIVATE": 10},
+            "remaining_due_count": 11, "remaining_gpt_event_count": 2,
+            "remaining_eligible_count": 34,
             "quota_fallback_ids": [400, 401], "stage_seconds": {
                 "collection": 12.7, "material_review": 0, "candidate_selection": -2,
                 "batch_preselection": True, "remaining_scan": 100_000,
@@ -334,6 +365,9 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
     report = observe_cycle(snapshot, start)
     assert report["quota_deferred_count"] == 3 and report["quota_fallback_count"] == 2
     assert "quota_fallback_ids" not in report
+    assert report["queue_selection"] == {"fresh": 3, "retries_and_audits": 2}
+    assert report["remaining_due_count"] == 11 and report["remaining_gpt_event_count"] == 2
+    assert report["remaining_eligible_count"] == 34
     assert report["errors"] == [
         {"raw_item_id": 7, "type": "GeminiWorkerError", "site": None, "phase": "http_error_429",
          "lifecycle_at_error": {"state": "blocked", "reason": "attempt_budget_exhausted",
