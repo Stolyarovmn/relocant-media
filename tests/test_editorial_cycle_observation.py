@@ -167,8 +167,10 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                          "_lifecycle_block": {"previous_status": "human_review",
                                               "previous_reason": "PRIVATE"}}),
             (609, None, {"status": "blocked", "reason": "lifecycle_unsupported_repair",
-                         "_lifecycle_block": {"previous_status": "human_review",
-                                              "previous_reason": "source_changed_requires_review"}}),
+                         "_lifecycle_block": {
+                             "previous_status": "human_review",
+                             "previous_reason": "source_changed_requires_review",
+                         }}),
             (600, None, rejected),
             (601, None, lifecycle_rejection),
             (602, None, blocked),
