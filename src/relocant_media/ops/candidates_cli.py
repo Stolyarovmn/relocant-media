@@ -391,6 +391,16 @@ def select_candidates(
                 and item.id not in local_closure_ids
                 and not any(member.raw_item_id in priority_ids for member in cluster)):
             candidates[-1]["later_media"] = True
+        # Только дополнительная местная новость с большим запасом. Защищённые
+        # обращения, перекрытия и практические предупреждения не участвуют.
+        if (early_ids and newest_first and item.id in local_deadlines
+                and local_deadlines[item.id] > urgent_until
+                and source.ownership == "media" and source.source_type == "news_media"
+                and item.id not in local_closure_ids
+                and not any(member.raw_item_id in priority_ids for member in cluster)
+                and not _TRANSPORT_DISRUPTION.search(item.title)
+                and not practical.search(item.title + "\n" + item.body[:500])):
+            candidates[-1]["later_local_media"] = True
 
     missing = base.where(RawItem.published_at.is_(None), Source.source_type != GUIDE_SOURCE_TYPE)
     missing_count = session.scalar(select(func.count()).select_from(missing.subquery())) or 0

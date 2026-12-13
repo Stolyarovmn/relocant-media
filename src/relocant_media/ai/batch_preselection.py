@@ -15,7 +15,7 @@ from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import evidence_freshness, resolved_disruption
 
 MAX_CANDIDATES = 30
-POLICY_VERSION = "batch-preselection-v8"
+POLICY_VERSION = "batch-preselection-v9"
 _LOCAL_PROGRAM_TYPES = frozenset({
     "official_venue_events", "official_events", "official_sports_news",
 })
@@ -265,12 +265,16 @@ def preselect_candidates(
         later = next((idx for idx in reversed(range(limit))
                       if by_id[ordered_ids[idx]].get("later_media") is True), None)
         early = next((i for i in ordered_ids[limit:] if "early_media_order" in by_id[i]), None)
+        if early is not None:
+            audit["early_media_eligible"] = True
         if later is not None and early is not None:
             ordered_ids.remove(early)
             displaced = ordered_ids[later]
             ordered_ids[later] = early
             ordered_ids.insert(limit, displaced)
             audit["advanced_media_id"] = early
+            if by_id[displaced].get("later_local_media") is True:
+                audit["late_local_deferred"] = True
     selected_ids = ordered_ids[:limit]
     audit["selected_ids"] = selected_ids
     audit["deferred_ids"] = ordered_ids[limit:]
