@@ -15,7 +15,7 @@ from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import evidence_freshness, resolved_disruption
 
 MAX_CANDIDATES = 30
-POLICY_VERSION = "batch-preselection-v7"
+POLICY_VERSION = "batch-preselection-v8"
 _LOCAL_PROGRAM_TYPES = frozenset({
     "official_venue_events", "official_events", "official_sports_news",
 })
@@ -258,6 +258,19 @@ def preselect_candidates(
             # Preserve the lead choice, including the protected road closure above.
             ordered_ids.insert(1, local_official)
             audit["prioritized_local_official_id"] = local_official
+    # Когда защищённые позиции заняты, меняем только выбор внутри общей
+    # ленты СМИ. Из более ранней группы берём лучшую по полному ответу модели.
+    if (audit["status"] == "ranked"
+            and not any("early_media_order" in by_id[i] for i in ordered_ids[:limit])):
+        later = next((idx for idx in reversed(range(limit))
+                      if by_id[ordered_ids[idx]].get("later_media") is True), None)
+        early = next((i for i in ordered_ids[limit:] if "early_media_order" in by_id[i]), None)
+        if later is not None and early is not None:
+            ordered_ids.remove(early)
+            displaced = ordered_ids[later]
+            ordered_ids[later] = early
+            ordered_ids.insert(limit, displaced)
+            audit["advanced_media_id"] = early
     selected_ids = ordered_ids[:limit]
     audit["selected_ids"] = selected_ids
     audit["deferred_ids"] = ordered_ids[limit:]

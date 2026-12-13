@@ -241,6 +241,7 @@ def run_cycle(
             gpt_candidate_ids: list[int] = []
             protected_count = 0
             early_ids: set[int] = set()
+            advanced_media_id = None
             if preselect is not None:
                 next_stage("batch_preselection")
                 candidates = manifest["candidates"]
@@ -294,9 +295,25 @@ def run_cycle(
                 for extra in extras[:spare]:
                     protected.append(extra)
                     pool.remove(extra)
+                # Распределяем очередь до того, как вся группа станет срочной.
+                # Не переносим повторы ради этой позиции, оставляем место модели.
+                if (manifest.get("early_media_count", 0) >= 5
+                        and not any("early_media_order" in row for row in protected)
+                        and normal_limit - len(protected) >= 2):
+                    advance = min((row for row in pool if "early_media_order" in row),
+                                  key=lambda row: row["early_media_order"], default=None)
+                    if advance is not None:
+                        advanced_media_id = advance["raw_item_id"]
+                        protected.append(advance)
+                        pool.remove(advance)
+                if any("early_media_order" in row for row in protected):
+                    for row in pool:
+                        row.pop("later_media", None)
                 protected_count = len(protected)
                 batch_slots = normal_limit - len(protected)
                 selected, audit = preselect(pool, batch_slots)
+                if advanced_media_id is None:
+                    advanced_media_id = audit.get("advanced_media_id")
                 if (len(selected) > batch_slots
                         or any(type(item.get("raw_item_id")) is not int for item in selected)
                         or len({item["raw_item_id"] for item in selected}) != len(selected)
@@ -434,9 +451,13 @@ def run_cycle(
                     # Квота или истечение срока могут остановить её до захвата.
                     first_ids = [row["raw_item_id"] for row in manifest["candidates"]
                                  if row["raw_item_id"] in deadlines]
+                    early_media_ids = {row["raw_item_id"] for row in manifest["candidates"]
+                                       if "early_media_order" in row}
                     media_ids = {row["raw_item_id"] for row in manifest["candidates"]
                                  if row.get("urgent_media") is True}
                     started = 0
+                    early_media_started = 0
+                    advanced_media_started = 0
                     media_started = 0
                     media_30m_started = 0
                     before_collection = aware_datetime(window["until"]) + NEXT_COLLECTION_WINDOW
@@ -445,6 +466,9 @@ def run_cycle(
                         attempts = record.details.get("attempts") if record else None
                         if type(attempts) is int and attempts > 0:
                             started += 1
+                            if first_id in early_media_ids:
+                                early_media_started += 1
+                                advanced_media_started += int(first_id == advanced_media_id)
                             if first_id in media_ids:
                                 media_started += 1
                                 media_30m_started += int(deadlines[first_id] <= before_collection)
@@ -457,11 +481,19 @@ def run_cycle(
                         "media_selected": len(media_ids),
                         "media_started": media_started,
                         "media_30m_started": media_30m_started,
+                        **({"media_early": manifest["early_media_count"],
+                            "media_early_started": early_media_started,
+                            "media_advanced_started": advanced_media_started}
+                           if "early_media_count" in manifest else {}),
                     }
                     if first_ids:
                         closest = min(deadlines[key] for key in first_ids)
                         heartbeat["first_attempts"]["min_seconds_at_window_end"] = max(
                             0, int((closest - aware_datetime(window["until"])).total_seconds()))
+                    if advanced_media_started and advanced_media_id is not None:
+                        heartbeat["first_attempts"]["media_advanced_seconds"] = int(
+                            (deadlines[advanced_media_id] - aware_datetime(window["until"]))
+                            .total_seconds())
                 # Повторный sweep учитывает только что завершённые попытки.
                 if lifecycle_due:
                     remaining_due, lifecycle_excluded = lifecycle_due()

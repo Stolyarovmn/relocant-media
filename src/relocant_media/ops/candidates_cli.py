@@ -30,6 +30,7 @@ LOCAL_DEADLINE_WINDOW = timedelta(hours=2)
 # В аудите интервал между полными проходами достигал 51 минуты.
 FIRST_ATTEMPT_WINDOW = timedelta(hours=1)
 NEXT_COLLECTION_WINDOW = timedelta(minutes=30)
+MEDIA_LOOKAHEAD = FIRST_ATTEMPT_WINDOW + NEXT_COLLECTION_WINDOW
 _TRANSPORT_DISRUPTION = re.compile(
     r"obustav|izmen.*saobra|preusmer|затвор|обустав|измен.*саобра", re.I,
 )
@@ -131,7 +132,7 @@ def select_candidates(
     local_deadlines: dict[int, datetime] = {}
     city_deadlines: dict[int, datetime] = {}
     media_deadlines: dict[int, datetime] = {}
-    ordinary_media: set[int] = set()
+    ordinary_media: dict[int, datetime] = {}
     queue_scope = queue_scope_matcher(
         (*locality_aliases, *local_place_aliases), outside_headline_phrases,
     )
@@ -166,7 +167,7 @@ def select_candidates(
                         if deadline <= until + FIRST_ATTEMPT_WINDOW:
                             media_deadlines[item.id] = deadline
                         elif prioritize_expiring:
-                            ordinary_media.add(item.id)
+                            ordinary_media[item.id] = deadline
         if item.published_at_precision == "day":
             lower, upper = publication_interval(item.published_at, "day")
             if lower < until and upper > since:
@@ -297,9 +298,17 @@ def select_candidates(
     imminent_media = [key for stamp, key in media_due if stamp <= before_collection]
     compare_ids = (imminent_media[:10] if prioritize_expiring and limit == 30
                    and len(imminent_media) >= 5 else [])
+    # Следующая группа не должна ждать последних 30 минут. Отдельно от
+    # часового счётчика учитываем только доступных представителей событий.
+    early_media = sorted(
+        (stamp, key) for key, stamp in (media_deadlines | ordinary_media).items()
+        if key in representatives and before_collection < stamp <= until + MEDIA_LOOKAHEAD
+    ) if prioritize_expiring and limit == 30 else []
+    early_order = {key: index for index, (_, key) in enumerate(early_media)}
+    early_ids = [key for _, key in early_media[:5]] if len(early_media) >= 5 else []
     protected_ids = (first_local, rescue_id, *pressure_ids)
     reserved: set[int] = set()
-    for key in (*protected_ids, *compare_ids):
+    for key in (*protected_ids, *compare_ids, *early_ids):
         if key is None or key in reserved:
             continue
         reserved.add(key)
@@ -309,6 +318,9 @@ def select_candidates(
             slot = shortlist[index]
             item, source = by_id[slot[0].raw_item_id]
             if key not in protected_ids and item.id not in ordinary_media:
+                continue
+            if (key in early_ids and key not in protected_ids
+                    and ordinary_media[item.id] <= until + MEDIA_LOOKAHEAD):
                 continue
             if (item.id in reserved or item.id in local_closure_ids
                     or any(member.raw_item_id in priority_ids for member in slot)
@@ -372,6 +384,13 @@ def select_candidates(
             candidates[-1]["urgent_media"] = True
         if item.id in compare_ids:
             candidates[-1]["queue_deadline_30m"] = True
+        if item.id in early_order:
+            candidates[-1]["early_media_order"] = early_order[item.id]
+        if (early_ids and item.id in ordinary_media
+                and ordinary_media[item.id] > until + MEDIA_LOOKAHEAD
+                and item.id not in local_closure_ids
+                and not any(member.raw_item_id in priority_ids for member in cluster)):
+            candidates[-1]["later_media"] = True
 
     missing = base.where(RawItem.published_at.is_(None), Source.source_type != GUIDE_SOURCE_TYPE)
     missing_count = session.scalar(select(func.count()).select_from(missing.subquery())) or 0
@@ -393,6 +412,7 @@ def select_candidates(
         "exported_at": datetime.now(UTC).isoformat(),
         "candidate_count": len(candidates),
         "eligible_count": len(clusters),
+        **({"early_media_count": len(early_media)} if prioritize_expiring else {}),
         **({"local_deadline_count": len(urgent), "media_deadline_count": len(media_due),
             "media_30m_count": len(imminent_media),
             "city_source_deadline_count": len(city_due)}

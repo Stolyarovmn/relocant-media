@@ -110,6 +110,32 @@ def test_queue_deadline_is_a_bounded_tiebreaker_only():
     assert "PRIVATE" not in prompt
 
 
+def test_early_media_use_model_order_without_displacing_other_selected_topics():
+    rows = candidates(8)
+    rows[0]["early_media_order"] = 0
+    rows[1]["early_media_order"] = 1
+    rows[-1]["later_media"] = True
+    provider = Provider()
+    selected, audit = choose(rows, provider, limit=3)
+    assert selected == [rows[1], rows[-2], rows[-3]]
+    assert audit["advanced_media_id"] == 2
+    assert audit["deferred_ids"] == [8, 5, 4, 3, 1]
+    assert "early_media_order" not in provider.calls[0]["prompt"]
+    assert "later_media" not in provider.calls[0]["prompt"]
+    # При уже выбранной теме этого окна второй подмены нет.
+    rows[-2]["early_media_order"] = 2
+    assert choose(rows, Provider(), limit=3)[0] == rows[::-1][:3]
+
+
+def test_early_media_keep_other_classes_and_provider_fallback():
+    rows = candidates(6)
+    rows[1]["early_media_order"] = 0
+    assert choose(rows, Provider(), limit=1)[0] == [rows[-1]]
+    rows[0]["later_media"] = True
+    selected, audit = choose(rows, Provider(response="bad"), limit=1)
+    assert selected == rows[:1] and "advanced_media_id" not in audit
+
+
 def test_provider_error_is_sanitized_and_keeps_current_order():
     provider = Provider(error=RuntimeError("SECRET-TOKEN-PRIVATE-URL"))
     selected, audit = choose(candidates(6), provider)

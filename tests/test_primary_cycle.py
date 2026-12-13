@@ -449,6 +449,8 @@ def test_media_pressure_outside_shortlist_with_quota_and_two_technical_retries(q
     assert calls[:4] == [ids[1], ids[0], *retry]
     assert len(set(calls)) == len(calls) == 5
     assert result["first_attempts"]["media_30m"] == 2
+    assert result["first_attempts"]["media_early"] == 4
+    assert result["first_attempts"]["media_advanced_started"] == 0
     assert result["first_attempts"]["media_selected"] == 2
     assert result["first_attempts"]["media_started"] == 1
     assert result["first_attempts"]["media_30m_started"] == 1
@@ -496,8 +498,9 @@ def test_imminent_media_reach_model_beyond_first_thirty(
 
 
 @pytest.mark.parametrize("extra,count,minutes,retries,expected", [
-    (True, 12, 42, 1, 1), (True, 5, 60, 1, 1), (False, 12, 42, 1, 0),
-    (True, 4, 42, 1, 0), (True, 12, 61, 1, 0), (True, 12, 42, 2, 0),
+    (True, 12, 42, 1, 1), (True, 5, 60, 1, 1), (False, 12, 42, 1, 1),
+    (True, 4, 42, 1, 0), (True, 12, 61, 1, 1), (True, 12, 42, 2, 0),
+    (False, 5, 90, 1, 1), (True, 6, 91, 1, 0), (False, 4, 70, 1, 0),
 ])
 def test_queue_pass_with_longer_local_deadlines_gets_one_early_media_attempt(
     queue, tmp_path, extra, count, minutes, retries, expected,
@@ -538,11 +541,82 @@ def test_queue_pass_with_longer_local_deadlines_gets_one_early_media_attempt(
         freshness_timezone="Europe/Belgrade")
     assert len(set(seen)) == 5 and set(due) <= set(seen)
     assert seen[:2] == rows[count:count + 2]
-    assert result["first_attempts"]["media_started"] == expected
+    assert result["first_attempts"]["media_started"] == (expected if minutes <= 60 else 0)
+    assert result["first_attempts"]["media_early"] == (count if minutes <= 90 else 0)
+    assert result["first_attempts"]["media_early_started"] == expected
+    advanced = expected if not extra or minutes > 60 else 0
+    assert result["first_attempts"]["media_advanced_started"] == advanced
+    assert result["first_attempts"].get("media_advanced_seconds") == (
+        minutes * 60 if advanced else None)
     assert result["first_attempts"]["media_30m_started"] == 0
     assert not result.get("rejection_audit_deferred")
     if expected:
         assert seen[2] == rows[0]
+
+
+@pytest.mark.parametrize("quota", [False, True])
+def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, tmp_path, quota):
+    engine, process = queue
+    with Session(engine) as session:
+        due = list(session.scalars(select(RawItem.id).order_by(RawItem.id).limit(2)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        ids = []
+        for i, minutes in enumerate([76] * 7 + [119] * 4 + [355] * 35):
+            stamp = NOW - timedelta(minutes=360 - minutes)
+            row = RawItem(source_id=media.id, external_id=f"wave-{i}",
+                          title=f"Rezultat {i}" + (" u Beogradu" if minutes == 119 else ""),
+                          body=f"Detalji za vest {i}", url=f"https://nova.rs/wave/{i}/",
+                          ingested_at=stamp, published_at=stamp, published_at_precision="instant")
+            session.add(row)
+            session.flush()
+            lifecycle_state(session, row.id, now=stamp)
+            ids.append(row.id)
+        session.commit()
+
+    class PreferRecent:
+        def generate_json(self, **request):
+            rows = json.loads(request["prompt"])["candidates"]
+            assert request["task"] == "batch_preselect" and len(rows) == 28
+            return json.dumps({"ranking": [row["candidate_number"] for row in rows]})
+
+    profile = load_city_profile("belgrade")
+    advanced = set()
+
+    def run_pass(turn):
+        now = NOW + timedelta(minutes=15 * turn)
+        runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=now)
+
+        def handle(raw_id):
+            if raw_id in due:
+                return {"status": "skipped"}
+            if quota and raw_id in ids[:7]:
+                return {"status": "quota_deferred"}
+            return runtime.process(raw_id, process)
+
+        result = run_cycle(engine, city="belgrade", output=tmp_path / str(turn),
+            now=now, refresh_until=True, close_window=not turn, newest_first=True,
+            ingest=lambda: {**ingest_ok(), "queue_only": bool(turn)}, process=handle,
+            lifecycle_due=lambda: (due, set()), locality_aliases=("Beograd",),
+            first_attempt_deadlines=lambda: runtime.reconcile().first_attempt_deadlines,
+            freshness_timezone=profile.timezone,
+            preselect=lambda pool, n: preselect_candidates(
+                pool, PreferRecent(), profile=profile, limit=n, now=now))
+        chosen = result["batch_preselection"]["full_review_ids"]
+        assert chosen[:4] == [*ids[7 + 2 * turn:9 + 2 * turn], *due]
+        assert len(set(chosen)) == 5 and chosen[-1] in ids[:7]
+        advanced.add(chosen[-1])
+        attempts = result["first_attempts"]
+        assert attempts["media_early"] == 7 - (0 if quota else turn)
+        assert attempts["media_early_started"] == int(not quota)
+        assert attempts["media_advanced_started"] == int(not quota)
+        assert attempts.get("media_advanced_seconds") == (
+            None if quota else (76 - 15 * turn) * 60)
+        assert attempts["media_started"] == attempts["media_30m_started"] == 0
+
+    run_pass(0)
+    run_pass(1)
+    assert len(advanced) == (1 if quota else 2)
 
 
 def test_first_attempt_counter_uses_claim_even_on_failure_but_not_quota(queue, tmp_path):
@@ -614,6 +688,8 @@ def test_urgent_media_respects_source_geography_and_deadline(queue, tmp_path, re
         first_attempt_deadlines=lambda: {key: deadline}, freshness_timezone="Europe/Belgrade",
         locality_aliases=("Beograd",), outside_headline_phrases=("u Novom Sadu",))
     assert key not in result["processed_raw_item_ids"]
+    assert result["first_attempts"]["media_early"] == int(restricted == "late")
+    assert result["first_attempts"]["media_advanced_started"] == 0
     assert result["remaining_media_deadline_count"] == 0
     assert "first_attempt_rescue_id" not in result["batch_preselection"]
 
