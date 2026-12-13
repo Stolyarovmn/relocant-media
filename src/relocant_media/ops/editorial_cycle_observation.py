@@ -130,6 +130,52 @@ def _map_button_evidence(outcome: dict[str, Any], message_id: int) -> str:
     return "confirmed" if isinstance(url, str) and is_map_event_url(url) else "invalid_map_url"
 
 
+def _daily_queue_flow(db: sqlite3.Connection, bounds: tuple[str, str]) -> dict[str, int]:
+    """Raw inputs, primary work and expirations have different counting units."""
+    ingested = db.execute(
+        """SELECT COUNT(*) FROM raw_item r JOIN source s ON s.id = r.source_id
+           WHERE s.city = 'belgrade'
+             AND julianday(r.ingested_at) BETWEEN julianday(?) AND julianday(?)""", bounds,
+    ).fetchone()[0]
+    processed, distinct = db.execute(
+        """SELECT COUNT(*), COUNT(DISTINCT item.value)
+           FROM scheduler_run run, json_each(run.details, '$.processed_raw_item_ids') item
+           WHERE run.task_key = 'editorial-primary:belgrade'
+             AND julianday(run.started_at) BETWEEN julianday(?) AND julianday(?)
+             AND item.type = 'integer' AND item.value > 0""", bounds,
+    ).fetchone()
+    # Exclude intake-time rejects, linked aliases and anything already reviewed.
+    deadline, stale = db.execute(
+        """WITH expired AS (
+             SELECT json_extract(l.details, '$.reason') AS reason
+             FROM scheduler_run l
+             WHERE l.task_type = 'material_lifecycle' AND l.city = 'belgrade'
+               AND l.status = 'blocked'
+               AND julianday(json_extract(l.details, '$.updated_at'))
+                   BETWEEN julianday(?) AND julianday(?)
+               AND julianday(json_extract(l.details, '$.first_seen_at'))
+                   < julianday(json_extract(l.details, '$.updated_at'))
+               AND json_extract(l.details, '$.attempts') = 0
+               AND json_extract(l.details, '$.fallback_attempts') = 0
+               AND json_extract(l.details, '$.audit_attempts') = 0
+               AND json_extract(l.details, '$.delivery_attempts') = 0
+               AND json_extract(l.details, '$.lifecycle_root_raw_id') IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM editorial_run e WHERE e.raw_item_id = COALESCE(
+                       json_extract(l.details, '$.replacement_raw_item_id'),
+                       json_extract(l.details, '$.raw_item_id')))
+           )
+           SELECT COUNT(CASE WHEN reason = 'material_deadline_exceeded' THEN 1 END),
+                  COUNT(CASE WHEN reason IN ('publication_outside_news_window',
+                      'publication_older_than_seven_days', 'event_expired',
+                      'disruption_already_resolved', 'guide_verification_expired') THEN 1 END)
+           FROM expired""", bounds,
+    ).fetchone()
+    return {"raw_ingested": ingested, "primary_processed": processed,
+            "primary_processed_distinct": distinct, "deadline_before_first_attempt": deadline,
+            "stale_before_first_attempt": stale}
+
+
 def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
     """Аудит календарного дня: только публичные номера, счётчики и коды причин.
 
@@ -281,6 +327,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                  )""",
             (*bounds, evening_stamp, morning_stamp, bounds[1]),
         ).fetchall()
+        flow = _daily_queue_flow(db, bounds)
         cycle = db.execute(
             """SELECT status, details FROM scheduler_run
                WHERE task_key = 'editorial-primary:belgrade'
@@ -362,6 +409,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
             {"reason": reason, "previous_reason": prior, "has_post": post, "count": count}
             for (reason, prior, post), count in sorted(manual_blocks.items())
         ],
+        "daily_queue_flow": flow,
         "latest_cycle_status": _token(cycle[0]) if cycle else None,
         "gpt_deferred_count": details.get("gpt_deferred_count", 0),
         "remaining_count": details.get("remaining_count"),
@@ -442,7 +490,15 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
             ) if isinstance(discarded, dict) and type(discarded.get(reason)) is int
             and 0 < discarded[reason] <= 1_000_000
         }
+        selection = details.get("queue_selection")
+        slots = {name: selection[name] for name in ("fresh", "retries_and_audits", "reassessments")
+                 if isinstance(selection, dict) and type(selection.get(name)) is int
+                 and 0 <= selection[name] <= 5}
         return {"scheduler_run_id": cycle_id, "status": _token(status),
+                **({"queue_selection": slots} if slots else {}),
+                **{key: details[key] for key in ("remaining_eligible_count", "remaining_due_count",
+                                                "remaining_gpt_event_count")
+                   if type(details.get(key)) is int and 0 <= details[key] <= 1_000_000},
                 "gpt_batch_waiting": waiting_for_gpt,
                 **{key: details[key] for key in ("quota_deferred_count", "quota_fallback_count")
                    if type(details.get(key)) is int and 0 < details[key] <= 5},

@@ -74,6 +74,7 @@ def select_candidates(
     recent_source_counts: dict[str, int] | None = None,
     allowed_raw_ids: set[int] | None = None,
     excluded_raw_ids: set[int] | None = None,
+    deferred_raw_ids: set[int] | None = None,
     locality_aliases: tuple[str, ...] = (),
     local_place_aliases: tuple[str, ...] = (),
     local_sports_club_aliases: tuple[str, ...] = (),
@@ -174,6 +175,11 @@ def select_candidates(
             event_inputs.append(_event_candidate(item))
 
     clusters = cluster_events(event_inputs)
+    # A deferred raw item outside the window or in an event with an available
+    # source does not remove a whole event from the next pass.
+    deferred = deferred_raw_ids or set()
+    deferred_count = sum(all(member.raw_item_id in deferred for member in group)
+                         for group in clusters) if deferred else 0
     local_closure_ids: set[int] = set()
     if newest_first:
         priorities = source_priorities or {}
@@ -301,6 +307,7 @@ def select_candidates(
         "exported_at": datetime.now(UTC).isoformat(),
         "candidate_count": len(candidates),
         "eligible_count": len(clusters),
+        **({"deferred_event_count": deferred_count} if deferred_raw_ids is not None else {}),
         "truncated": len(clusters) > limit,
         **({"freshness_discarded": dict(freshness_discarded)} if freshness_discarded else {}),
         "candidates": candidates,
