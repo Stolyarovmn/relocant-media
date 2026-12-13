@@ -10,6 +10,7 @@ from relocant_media.ai.independent_reviews import reviewed_package
 from relocant_media.ai.models import EvidenceDocument
 from relocant_media.ai.package import context_sha256
 from relocant_media.ai.provider import StructuredOutputError
+from relocant_media.ops.material_errors import material_failure
 
 
 class Provider:
@@ -244,6 +245,79 @@ def test_invalid_review_format_retries_the_same_context_without_synthetic_approv
     assert [entry["role"] for entry in audit].count(f"{role}_format_retry") == 1
     assert context_sha256(result) == context_sha256(original)
     assert [review.verdict for review in result.reviews] == ["approve", "approve"]
+
+
+def test_format_retry_locates_nested_citation_without_copying_untrusted_fields():
+    original = package()
+    provider = Provider()
+    check = facts_check_for(event_payload())
+    citation = check["segments"][0]["citations"][0]
+    del citation["quote"]
+    citation["PRIVATE_KEY"] = "PRIVATE_VALUE"
+    provider.responses.insert(0, {**provider.responses[0], "facts_check": check})
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert len(provider.calls) == 3
+    before, after = [json.loads(c["prompt"]) for c in provider.calls[:2]]
+    correction = after.pop("response_format_correction")
+    assert before == after
+    assert correction["invalid_fields"] == ["facts_check"]
+    assert correction["problems"] == [
+        {"path": "facts_check.segments[0].citations[0].quote", "code": "missing"},
+        {"path": "facts_check.segments[0].citations[0]", "code": "extra_forbidden"},
+    ]
+    assert "PRIVATE" not in provider.calls[1]["prompt"]
+    assert context_sha256(result) == context_sha256(original)
+
+
+def test_genuinely_short_segment_list_keeps_length_hint():
+    original = package()
+    provider = Provider()
+    check = facts_check_for(event_payload())
+    check["segments"] = check["segments"][:1]
+    provider.responses.insert(0, {**provider.responses[0], "facts_check": check})
+    reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    prompt = json.loads(provider.calls[1]["prompt"])
+    assert prompt["response_format_correction"]["problems"] == [
+        {"path": "facts_check.segments", "code": "too_short"},
+    ]
+
+
+@pytest.mark.parametrize("bad", ["PRIVATE_INVALID_JSON", {"score": False}])
+def test_format_retry_does_not_turn_invalid_facts_into_a_decision(bad):
+    original = package()
+    provider = Provider()
+    provider.responses = [bad, bad]
+    with pytest.raises(StructuredOutputError) as captured:
+        reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert len(provider.calls) == 2
+    prompt = json.loads(provider.calls[1]["prompt"])
+    problems = prompt["response_format_correction"]["problems"]
+    assert 1 <= len(problems) <= 6
+    assert problems[0] == ({"path": "$", "code": "json_invalid"} if isinstance(bad, str)
+                           else {"path": "verdict", "code": "missing"})
+    failure = material_failure(captured.value)
+    assert failure["review_format"] == {"stage": "independent_facts", "code": problems[0]["code"]}
+    assert failure["scope"] == "material_format"
+    assert "PRIVATE" not in json.dumps([prompt, failure])
+
+
+def test_format_retry_bounds_issues_and_keeps_the_correct_review_role():
+    original = package()
+    provider = Provider()
+    bad = {**provider.responses[1], "rubric": {"timeliness": 5, "local_relevance": True,
+           "clarity": -1, "practical_value": "PRIVATE_VALUE"},
+           **{f"PRIVATE_KEY_{i}": True for i in range(20)}}
+    provider.responses[1:] = [bad, bad]
+    with pytest.raises(StructuredOutputError) as captured:
+        reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert [r["task"] for r in provider.calls] == [
+        "independent_facts", "independent_utility", "independent_utility"]
+    prompt = json.loads(provider.calls[2]["prompt"])
+    problems = prompt["response_format_correction"]["problems"]
+    assert {"path": "rubric.timeliness", "code": "less_than_equal"} in problems
+    assert 1 <= len(problems) <= 6
+    assert material_failure(captured.value)["review_format"]["stage"] == "independent_utility"
+    assert "PRIVATE" not in json.dumps(prompt)
 
 
 def test_flags_are_preserved_and_missing_rubric_fails():

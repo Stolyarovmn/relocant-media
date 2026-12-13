@@ -353,6 +353,7 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
         db.execute("INSERT INTO scheduler_run VALUES (1, 'editorial-primary:belgrade', ?, ?, ?)", (
             "partial", json.dumps({"processing_errors": [
                 {"raw_item_id": 7, "error_type": "GeminiWorkerError",
+                 "review_format": {"stage": "PRIVATE", "code": "missing"},
                  "error_phase": "http_error_429", "scope": "PRIVATE", "message": "PRIVATE",
                  "lifecycle_at_error": {"state": "blocked", "reason": "attempt_budget_exhausted",
                                         "attempts": 2, "fallback_attempts": 1,
@@ -361,6 +362,9 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
                 {"raw_item_id": 8, "error_type": "ReviewEvidenceChanged",
                  "error_phase": "PRIVATE", "scope": "evidence_changed",
                  "lifecycle_at_error": {"state": "PRIVATE", "reason": "PRIVATE"}},
+                {"raw_item_id": 9, "error_type": "StructuredOutputError",
+                 "scope": "material_format", "review_format": {"stage": "independent_facts",
+                 "code": "missing", "path": "PRIVATE", "input": "PRIVATE"}},
             ], "quota_deferred_count": 3, "quota_fallback_count": 2,
             "queue_selection": {"fresh": 3, "retries_and_audits": 2,
                                 "reassessments": True, "PRIVATE": 10},
@@ -403,6 +407,9 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path):
                                 "attempts": 2, "fallback_attempts": 1}},
         {"raw_item_id": 8, "type": "ReviewEvidenceChanged", "site": None,
          "scope": "evidence_changed"},
+        {"raw_item_id": 9, "type": "StructuredOutputError", "site": None,
+         "scope": "material_format",
+         "review_format": {"stage": "independent_facts", "code": "missing"}},
     ]
     assert "PRIVATE" not in json.dumps(report)
     assert report["stage_seconds"] == {"collection": 12.7, "material_review": 0}

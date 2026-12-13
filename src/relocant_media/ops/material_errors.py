@@ -7,7 +7,12 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from relocant_media.ai.diagnostics import AI_PHASES, ReviewEvidenceChanged
+from relocant_media.ai.diagnostics import (
+    AI_PHASES,
+    REVIEW_FORMAT_CODES,
+    ReviewEvidenceChanged,
+    review_format_summary,
+)
 from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.provider import StructuredOutputError
 
@@ -46,6 +51,14 @@ def material_failure(error: Exception) -> dict[str, Any]:
     if (type(error) is StructuredOutputError
             and isinstance(error.__cause__, (ValidationError, json.JSONDecodeError))):
         result["scope"] = "material_format"
+        if (error.stage in ("independent_facts", "independent_utility")
+                and isinstance(error.__cause__, ValidationError)):
+            issues = error.__cause__.errors(
+                include_url=False, include_context=False, include_input=False)
+            code = issues[0]["type"] if issues else "other"
+            result.update(review_format_summary({
+                "stage": error.stage, "code": code if code in REVIEW_FORMAT_CODES else "other",
+            }))
     elif type(error) is ReviewEvidenceChanged:
         result["scope"] = "evidence_changed"
     elif (type(error) is GeminiWorkerError and error.invalid_response
