@@ -31,7 +31,7 @@ from relocant_media.storage.sqlite_schema import verify_sqlite_schema
 
 
 def _can_defer_rejection_audit(session: Session, raw_id: int, now: datetime) -> bool:
-    """В дополнительном проходе можно оставить в очереди только несрочную проверку отказа."""
+    """В очереди можно оставить только несрочную проверку отказа."""
     record = _read_record(session, raw_id)
     run = session.get(EditorialRun, raw_id)
     if (record is None or run is None or run.post_id is not None
@@ -165,14 +165,17 @@ def run_cycle(
             collection = ingest()
             (output / "ingest.json").write_text(json.dumps(collection), encoding="utf-8")
             isolated: set[int] = set()
-            if collection.get("queue_only") is True:
-                heartbeat["queue_only"] = True
-                # У приёма обращений другой ключ. Следующий полный сбор не наследует запрет.
+            queue_only = collection.get("queue_only") is True
+            previous = None
+            if queue_only or (preselect and not submissions_only and first_attempt_deadlines):
+                # У приёма обращений другой ключ. Он не отменяет обязательный возврат проверки.
                 with Session(engine) as session:
                     previous = session.scalar(select(SchedulerRun.details).where(
                         SchedulerRun.task_key == f"editorial-primary:{city}",
                         SchedulerRun.id < run_id,
                     ).order_by(SchedulerRun.id.desc()).limit(1))
+            if queue_only:
+                heartbeat["queue_only"] = True
                 if previous and (failed := isolated_material_error(previous)) is not None:
                     isolated.add(failed)
                     heartbeat["queue_isolated_raw_item_id"] = failed
@@ -203,6 +206,13 @@ def run_cycle(
                 deferred = gpt_deferred | lifecycle_excluded | isolated | set(due_ids)
                 deadlines = (dict(first_attempt_deadlines())
                              if first_attempt_deadlines and preselect else None)
+                prioritize_expiring = bool(
+                    limit == 5 and deadlines and allowed is None and not submissions_only
+                    and not defer_failed_batch and (queue_only or close_window))
+                can_defer_audit = (
+                    prioritize_expiring and len(retry_ids) == 2
+                    and not (previous and previous.get("rejection_audit_deferred"))
+                    and _can_defer_rejection_audit(session, retry_ids[1], now))
                 manifest = select_candidates(session, city=city,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]),
@@ -214,11 +224,8 @@ def run_cycle(
                     local_place_aliases=local_place_aliases,
                     local_sports_club_aliases=local_sports_club_aliases,
                     first_attempt_deadlines=deadlines,
-                    can_defer_rejection_audit=bool(
-                        collection.get("queue_only") is True and limit == 5
-                        and not submissions_only and not defer_failed_batch and deadlines
-                        and allowed is None and len(retry_ids) == 2
-                        and _can_defer_rejection_audit(session, retry_ids[1], now)),
+                    prioritize_expiring=prioritize_expiring,
+                    allow_extra_audit_slot=queue_only and can_defer_audit,
                     outside_headline_phrases=outside_headline_phrases,
                     freshness_timezone=freshness_timezone,
                     source_priorities=candidate_priorities() if candidate_priorities else None)
@@ -265,17 +272,22 @@ def run_cycle(
                         local_selection["first_attempt_rescue_id"] = rescue["raw_item_id"]
                         local_selection["first_attempt_rescue_scope"] = rescue[
                             "first_attempt_rescue"]
-                extra = next((item for item in pool
-                              if item.get("first_attempt_instead_of_audit") is True), None)
-                if (extra is not None and len(retry_ids) == 2
-                        and "first_attempt_rescue_id" in local_selection):
+                extras = sorted((item for item in pool if "first_attempt_priority" in item),
+                                key=lambda item: item["first_attempt_priority"])
+                if "first_attempt_rescue_id" not in local_selection:
+                    extras = []
+                if extras and can_defer_audit and len(protected) < normal_limit:
                     # Только меняем состав пятёрки. Сам отказ остаётся в списке due
                     # и не получает ни решения, ни дополнительной попытки.
                     retry_ids = retry_ids[:1]
                     normal_limit += 1
+                    heartbeat["rejection_audit_deferred"] = True
+                # За счёт переноса открывается одно место. Другие берём только
+                # из свободных, сохраняя последний слот для обычного отбора.
+                spare = max(0, normal_limit - len(protected) - 1)
+                for extra in extras[:spare]:
                     protected.append(extra)
                     pool.remove(extra)
-                    heartbeat["rejection_audit_deferred"] = True
                 protected_count = len(protected)
                 batch_slots = normal_limit - len(protected)
                 selected, audit = preselect(pool, batch_slots)
@@ -416,17 +428,24 @@ def run_cycle(
                     # Квота или истечение срока могут остановить её до захвата.
                     first_ids = [row["raw_item_id"] for row in manifest["candidates"]
                                  if row["raw_item_id"] in deadlines]
+                    media_ids = {row["raw_item_id"] for row in manifest["candidates"]
+                                 if row.get("urgent_media") is True}
                     started = 0
+                    media_started = 0
                     for first_id in first_ids:
                         record = _read_record(session, first_id)
                         attempts = record.details.get("attempts") if record else None
                         if type(attempts) is int and attempts > 0:
                             started += 1
+                            media_started += int(first_id in media_ids)
                     heartbeat["first_attempts"] = {
                         "selected": len(first_ids), "started": started,
                         "urgent_local": manifest["local_deadline_count"],
                         "urgent_city_source": manifest["city_source_deadline_count"],
                         "urgent_media": manifest["media_deadline_count"],
+                        "media_30m": manifest["media_30m_count"],
+                        "media_selected": len(media_ids),
+                        "media_started": media_started,
                     }
                     if first_ids:
                         closest = min(deadlines[key] for key in first_ids)
@@ -488,6 +507,7 @@ def run_cycle(
                 remaining_local_deadline_count=remaining.get("local_deadline_count", 0),
                 remaining_city_source_deadline_count=remaining.get("city_source_deadline_count", 0),
                 remaining_media_deadline_count=remaining.get("media_deadline_count", 0),
+                remaining_media_30m_count=remaining.get("media_30m_count", 0),
                 missing_published_at_count=remaining["missing_published_at_count"],
                 review_required=collection.get("review_required", 0),
                 revision_snapshots=revision_count)

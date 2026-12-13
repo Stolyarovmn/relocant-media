@@ -506,6 +506,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
             key: attempts[key] for key, limit in (
                 ("selected", 5), ("started", 5), ("urgent_local", 1_000_000),
                 ("urgent_city_source", 1_000_000),
+                ("media_30m", 1_000_000), ("media_selected", 5), ("media_started", 5),
                 ("urgent_media", 1_000_000), ("min_seconds_at_window_end", 86_400),
             )
             if isinstance(attempts, dict) and type(attempts.get(key)) is int
@@ -536,6 +537,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                                                 "remaining_gpt_event_count",
                                                 "remaining_local_deadline_count",
                                                 "remaining_city_source_deadline_count",
+                                                "remaining_media_30m_count",
                                                 "remaining_media_deadline_count")
                    if type(details.get(key)) is int and 0 <= details[key] <= 1_000_000},
                 "gpt_batch_waiting": waiting_for_gpt,
