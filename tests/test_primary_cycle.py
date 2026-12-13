@@ -554,8 +554,11 @@ def test_queue_pass_with_longer_local_deadlines_gets_one_early_media_attempt(
         assert seen[2] == rows[0]
 
 
+@pytest.mark.parametrize("provider_fails", [False, True])
 @pytest.mark.parametrize("mode", ["ordinary", "quota", "late_local", "utility"])
-def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, tmp_path, mode):
+def test_two_passes_spread_early_media_behind_two_local_and_two_retries(
+    queue, tmp_path, mode, provider_fails,
+):
     engine, process = queue
     quota = mode == "quota"
     with Session(engine) as session:
@@ -582,6 +585,8 @@ def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, t
         def generate_json(self, **request):
             rows = json.loads(request["prompt"])["candidates"]
             assert request["task"] == "batch_preselect" and len(rows) == 28
+            if provider_fails:
+                raise RuntimeError("Сбой провайдера")
             return json.dumps({"ranking": [row["candidate_number"] for row in rows]})
 
     profile = load_city_profile("belgrade")
@@ -618,8 +623,11 @@ def test_two_passes_spread_early_media_behind_two_local_and_two_retries(queue, t
             return
         assert chosen[-1] in ids[:7]
         advanced.add(chosen[-1])
-        assert attempts["media_early_route"] == (
-            "after_miss" if mode == "late_local" else "advanced")
+        route = "after_miss" if mode == "late_local" else "advanced"
+        assert attempts["media_early_route"] == ("fallback_" if provider_fails else "") + route
+        if provider_fails:
+            assert result["batch_preselection"]["status"] == "fallback"
+            assert chosen[-1] == ids[turn if mode == "ordinary" else 0]
         assert attempts["media_early_started"] == int(not quota)
         assert attempts["media_advanced_started"] == int(not quota)
         assert attempts.get("media_advanced_seconds") == (
@@ -635,7 +643,8 @@ def test_early_media_require_real_previous_pressure_and_no_consecutive_deferral(
     previous = {"media_early": 5, "media_early_started": 0}
     assert _missed_early_media({"first_attempts": previous})
     for overrides in ({"media_early": 4}, {"media_early_started": False},
-                      {"media_early_started": 1}, {"media_early_route": "after_miss"}):
+                      {"media_early_started": 1}, {"media_early_route": "after_miss"},
+                      {"media_early_route": "fallback_after_miss"}):
         assert not _missed_early_media({"first_attempts": previous | overrides})
     assert not _missed_early_media(None)
     assert not _missed_early_media({"first_attempts": {"media_early": 8}})

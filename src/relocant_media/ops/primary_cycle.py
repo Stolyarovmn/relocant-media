@@ -63,7 +63,7 @@ def _missed_early_media(previous: dict[str, Any] | None) -> bool:
     size = attempts.get("media_early")
     started = attempts.get("media_early_started")
     return (type(size) is int and size >= 5 and type(started) is int and started == 0
-            and attempts.get("media_early_route") != "after_miss")
+            and attempts.get("media_early_route") not in ("after_miss", "fallback_after_miss"))
 
 
 def begin_window(
@@ -340,17 +340,20 @@ def run_cycle(
                                for item in selected)):
                     raise ValueError("preselection returned invalid candidate objects")
                 if manifest.get("early_media_count", 0) >= 5:
+                    provider_failed = audit.get("status") == "fallback" and provider_handoff(audit)
                     if has_early:
                         route = "reserved" if advanced_media_id is not None else "protected"
                     elif advanced_media_id is not None:
                         route = "after_miss" if audit.get("late_local_deferred") else "advanced"
+                        if provider_failed:
+                            route = "fallback_" + route
                     elif any("early_media_order" in row for row in selected):
                         route = "selected"
                     elif not batch_slots:
                         route = "no_slot"
                     elif not any("early_media_order" in row for row in pool):
                         route = "outside_pool"
-                    elif audit.get("status") != "ranked":
+                    elif audit.get("status") != "ranked" and not provider_failed:
                         route = "not_ranked"
                     elif not audit.get("early_media_eligible"):
                         route = "not_eligible"

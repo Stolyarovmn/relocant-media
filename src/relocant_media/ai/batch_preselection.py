@@ -15,7 +15,7 @@ from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import evidence_freshness, resolved_disruption
 
 MAX_CANDIDATES = 30
-POLICY_VERSION = "batch-preselection-v9"
+POLICY_VERSION = "batch-preselection-v10"
 _LOCAL_PROGRAM_TYPES = frozenset({
     "official_venue_events", "official_events", "official_sports_news",
 })
@@ -258,13 +258,19 @@ def preselect_candidates(
             # Preserve the lead choice, including the protected road closure above.
             ordered_ids.insert(1, local_official)
             audit["prioritized_local_official_id"] = local_official
-    # Когда защищённые позиции заняты, меняем только выбор внутри общей
-    # ленты СМИ. Из более ранней группы берём лучшую по полному ответу модели.
-    if (audit["status"] == "ranked"
+    # При сбое провайдера нет ранжирования. В том же проверенном списке
+    # выбираем по ближайшему сроку без нового запроса и без снятия ошибки.
+    provider_failed = audit["status"] == "fallback" and provider_handoff(audit)
+    if ((audit["status"] == "ranked" or provider_failed)
             and not any("early_media_order" in by_id[i] for i in ordered_ids[:limit])):
         later = next((idx for idx in reversed(range(limit))
                       if by_id[ordered_ids[idx]].get("later_media") is True), None)
-        early = next((i for i in ordered_ids[limit:] if "early_media_order" in by_id[i]), None)
+        options = [i for i in ordered_ids[limit:]
+                   if type(by_id[i].get("early_media_order")) is int
+                   and by_id[i]["early_media_order"] >= 0]
+        if provider_failed:
+            options.sort(key=lambda i: by_id[i]["early_media_order"])
+        early = next(iter(options), None)
         if early is not None:
             audit["early_media_eligible"] = True
         if later is not None and early is not None:
