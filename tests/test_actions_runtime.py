@@ -1254,6 +1254,25 @@ def test_only_one_verified_format_error_allows_unrelated_work(tmp_path, updates,
     assert runtime._queue_decision(tmp_path)[0] is pending
 
 
+@pytest.mark.parametrize(("changes", "expected"), [
+    ({}, True), ({"remaining_local_deadline_count": 0}, False),
+    ({"remaining_local_deadline_count": True}, False),
+    ({"remaining_local_deadline_count": 2}, False),
+    ({"remaining_gpt_event_count": 2}, False),
+    ({"queue_only": True}, False), ({"scope_limited": True}, False),
+    ({"submissions_only": True}, False), ({"quota_deferred_count": 1}, False),
+    ({"processing_errors": [_LOCAL_ERROR], "processed_raw_item_ids": [8]}, False),
+    ({"hosted_gpt_fallback": {"status": "budget_or_provider_unavailable"}}, False),
+])
+def test_small_queue_pass_requires_a_confirmed_local_deadline(tmp_path, changes, expected):
+    report = {"status": "PRIMARY_PARTIAL", "processing_errors": [],
+              "remaining_eligible_count": 2, "remaining_gpt_event_count": 1,
+              "gpt_deferred_count": 2, "remaining_local_deadline_count": 1, **changes}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._queue_decision(tmp_path, calls=[])[0] is expected
+    assert not runtime._queue_decision(tmp_path, calls=[{"status": "failed"}])[0]
+
+
 def _isolated_worker_report():
     stamp = "2026-12-13T09:21:01+00:00"
     primary = {"raw_item_id": 7, "scope": "gemini_response", "error_type": "GeminiWorkerError",

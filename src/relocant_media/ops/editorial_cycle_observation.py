@@ -478,6 +478,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
             })
         batch = details.get("batch_preselection")
         waiting_for_gpt = isinstance(batch, dict) and batch.get("status") == "gpt_waiting"
+        local_first = batch.get("local_first_attempt_id") if isinstance(batch, dict) else None
         local_due = (batch.get("local_deadline_first_attempt_id")
                      if isinstance(batch, dict) else None)
         stage_seconds = _safe_durations(details.get("stage_seconds"), _PRIMARY_STAGES)
@@ -497,9 +498,13 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         return {"scheduler_run_id": cycle_id, "status": _token(status),
                 **({"queue_selection": slots} if slots else {}),
                 **{key: details[key] for key in ("remaining_eligible_count", "remaining_due_count",
-                                                "remaining_gpt_event_count")
+                                                "remaining_gpt_event_count",
+                                                "remaining_local_deadline_count")
                    if type(details.get(key)) is int and 0 <= details[key] <= 1_000_000},
                 "gpt_batch_waiting": waiting_for_gpt,
+                **({"local_first_attempt_completed":
+                    local_first in details.get("processed_raw_item_ids", [])}
+                   if type(local_first) is int else {}),
                 **{key: details[key] for key in ("quota_deferred_count", "quota_fallback_count")
                    if type(details.get(key)) is int and 0 < details[key] <= 5},
                 **({"local_deadline_first_attempt_completed":
