@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from test_transport_map import _map_html, _notice
 
 from relocant_media.collectors.base import RawItem as CollectedItem
+from relocant_media.collectors.cukarica_news import CukaricaExtractionError
 from relocant_media.collectors.news_discovery import NewsDiscoveryFeed, NewsLead
 from relocant_media.collectors.telegram_topics import TopicLead
 from relocant_media.ops import collection_timing, server_cycle
@@ -209,6 +210,28 @@ async def test_traffic_secretariat_notice_is_ingested_with_nights_and_stable_ide
         assert [item["article_id"] for item in manifest["candidates"]] == ["5437"]
         assert manifest["candidates"][0]["evidence"]["url"] == ARTICLE
         assert manifest["candidates"][0]["evidence"]["body"] == notice.body
+
+
+@pytest.mark.asyncio
+async def test_broken_municipal_article_does_not_hide_next_card(collection, monkeypatch):
+    engine, _, _, _, _ = collection
+    good = item(timedelta(hours=1), url=CUKARICA)
+    bad = replace(good, url=CUKARICA.replace("123-", "122-"), external_id="122")
+
+    class MunicipalCollector:
+        def __init__(self, source, client):
+            pass
+
+        async def collect_url(self, url):
+            if url == bad.url:
+                raise CukaricaExtractionError("article excerpt missing")
+            return good
+
+    monkeypatch.setattr(server_cycle, "parse_cukarica_news_list", lambda *_: [bad, good])
+    monkeypatch.setattr(server_cycle, "CukaricaNewsCollector", MunicipalCollector)
+    result = await server_cycle.collect_sources(engine)
+    assert result["failures"] >= 1
+    assert rows(engine) == [("cukarica_news", CUKARICA, good.body)]
 
 
 @pytest.mark.asyncio
