@@ -32,7 +32,7 @@ _MONTH_GROUPS = (
     "novembar novembra новембар новембра", "decembar decembra децембар децембра",
 )
 _MONTHS = {name: i for i, names in enumerate(_MONTH_GROUPS, 1) for name in names.split()}
-_CHANGE = re.compile(r"\b(?:otkaz\w*|odlož\w*|отказ\w*|одлож\w*)\b", re.I)
+_CHANGE = re.compile(r"\b(?:otkaz|odlo[žz]|odlaž[eu]\b|отказ|одлож|одлаж[еу]\b)", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +147,8 @@ def parse_gallery_announcement(html: str, url: str) -> GalleryAnnouncement:
     title = _text(root, "h1.kolarac-department-title")
     name = re.findall(r'[„«“"]([^„«“"»”]+)[“»”"]', title)
     body = _text(root, ".kolarac-department-description")
-    if not title or not body or _CHANGE.search(f"{title}\n{body}"):
+    # Предупреждение может стоять рядом с описанием и старым временем.
+    if not title or not body or _CHANGE.search(root.get_text(" ", strip=True)):
         raise ValueError("Kolarac gallery event name missing or schedule changed")
     facts: dict[str, list[str]] = {}
     for row in root.select(".kolarac-department-fact"):

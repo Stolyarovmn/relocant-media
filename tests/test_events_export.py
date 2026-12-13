@@ -155,6 +155,52 @@ def test_reviewed_attendance_map_does_not_depend_on_old_events_category(session,
     assert feed.events[0].post_url == "https://t.me/eduvbelgrad/100"
 
 
+def test_postponement_hides_only_confirmed_start_from_map_and_reminder(session, monkeypatch):
+    from relocant_media.ops.belgrade_digests import _tomorrow_entries
+
+    _, run, post, _ = seed(session)
+    event, = export_events(session, observed_at=NOW).events
+    before = event.starts_at - timedelta(days=1)
+    assert any(row.map_id == event.id for row in _tomorrow_entries(session, before))
+    evidence = {
+        "source_url": event.source_url, "starts_at": event.starts_at.astimezone(UTC),
+        "checked_at": before, "notice_url": "https://festival.example.org/notice",
+        "program_url": "https://festival.example.org/program",
+    }
+    for changes, hidden in [
+        ({"checked_at": before + timedelta(seconds=1)}, False),
+        ({"source_url": event.source_url + "other/"}, False),
+        ({"starts_at": event.starts_at + timedelta(hours=1)}, False),
+        ({"occurrence_key": "another"}, False),
+        ({}, True),
+    ]:
+        notice = event_projection.EventPostponement.model_validate(evidence | changes)
+        monkeypatch.setattr(event_projection, "_postponements", lambda city, n=notice: (n,))
+        assert bool(export_events(session, observed_at=before).events) is not hidden
+        reminders = _tomorrow_entries(session, before)
+        assert any(row.map_id == event.id for row in reminders) is not hidden
+    assert run.delivery_status == "sent" and post.telegram_message_id == 100
+    assert not session.dirty and not session.new and not session.deleted
+
+
+@pytest.mark.parametrize("field, value", [
+    ("starts_at", "2026-12-14T19:00:00"),
+    ("checked_at", "2026-12-13"),
+    ("notice_url", ""),
+    ("program_url", "http://example.org/"),
+    ("source_url", "file:///source"),
+])
+def test_postponements_require_specific_time_and_public_evidence(field, value):
+    evidence = {
+        "source_url": "https://venue.example.org/event",
+        "starts_at": "2026-12-14T19:00:00+01:00",
+        "checked_at": NOW, "notice_url": "https://festival.example.org/notice",
+        "program_url": "https://festival.example.org/program",
+    }
+    with pytest.raises(ValidationError):
+        event_projection.EventPostponement.model_validate(evidence | {field: value})
+
+
 def test_feed_only_exposes_allowlisted_published_fields_and_keeps_archive_id(session):
     item, run, post, payload = seed(session)
     first = export_events(session, observed_at=NOW)
