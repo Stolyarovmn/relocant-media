@@ -95,6 +95,21 @@ def test_malformed_or_foreign_ids_fall_back_without_decisions(response, error_de
     assert rows == before
 
 
+def test_queue_deadline_is_a_bounded_tiebreaker_only():
+    rows = candidates(6)
+    rows[0]["queue_deadline_30m"] = True
+    rows[1]["queue_deadline_30m"] = "PRIVATE"
+    provider = Provider()
+    selected, audit = choose(rows, provider, limit=1)
+    assert selected == [rows[-1]]
+    assert audit["media_30m_submitted"] == 1
+    prompt = provider.calls[0]["prompt"]
+    sent = json.loads(prompt)["candidates"]
+    assert sent[0]["queue_deadline_30m"] is True
+    assert "queue_deadline_30m" not in sent[1]
+    assert "PRIVATE" not in prompt
+
+
 def test_provider_error_is_sanitized_and_keeps_current_order():
     provider = Provider(error=RuntimeError("SECRET-TOKEN-PRIVATE-URL"))
     selected, audit = choose(candidates(6), provider)
