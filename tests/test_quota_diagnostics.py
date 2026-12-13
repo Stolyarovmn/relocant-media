@@ -42,7 +42,9 @@ def test_only_server_reported_cooldown_blocks_local_provider(monkeypatch):
             provider.generate_json(**args)
         assert error.value.phase == phase
     assert calls == [1]
+    assert provider.cooldown_remaining() == 60
     clock[0] = 161
+    assert provider.cooldown_remaining() == 0
     assert provider.generate_json(**args) == "{}"
     assert calls == [1, 1]
 

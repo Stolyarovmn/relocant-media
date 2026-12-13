@@ -1207,6 +1207,7 @@ def test_queue_pass_requires_intake_and_time_for_next_collection(minutes, due):
     ({"remaining_eligible_count": 5}, False),
     ({"remaining_eligible_count": True}, False),
     ({"processing_errors": [{"error_type": "GeminiQuotaCooldown"}]}, False),
+    ({"quota_deferred_count": 2}, False),
     ({"hosted_gpt_fallback": {"status": "budget_or_provider_unavailable"}}, False),
     ({"queue_only": True}, False),
 ])

@@ -9,7 +9,7 @@ COLLECTION_GROUPS = (
     "water_utility", "traffic_secretariat", "venues", "sports", "cited_tickets",
     "media", "guides", "channel_previews",
     "channel_evidence", "news_feeds", "news_evidence", "utility_maps", "transport_map",
-    "queue_triage", "reader_feedback",
+    "queue_triage", "reader_feedback", "persist_articles",
 )
 
 

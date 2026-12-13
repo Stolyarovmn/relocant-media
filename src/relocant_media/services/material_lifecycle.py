@@ -945,6 +945,27 @@ def _unconfirmed_rejection_fallback(session: Session, record: SchedulerRun,
     _fallback_or_block(session, record, run, post, now, reason=reason)
 
 
+def defer_for_quota(session: Session, raw_id: int, *, now: datetime,
+                    seconds: float, offer_fallback: bool) -> bool:
+    """Перенести ещё не начатую работу, сохранив лимиты и исходный срок."""
+    now = _now(now)
+    record = _read_record(session, raw_id)
+    if record is None or seconds <= 0:
+        return False
+    data = record.details
+    action = data.get("next_action")
+    if (data.get("state") != "waiting" or not _validate(data)
+            or action not in {"prepare", "retry_prepare", "repair", "audit_rejection"}
+            or not _stamp(data["next_attempt_at"]) <= now < _stamp(data["deadline_at"])):
+        return False
+    # После паузы повтор может вернуться к основной модели, даже если GPT не ответил.
+    if offer_fallback and action == "prepare":
+        action = "retry_prepare"
+    _set(record, now=now, state="waiting", action=action, reason="primary_quota_cooldown",
+         next_at=min(_stamp(data["deadline_at"]), now + timedelta(seconds=seconds)))
+    return True
+
+
 def before_attempt(session: Session, raw_id: int, *, now: datetime,
                    channel: Literal["primary", "fallback", "rejection_audit"] = "primary") -> bool:
     now = _now(now)
@@ -1136,9 +1157,12 @@ def adopt_fallback_request(session: Session, raw_id: int, *, now: datetime) -> b
     deadline = min(_stamp(data["deadline_at"]), now+FALLBACK_WAIT)
     if data.get("fallback_deadline_at"):
         deadline = min(deadline, _stamp(data["fallback_deadline_at"]))
+    deferred = data.get("reason") == "primary_quota_cooldown"
     _set(record, now=now, state="waiting_fallback", action="fallback",
          reason="validated_existing_fallback_request", next_at=now,
-         attempts=max(1, data["attempts"]), last_error_type="ValidatedFallbackRequest",
+         deferred_primary_at=data["next_attempt_at"] if deferred else None,
+         attempts=data["attempts"] if deferred else max(1, data["attempts"]),
+         last_error_type="ValidatedFallbackRequest",
          fallback_deadline_at=deadline.isoformat())
     return True
 
@@ -1253,6 +1277,13 @@ def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime) ->
     if now >= _stamp(data["fallback_deadline_at"]):
         _, _, run, post = _objects(session, raw_id)
         _block(session, record, run, post, now=now, reason="fallback_deadline_exceeded")
+        return
+    if data.get("deferred_primary_at"):
+        # Если оба провайдера на паузе, не оставляем новую тему только в резерве.
+        _set(record, now=now, state="waiting", action="retry_prepare",
+             reason="primary_quota_cooldown", next_at=max(now, _stamp(data["deferred_primary_at"])),
+             attempt_kind=None, attempt_deadline_at=None, fallback_reply_lease=None,
+             fallback_attempts=data["fallback_attempts"] - 1, retry_authorized=False)
         return
     _set(record, now=now, state="waiting_fallback", action="fallback",
          reason="fallback_provider_quota_exceeded", next_at=now,

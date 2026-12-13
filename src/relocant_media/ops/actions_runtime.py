@@ -1038,6 +1038,8 @@ def _queue_decision(directory: Path) -> tuple[bool, str]:
         return False, "no_partial_queue"
     if report.get("queue_only"):
         return False, "queue_pass_complete"
+    if report.get("quota_deferred_count"):
+        return False, "primary_quota_cooldown"
     batch = report.get("batch_preselection", {})
     if not isinstance(batch, dict) or provider_handoff(batch):
         return False, "preselection_unavailable"

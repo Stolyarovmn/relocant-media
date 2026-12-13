@@ -42,9 +42,13 @@ class IsolatedGeminiProvider:
         self._cooldown_until = 0.0
         self._last_quota: dict[str, Any] = {}
 
+    def cooldown_remaining(self) -> float:
+        """Остаток паузы, запрошенной сервером для этой модели."""
+        return max(0.0, self._cooldown_until - time.monotonic())
+
     def generate_json(self, *, task: str, system_instruction: str, prompt: str,
                       response_schema: dict[str, Any]) -> str:
-        if time.monotonic() < self._cooldown_until:
+        if self.cooldown_remaining() > 0:
             blocked = GeminiQuotaCooldown("Gemini server-requested cooldown active")
             blocked.phase, blocked.quota = "quota_cooldown", dict(self._last_quota)
             raise blocked

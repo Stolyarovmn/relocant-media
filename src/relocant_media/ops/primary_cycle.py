@@ -321,6 +321,8 @@ def run_cycle(
             next_stage("material_review")
             processed = []
             processing_errors = []
+            quota_deferred: set[int] = set()
+            quota_fallback: list[int] = []
             for candidate in manifest["candidates"]:
                 raw_id = candidate["raw_item_id"]
                 try:
@@ -344,6 +346,11 @@ def run_cycle(
                         "error_type": type(error).__name__,
                         "error_site": (f"{Path(frame.tb_frame.f_code.co_filename).name}:"
                                        f"{frame.tb_lineno}" if frame is not None else "unknown")})
+                    continue
+                if result.get("status") == "quota_deferred":
+                    quota_deferred.add(raw_id)
+                    if result.get("offer_fallback") is True and raw_id not in quota_fallback:
+                        quota_fallback.append(raw_id)
                     continue
                 (output / f"editorial-{raw_id}.json").write_text(
                     json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -375,12 +382,18 @@ def run_cycle(
                     processing_errors[0]["excluded_from_queue"] = True
             fallback_ids = sorted(lifecycle_fallback_items())[:limit] if (
                 lifecycle_fallback_items) else []
+            if quota_deferred:
+                heartbeat["quota_deferred_count"] = len(quota_deferred)
+            if quota_fallback:
+                heartbeat["quota_fallback_count"] = len(quota_fallback)
+                heartbeat["quota_fallback_ids"] = quota_fallback
+                heartbeat["fallback_required"] = True
             if fallback_ids:
                 heartbeat["fallback_required"] = True
                 heartbeat["lifecycle_fallback_ids"] = fallback_ids
             complete = (remaining["eligible_count"] + additional_remaining == 0
                         and not processing_errors and not gpt_waiting and not fallback_ids
-                        and close_window)
+                        and not quota_deferred and close_window)
             heartbeat.update(status="PRIMARY_OK" if complete else "PRIMARY_PARTIAL",
                 window_complete=complete, processed_raw_item_ids=processed,
                 processing_errors=processing_errors,
