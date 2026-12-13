@@ -56,6 +56,8 @@ def state(tmp_path, monkeypatch):
                         "published_at": row.published_at.isoformat(),
                         "published_at_precision": row.published_at_precision}}
                    for row in rows[:limit]], "eligible_count": len(rows),
+                "deferred_event_count": sum(row.id in (kwargs.get("deferred_raw_ids") or set())
+                                            for row in rows),
                 "candidate_count": min(limit, len(rows)), "missing_published_at_count": 0}
     monkeypatch.setattr("relocant_media.ops.primary_cycle.select_candidates", candidates)
     monkeypatch.setattr(drain, "media_sources", lambda: {})

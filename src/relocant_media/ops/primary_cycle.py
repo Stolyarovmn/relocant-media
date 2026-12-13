@@ -170,8 +170,9 @@ def run_cycle(
             allowed = allowed_items() if allowed_items else None
             # Reserve the entire due set for its own route, including the tail.
             # A second selection as a correction would evict a fresh item before deduplication.
+            # An audit is due on its own route even when excluded from ordinary selection.
             due = [i for i in dict.fromkeys(due_ids) if i not in isolated
-                   and i not in lifecycle_excluded and (allowed is None or i in allowed)]
+                   and (allowed is None or i in allowed)]
             retry_ids = due[:min(lifecycle_retry_slots, limit)]
             normal_limit = limit - len(retry_ids)
             with Session(engine) as session:
@@ -351,8 +352,8 @@ def run_cycle(
                 else:
                     remaining_due = []
                 remaining_allowed = allowed_items() if allowed_items else None
-                due_tail = {i for i in remaining_due if i not in lifecycle_excluded
-                            and (remaining_allowed is None or i in remaining_allowed)}
+                due_tail = {i for i in remaining_due
+                            if remaining_allowed is None or i in remaining_allowed}
                 remaining = select_candidates(session, city=city,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]), limit=1,

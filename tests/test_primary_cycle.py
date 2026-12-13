@@ -227,7 +227,7 @@ def test_retry_tail_stays_out_of_first_attempts_and_counts_once(queue, tmp_path,
         return process(raw_id)
 
     def due():
-        return [i for i in ids[:5] if i not in done] + [ids[4]], set()
+        return [i for i in ids[:5] if i not in done] + [ids[4]], {ids[1], ids[4]}
 
     report = run_cycle(engine, city="belgrade", output=tmp_path / "due", now=NOW,
         ingest=ingest_ok, process=handle, lifecycle_due=due,
