@@ -1158,9 +1158,16 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
 
 
 def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
-                    calls: list[Any], quota: dict[str, Any] | None) -> tuple[bool, str]:
+                    calls: list[Any], quota: dict[str, Any] | None,
+                    diagnostics: dict[str, Any] | None = None) -> tuple[bool, str]:
     previous = ready.pop("queue_series", {})
     report = _queue_report(directory)
+    if diagnostics is not None:
+        diagnostics["ranking"] = queue_cadence.ranking_result(report)
+        batch = report.get("batch_preselection")
+        count = batch.get("submitted_count") if isinstance(batch, dict) else None
+        if type(count) is int and 0 <= count <= 30:
+            diagnostics["compared"] = count
     done = 0
     if queue_only:
         # Серия проверена при выборе запуска. Старые одиночные проходы и
@@ -1177,7 +1184,12 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     pending, reason = _queue_eligibility(report, calls=calls, series=queue_only)
     if quota is not None:
         pending, reason = False, "model_or_observation_failure"
-    if not queue_only and not pending and queue_cadence.can_recheck(report, calls, quota):
+    gate = None
+    if not queue_only and not pending:
+        gate = queue_cadence.recheck_gate(report, calls, quota)
+        if diagnostics is not None:
+            diagnostics["recheck_gate"] = gate
+    if gate == "eligible":
         kind = "recheck"
     elif (pending and reason == "backlog" and queue_cadence.made_progress(report, calls)
           and (queue_only or (queue_cadence.available_events(report) or 0)
@@ -1614,6 +1626,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             engine.dispose()
     quota_observation = private_quota_observation(run_dir)
     queue_reason = "cycle_unavailable"
+    queue_diagnostics: dict[str, Any] = {}
     calls = last_cycle.get("ai_calls") if isinstance(last_cycle, dict) else None
     model_failure = observation_failed or _failed_calls(calls)
     if mode == "editorial":
@@ -1622,7 +1635,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             queue_reason = "model_or_observation_failure"
         elif code == 0:
             ready["queue_pass_pending"], queue_reason = _schedule_queue(
-                ready, run_dir, queue_only=queue_only, calls=calls, quota=quota_observation)
+                ready, run_dir, queue_only=queue_only, calls=calls, quota=quota_observation,
+                diagnostics=queue_diagnostics)
         if not ready["queue_pass_pending"]:
             ready.pop("queue_series", None)
     elif mode == "intake":
@@ -1653,6 +1667,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     if mode == "editorial":
         print(json.dumps({"queue_pass": {"pending": ready["queue_pass_pending"],
             "reason": queue_reason, "first_only": queue_first, "recheck": queue_check,
+            **queue_diagnostics,
             "number": state.get("queue_series", {}).get("done", 0) + 1 if queue_only else 0}}),
             flush=True)
         _report_hosted_gpt(run_dir)

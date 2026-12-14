@@ -77,6 +77,20 @@ def _reserve_early_media(
     return None
 
 
+def _recovery_pool(pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Сокращаем только обычную часть сравнения, сохраняя исходный порядок."""
+    required = {row["raw_item_id"] for row in pool
+                if row["source"]["ownership"] != "media" or row.get("local_road_closure")
+                or row.get("local_first_attempt") or row.get("first_attempt_rescue")
+                or row.get("urgent_media") or "early_media_order" in row
+                or "first_attempt_priority" in row or "media_pressure_order" in row}
+    for row in pool:
+        if len(required) >= 10:
+            break
+        required.add(row["raw_item_id"])
+    return [row for row in pool if row["raw_item_id"] in required]
+
+
 def _missed_early_media(previous: dict[str, Any] | None) -> bool:
     attempts = previous.get("first_attempts") if previous else None
     if not isinstance(attempts, dict):
@@ -391,6 +405,8 @@ def run_cycle(
                     for row in pool:
                         if "media_pressure_order" in row:
                             row["after_gemini_failure"] = True
+                if queue_check:
+                    pool = _recovery_pool(pool)
                 selected, audit = preselect(pool, batch_slots)
                 if advanced_media_id is None:
                     advanced_media_id = audit.get("advanced_media_id")

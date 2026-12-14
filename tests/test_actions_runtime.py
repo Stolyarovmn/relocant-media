@@ -1765,6 +1765,51 @@ def test_fallback_for_rejection_review_is_separate_from_primary_errors(problem):
     assert runtime.queue_cadence.can_recheck(report, calls, None) is (problem == "none")
 
 
+@pytest.mark.parametrize(("stage", "detail", "allowed"), [
+    ("response", "invalid_permutation", True), ("response", "invalid_schema", True),
+    ("response", "invalid_json", True), ("response", "invalid_size", False),
+    ("provider", "invalid_permutation", False), ("response", "private", False),
+])
+def test_recheck_after_invalid_order_and_rank_outage(tmp_path, stage, detail, allowed):
+    report = _busy_report(67)
+    report.update(batch_preselection={"status": "fallback", "error_stage": stage,
+        "error_detail": detail, "submitted_count": 30},
+        processing_errors=[{"raw_item_id": 6, "error_type": "GeminiWorkerError",
+                            "error_phase": "http_error_5xx", "scope": "gemini_5xx"}])
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"},
+             {"provider": "gemini", "task": "rank", "status": "failed",
+              "error_phase": "http_error_5xx"}]
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    diagnostics = {}
+    pending, reason = runtime._schedule_queue(ready, tmp_path, queue_only=False,
+                                              calls=calls, quota=None, diagnostics=diagnostics)
+    assert pending is allowed
+    assert diagnostics == {"ranking": detail if allowed else "unknown", "compared": 30,
+                           "recheck_gate": "eligible" if allowed else "invalid_batch"}
+    if allowed:
+        assert reason == "gemini_recheck"
+    assert not runtime.queue_cadence.can_recheck(report, calls[1:], None)
+    assert not runtime.queue_cadence.can_recheck(report, [*calls, calls[0]], None)
+
+
+def test_verify_batch_error_separately_from_two_rank_outages():
+    report = _busy_report(55)
+    report.update(batch_preselection={"status": "fallback", "error_stage": "provider",
+        "error_phase": "http_error_5xx", "error_type": "GeminiWorkerError"},
+        processing_errors=[{"raw_item_id": i, "error_type": "GeminiWorkerError",
+                            "error_phase": "http_error_5xx"} for i in [6, 7]])
+    calls = [{"provider": "gemini", "status": "failed", "error_phase": "http_error_5xx",
+              "task": task} for task in ["batch_preselect", "rank", "rank"]]
+    assert runtime.queue_cadence.can_recheck(report, calls, None)
+    assert not runtime.queue_cadence.can_recheck(report, calls[1:], None)
+    assert not runtime.queue_cadence.can_recheck(report, calls[::-1], None)
+    assert not runtime.queue_cadence.can_recheck(report, calls + calls[:1], None)
+    report["processing_errors"].append({"raw_item_id": 8, "error_type": "GeminiWorkerError",
+                                        "error_phase": "http_error_5xx"})
+    assert not runtime.queue_cadence.can_recheck(report, calls + calls[1:2], None)
+
+
 def test_two_gemini_5xx_only_allow_one_gated_comparison(tmp_path):
     report = _busy_report(47)
     report["processing_errors"] = [{"raw_item_id": i, "error_type": "GeminiWorkerError",

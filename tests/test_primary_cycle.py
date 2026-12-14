@@ -18,6 +18,7 @@ from relocant_media.ops.actions_runtime import _queue_decision
 from relocant_media.ops.primary_cycle import (
     _missed_early_media,
     _recent_gemini_failure,
+    _recovery_pool,
     begin_window,
     run_cycle,
 )
@@ -1344,6 +1345,20 @@ def test_fresh_queue_has_own_capacity_and_waits_for_confirmed_comparison(
                      now=NOW + timedelta(minutes=30), refresh_until=True, ingest=ingest_ok,
                      process=process, lifecycle_due=lambda: (retries, set()))
     assert full["processed_raw_item_ids"][:2] == retries
+
+
+def test_recovery_pool_keeps_deadlines_roads_and_official_sources_in_order():
+    rows = [{"raw_item_id": i, "source": {"ownership": "media"}} for i in range(30)]
+    rows[15]["local_road_closure"] = True
+    rows[25]["source"]["ownership"] = "official"
+    rows[26]["media_pressure_order"] = 0
+    rows[27]["early_media_order"] = 0
+    rows[28]["urgent_media"] = True
+    rows[29]["first_attempt_priority"] = 0
+    assert _recovery_pool(rows) == [*rows[:4], rows[15], *rows[25:]]
+    for row in rows:
+        row["urgent_media"] = True
+    assert _recovery_pool(rows) == rows
 
 
 def test_only_the_next_queue_pass_skips_the_invalid_review(queue, tmp_path):
