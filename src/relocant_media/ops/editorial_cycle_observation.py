@@ -13,7 +13,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from relocant_media.ai.diagnostics import AI_PHASES, review_format_summary
+from relocant_media.ai.diagnostics import (
+    AI_PHASES,
+    gemini_preselection_phase,
+    review_format_summary,
+)
 from relocant_media.domain.audience import local_road_closure, local_utility_notice
 from relocant_media.domain.event_map_policy import event_map_review_reason
 from relocant_media.domain.flight_notices import city_carriers
@@ -541,7 +545,11 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         slots = {name: selection[name] for name in ("fresh", "retries_and_audits", "reassessments")
                  if isinstance(selection, dict) and type(selection.get(name)) is int
                  and 0 <= selection[name] <= 5}
+        preselection_phase = gemini_preselection_phase(details)
         return {"scheduler_run_id": cycle_id, "status": _token(status),
+                **({"preselection_phase": preselection_phase} if preselection_phase else {}),
+                **({"recent_gemini_failure": True}
+                   if details.get("recent_gemini_failure") is True else {}),
                 **({"queue_selection": slots} if slots else {}),
                 **({"first_attempts": first_attempts} if first_attempts else {}),
                 **({"rejection_audit_deferred": True}

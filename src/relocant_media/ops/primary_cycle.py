@@ -15,6 +15,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.batch_preselection import provider_handoff
+from relocant_media.ai.diagnostics import gemini_preselection_phase
 from relocant_media.ai.jev import jev_enabled, rank_shadow
 from relocant_media.ops.candidates_cli import (
     NEXT_COLLECTION_WINDOW,
@@ -95,6 +96,8 @@ def _recent_gemini_failure(previous: dict[str, Any] | None, now: datetime) -> bo
         return False
     if not timedelta(0) < elapsed <= timedelta(hours=1):
         return False
+    if gemini_preselection_phase(previous) is not None:
+        return True
     errors = previous.get("processing_errors")
     return isinstance(errors, list) and any(
         isinstance(row, dict) and row.get("error_type") == "GeminiWorkerError"
@@ -371,6 +374,7 @@ def run_cycle(
                         if row.get("later_local_media") is True:
                             row["later_media"] = True
                 if _recent_gemini_failure(previous, now):
+                    heartbeat["recent_gemini_failure"] = True
                     for row in pool:
                         if "media_pressure_order" in row:
                             row["after_gemini_failure"] = True

@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from relocant_media.ai.batch_preselection import MAX_CANDIDATES, preselect_candidates
+from relocant_media.ai.gemini_process import GeminiQuotaCooldown, GeminiWorkerError
 from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.freshness import GUIDE_SOURCE_TYPE
 
@@ -210,6 +211,19 @@ def test_provider_failure_uses_nearest_eligible_early_deadline_and_keeps_error()
     del rows[0]["later_media"]
     selected, audit = choose(rows, provider, limit=2)
     assert selected == rows[:2] and "advanced_media_id" not in audit
+
+
+@pytest.mark.parametrize("kind,phase,expected", [
+    (GeminiWorkerError, "http_error_429", "http_error_429"),
+    (GeminiWorkerError, "http_error_5xx", "http_error_5xx"),
+    (GeminiQuotaCooldown, "quota_cooldown", "quota_cooldown"),
+    (GeminiWorkerError, "PRIVATE", None), (RuntimeError, "http_error_429", None),
+])
+def test_preselection_saves_only_safe_gemini_failure_phase(kind, phase, expected):
+    error = kind("PRIVATE")
+    error.phase = phase
+    _, audit = choose(candidates(6), Provider(error=error))
+    assert audit.get("error_phase") == expected and "PRIVATE" not in json.dumps(audit)
 
 
 def test_provider_error_is_sanitized_and_keeps_current_order():
