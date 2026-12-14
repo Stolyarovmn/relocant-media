@@ -25,7 +25,8 @@ from relocant_media.ops.gpt_fallback_worker import (
 from relocant_media.ops.material_errors import material_failure
 from relocant_media.services.gpt_fallback import (
     FallbackValidationError,
-    build_request,
+    HostedSelection,
+    build_hosted_requests,
     validate_fallback_candidate,
 )
 from relocant_media.services.material_lifecycle import (
@@ -59,21 +60,30 @@ def run_hosted_fallback(
     can_start: Callable[[], bool], clock: Callable[[], datetime] = _utc_now,
     skip_raw_id: int | None = None,
     current_only: bool = False,
+    selection: HostedSelection | None = None,
+    model_calls: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Использовать существующий лимит GPT и журнал, затем общую очередь доставки."""
+    selection = selection or HostedSelection()
+    selection.skip_raw_id = skip_raw_id
     with Session(engine) as session:
-        now = clock()
-        request = build_request(session, now=now, scheduler_run_id=cycle_id,
-                                minimum_response_time=MIN_REMAINING, include_linked_flights=False)
-        if request is None and not current_only:
-            request = build_request(session, now=now, minimum_response_time=MIN_REMAINING,
-                                    include_linked_flights=False)
-        if request is None:
-            return {"status": "no_pending_candidates", "materials": []}
+        requests = build_hosted_requests(session, now=clock(), cycle_id=cycle_id,
+                                         minimum_response_time=MIN_REMAINING,
+                                         current_only=current_only, selection=selection)
+    packets = {}
+    candidates = []
+    for request in requests:
         require_public_documents(request)
-    candidates = [row for row in request["candidates"] if row["raw_item_id"] != skip_raw_id]
+        for row in request["candidates"]:
+            raw_id = row["raw_item_id"]
+            if raw_id in packets or raw_id == skip_raw_id:
+                raise ValueError("Повтор или изолированный номер в резерве")
+            packets[raw_id] = request
+            candidates.append(row)
     if not candidates:
-        return {"status": "no_valid_candidates", "materials": []}
+        skipped = skip_raw_id is not None and skip_raw_id in selection.decisions
+        return {"status": "no_valid_candidates" if skipped else "no_pending_candidates",
+                "materials": []}
     try:
         check_access()
     except OpenAICycleBudgetExceeded:
@@ -88,20 +98,27 @@ def run_hosted_fallback(
         now = clock()
         if not can_start():
             return _budget_stop(materials, candidates[index:])
-        if datetime.fromisoformat(candidate["respond_by"]) < now + MIN_REMAINING:
-            continue
         raw_id = candidate["raw_item_id"]
+        if datetime.fromisoformat(candidate["respond_by"]) < now + MIN_REMAINING:
+            selection.decisions[raw_id] = "deadline"
+            continue
         with Session(engine) as session:
             try:
-                validate_fallback_candidate(session, request, raw_id, now=now)
+                validate_fallback_candidate(session, packets[raw_id], raw_id, now=now)
                 lease = _claim_fallback(session, raw_id, now=now)
             except (FallbackValidationError, FallbackClaimError):
+                selection.decisions[raw_id] = "validation_or_claim"
                 continue
         if lease is None:
+            selection.decisions[raw_id] = "not_claimed"
             continue
         stage = "prepare"
+        offset = model_calls() if model_calls else 0
         try:
             result = prepare(raw_id)
+            if result["raw_item_id"] != raw_id:
+                # Для замены источника решение относится к новому номеру.
+                selection.decisions[raw_id] = "source_replaced"
             stage = "lease"
             with Session(engine) as session:
                 completed = clock()
@@ -155,4 +172,6 @@ def run_hosted_fallback(
                 "reason": result["reason"], "lifecycle_state": state["state"],
                 "lifecycle_reason": state["reason"],
             })
+            if model_calls:
+                materials[-1].update(call_offset=offset, call_count=model_calls() - offset)
     return {"status": "processed" if materials else "no_valid_candidates", "materials": materials}

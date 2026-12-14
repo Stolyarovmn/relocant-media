@@ -404,7 +404,8 @@ def test_hosted_gpt_reports_call_budget_before_claiming(fallback_session, tmp_pa
     assert first_deadline >= NOW + timedelta(minutes=5)
     assert report == {
         "status": "budget_or_provider_unavailable", "materials": [], "model_calls": 22,
-        "stop_reason": "call_budget", "not_started_count": 1,
+        "stop_reason": "call_budget", "not_started_count": 1, "packet_sizes": [1],
+        "omitted": {str(raw.id): "reserve_stopped"},
     }
     assert session.get(EditorialRun, raw.id) is None
     assert lifecycle_state(session, raw.id, now=NOW)["fallback_attempts"] == 0
@@ -1366,10 +1367,10 @@ def test_request_lives_four_hours_from_export_not_from_worker_failure(fallback_s
         )
 
 
-def test_build_request_caps_five_unique_unresolved_candidates(fallback_session):
+def _fallback_items(fallback_session, count):
     session, first, run = fallback_session
     ids = [first.id]
-    for number in range(2, 8):
+    for number in range(2, count + 1):
         item = RawItem(
             source_id=first.source_id,
             external_id=f"fallback-{number}",
@@ -1383,6 +1384,12 @@ def test_build_request_caps_five_unique_unresolved_candidates(fallback_session):
         session.add(item)
         session.flush()
         ids.append(item.id)
+    return ids
+
+
+def test_build_request_caps_five_unique_unresolved_candidates(fallback_session):
+    session, _, run = fallback_session
+    ids = _fallback_items(fallback_session, 7)
     run.details = {
         "processing_errors": [
             {"raw_item_id": raw_id, "error_type": "GeminiCallTimeout"} for raw_id in [*ids, *ids]
@@ -1391,6 +1398,51 @@ def test_build_request_caps_five_unique_unresolved_candidates(fallback_session):
     session.commit()
     request = gpt_fallback.build_request(session, now=NOW)
     assert [row["raw_item_id"] for row in request["candidates"]] == ids[:5]
+
+
+@pytest.mark.parametrize("budget", [5, 10])
+def test_hosted_two_packets_share_budget_and_prioritize_primary_errors(fallback_session, budget):
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+
+    session, _, run = fallback_session
+    ids = _fallback_items(fallback_session, 11)
+    run.details = {
+        "lifecycle_fallback_ids": ids[:6],
+        "processing_errors": [
+            {"raw_item_id": key, "error_type": "GeminiWorkerError"} for key in ids[6:]
+        ],
+    }
+    session.commit()
+    selection = gpt_fallback.HostedSelection()
+    seen, access = [], []
+
+    def reject(key):
+        seen.append(key)
+        outcome = {"status": "skipped", "reason": "ranking_rejected",
+                   "ranking": {"category": "politics"}}
+        with Session(session.get_bind()) as worker:
+            worker.add(EditorialRun(raw_item_id=key, outcome=outcome, evidence={},
+                                    delivery_status="pending"))
+            worker.commit()
+        return {"raw_item_id": key, **outcome}
+
+    report = run_hosted_fallback(
+        session.get_bind(), run.id, prepare=reject, clock=lambda: NOW, current_only=True,
+        check_access=lambda: access.append(True), can_start=lambda: len(seen) < budget,
+        model_calls=lambda: len(seen), selection=selection,
+    )
+    assert selection.sizes == [5, 5]
+    assert selection.decisions[ids[5]] == "capacity"
+    assert access == [True]
+    assert seen == (ids[6:] + ids[:5])[:budget]
+    assert report["status"] == ("processed" if budget == 10 else "budget_or_provider_unavailable")
+    assert report.get("not_started_count", 0) == 10 - budget
+    assert [(row["call_offset"], row["call_count"]) for row in report["materials"]] == [
+        (i, 1) for i in range(budget)
+    ]
+    session.expire_all()
+    for key in ids:
+        assert lifecycle_state(session, key, now=NOW)["fallback_attempts"] == int(key in seen)
 
 
 @pytest.mark.parametrize("repeat_old", [False, True])

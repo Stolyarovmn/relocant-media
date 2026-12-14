@@ -1768,11 +1768,13 @@ def _process_hosted_gpt(
 ) -> dict[str, Any]:
     from relocant_media.ai.openai_responses import MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+    from relocant_media.services.gpt_fallback import HostedSelection
 
     with httpx.Client(trust_env=False) as client:
         reserve = OpenAIResponsesProvider(client, key)
         provider = ServerAI(reserve, audit_path=output / "ai-calls.jsonl",
                             provider_name="openai", model_id=MODEL)
+        selection = HostedSelection()
         result = run_hosted_fallback(
             engine, cycle_id,
             prepare=lambda raw_id: prepare_reviewed(
@@ -1780,7 +1782,20 @@ def _process_hosted_gpt(
             ),
             check_access=reserve.check_access, can_start=reserve.can_start,
             skip_raw_id=skip_raw_id, current_only=current_only,
+            selection=selection, model_calls=lambda: reserve.calls,
         )
+        if selection.sizes:
+            result["packet_sizes"] = selection.sizes
+        omitted = {str(key): reason for key, reason in selection.decisions.items()
+                   if reason != "selected"}
+        if result["status"] in ("budget_or_provider_unavailable", "provider_quota_exceeded",
+                                 "provider_unavailable"):
+            returned = {row["raw_item_id"] for row in result["materials"]}
+            for raw_id, reason in selection.decisions.items():
+                if reason == "selected" and raw_id not in returned:
+                    omitted[str(raw_id)] = "reserve_stopped"
+        if omitted:
+            result["omitted"] = omitted
         if result["status"] == "budget_or_provider_unavailable":
             result["stop_reason"] = reserve.stop_reason
     return {**result, "model_calls": reserve.calls}
