@@ -1737,6 +1737,34 @@ def test_queue_recheck_requires_evidence_of_a_temporary_failure(problem, expecte
     assert runtime.queue_cadence.can_recheck(report, calls, quota) is expected
 
 
+@pytest.mark.parametrize("problem", ["none", "wrong_id", "not_deferred", "other_task",
+                                      "duplicate", "pending", "no_audit_call", "other_phase"])
+def test_fallback_for_rejection_review_is_separate_from_primary_errors(problem):
+    report = _busy_report(57)
+    report.update(processing_errors=[{"raw_item_id": i, "error_type": "GeminiWorkerError",
+        "error_phase": "http_error_5xx"} for i in [6, 7]], lifecycle_fallback_ids=[1, 2],
+        deferred_audit_ids=[1])
+    audit = {"raw_item_id": 1, "status": "blocked", "lifecycle_state": "blocked"}
+    report["hosted_gpt_fallback"] = {"status": "processed", "materials": [audit]}
+    calls = [{"status": "failed", "provider": "gemini", "task": task,
+              "error_phase": "http_error_5xx"} for task in ["audit_rejection", "rank", "rank"]]
+    if problem == "wrong_id":
+        audit["raw_item_id"] = 2
+    elif problem == "not_deferred":
+        report["lifecycle_fallback_ids"] = [2]
+    elif problem == "other_task":
+        calls[0]["task"] = "rank"
+    elif problem == "duplicate":
+        calls.insert(0, calls[0])
+    elif problem == "pending":
+        audit["lifecycle_state"] = "waiting"
+    elif problem == "no_audit_call":
+        calls.pop(0)
+    elif problem == "other_phase":
+        calls[0]["error_phase"] = "http_error_429"
+    assert runtime.queue_cadence.can_recheck(report, calls, None) is (problem == "none")
+
+
 def test_two_gemini_5xx_only_allow_one_gated_comparison(tmp_path):
     report = _busy_report(47)
     report["processing_errors"] = [{"raw_item_id": i, "error_type": "GeminiWorkerError",

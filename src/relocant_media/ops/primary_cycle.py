@@ -554,6 +554,11 @@ def run_cycle(
                     if result.get("offer_fallback") is True and raw_id not in quota_fallback:
                         quota_fallback.append(raw_id)
                     continue
+                # Ошибку проверки отказа жизненный цикл может сам передать GPT.
+                # Это отдельный маршрут, не исключение в processing_errors.
+                if (result.get("status") == "waiting_fallback"
+                        and result.get("reason") == "rejection_audit_model_unavailable"):
+                    heartbeat.setdefault("deferred_audit_ids", []).append(raw_id)
                 (output / f"editorial-{raw_id}.json").write_text(
                     json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
                 if result.get("replaced_unavailable_raw_item_id") == raw_id:

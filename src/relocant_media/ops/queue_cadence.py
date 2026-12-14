@@ -45,6 +45,20 @@ def made_progress(report: dict[str, Any], calls: list[Any]) -> bool:
                     for call in calls if isinstance(call, dict)))
 
 
+def _closed_audit(report: dict[str, Any], materials: list[Any]) -> bool:
+    ids = report.get("deferred_audit_ids")
+    if not isinstance(ids, list) or len(ids) != 1 or type(ids[0]) is not int or ids[0] <= 0:
+        return False
+    for key in ("processed_raw_item_ids", "lifecycle_fallback_ids"):
+        rows = report.get(key)
+        if (not isinstance(rows, list) or not all(type(i) is int for i in rows)
+                or rows.count(ids[0]) != 1):
+            return False
+    matches = [row for row in materials if row.get("raw_item_id") == ids[0]]
+    return (len(matches) == 1 and type(matches[0]["raw_item_id"]) is int
+            and matches[0].get("lifecycle_state") == "blocked")
+
+
 def can_recheck(report: dict[str, Any], calls: list[Any],
                 quota: dict[str, Any] | None) -> bool:
     """Разрешает одну попытку сравнения других тем. Успех GPT не доказывает
@@ -80,6 +94,7 @@ def can_recheck(report: dict[str, Any], calls: list[Any],
             return False
         expected.append(error["error_phase"])
     failures: list[str] = []
+    audit_failure = False
     for call in calls:
         if not isinstance(call, dict):
             return False
@@ -89,12 +104,20 @@ def can_recheck(report: dict[str, Any], calls: list[Any],
                 or call.get("error_phase") not in ("http_error_429", "http_error_5xx")
                 or (call.get("task") == "batch_preselect") != (bool(phase) and not failures)):
             return False
-        failures.append(call["error_phase"])
+        if call.get("task") == "audit_rejection":
+            if (audit_failure or call["error_phase"] != "http_error_5xx"
+                    or hosted.get("status") != "processed" or not _closed_audit(report, materials)):
+                return False
+            audit_failure = True
+        else:
+            failures.append(call["error_phase"])
+    if audit_failure != bool(report.get("deferred_audit_ids")):
+        return False
     if not failures or failures != expected:
         return False
     if failures in (["http_error_5xx"], ["http_error_5xx"] * 2):
         return quota is None and not report.get("quota_deferred_count")
-    if failures != ["http_error_429"] or not quota:
+    if audit_failure or failures != ["http_error_429"] or not quota:
         return False
     # Длительность и координаты лимита уже проверены safe_quota. Не пробуем
     # снова при суточном лимите, неизвестном периоде или отсутствии срока.
