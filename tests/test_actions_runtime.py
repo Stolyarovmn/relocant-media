@@ -1810,6 +1810,46 @@ def test_verify_batch_error_separately_from_two_rank_outages():
     assert not runtime.queue_cadence.can_recheck(report, calls + calls[1:2], None)
 
 
+@pytest.mark.parametrize("count", [3, 4, 5])
+def test_recheck_after_confirmed_reserve_decisions(tmp_path, count):
+    # №22043. Успешное сравнение, сбои на трёх разных стадиях, все решения записаны.
+    report = _busy_report(84)
+    tasks = ["rank", "draft", "claims", "rank", "rank"][:count]
+    errors = [{"raw_item_id": i, "error_type": "GeminiWorkerError",
+               "scope": "gemini_5xx", "error_phase": "http_error_5xx"} for i in range(1, count+1)]
+    materials = [{"raw_item_id": i, "lifecycle_state": "blocked",
+                  "status": "skipped" if i == 1 else "human_review",
+                  "lifecycle_reason": "fallback_editorial_rejection" if i == 1
+                  else "separate_publication_approval_required"} for i in range(1, count+1)]
+    hosted = {"status": "processed", "model_calls": 12, "materials": materials}
+    report.update(processing_errors=errors, processed_raw_item_ids=list(range(count+1, 6)),
+                  batch_preselection={"status": "ranked", "submitted_count": 29},
+                  first_attempts={"started": 4}, hosted_gpt_fallback=hosted)
+    calls = [{"status": "completed", "provider": "gemini", "task": "batch_preselect"}]
+    calls.extend({"status": "failed", "provider": "gemini", "error_phase": "http_error_5xx",
+                  "task": task} for task in tasks)
+    calls.extend([{"provider": "openai", "status": "completed"}] * 12)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert not runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls,
+                                       quota=None)[0]
+    gate = runtime.queue_cadence.recheck_gate
+    for bad in (materials[:-1], materials + materials[:1],
+                [*materials[1:], {**materials[0], "raw_item_id": True}],
+                [*materials[1:], {**materials[0], "lifecycle_state": "waiting"}]):
+        assert gate({**report, "hosted_gpt_fallback": {**hosted, "materials": bad}},
+                    calls, None) == "reserve_unconfirmed"
+    assert gate(report, calls[:-1], None) == "reserve_unconfirmed"
+    assert gate({**report, "processed_raw_item_ids": [1]}, calls, None) == "reserve_unconfirmed"
+    assert gate({**report, "quota_deferred_count": 1}, calls, None) == "quota_conflict"
+    assert gate({**report, "processing_errors": errors[1:] + errors[1:2]},
+                calls, None) == "reserve_unconfirmed"
+    hosted["status"] = "budget_or_provider_unavailable"
+    assert gate(report, calls, None) == "reserve_status"
+
+
 def test_two_gemini_5xx_only_allow_one_gated_comparison(tmp_path):
     report = _busy_report(47)
     report["processing_errors"] = [{"raw_item_id": i, "error_type": "GeminiWorkerError",

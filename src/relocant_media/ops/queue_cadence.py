@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from relocant_media.ai.diagnostics import gemini_preselection_phase
+from relocant_media.ops.material_errors import resolved_by_reserve
 
 LARGE_QUEUE = 10
 MAX_EXTRA_PASSES = 3
@@ -57,6 +58,22 @@ def _closed_audit(report: dict[str, Any], materials: list[Any]) -> bool:
     matches = [row for row in materials if row.get("raw_item_id") == ids[0]]
     return (len(matches) == 1 and type(matches[0]["raw_item_id"]) is int
             and matches[0].get("lifecycle_state") == "blocked")
+
+
+def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any]) -> bool:
+    """При массовом сбое проверяем каждое решение резерва до разрешения пробы."""
+    processed = report.get("processed_raw_item_ids")
+    errors = report["processing_errors"]
+    if (not isinstance(processed, list) or len(processed) + len(errors) > 5
+            or any(type(i) is not int or i <= 0 for i in processed)
+            or any(error.get("scope") != "gemini_5xx" for error in errors)):
+        return False
+    failed = [error["raw_item_id"] for error in errors]
+    reserved = [row.get("raw_item_id") for row in hosted.get("materials", [])]
+    return (len(set(processed + failed)) == len(processed) + len(failed)
+            and all(type(i) is int and i > 0 for i in reserved)
+            and len(set(reserved)) == len(reserved)
+            and all(resolved_by_reserve(hosted, i, calls) for i in failed))
 
 
 def ranking_result(report: dict[str, Any]) -> str:
@@ -146,10 +163,12 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
         return "audit_mismatch"
     if not failures or failures != expected:
         return "failure_mismatch"
-    # Сравнение всей группы не занимает ни одну из двух попыток отдельных тем.
-    if len(errors) <= 2 and all(kind == "http_error_5xx" for kind in failures):
+    # Сравнение всей группы не занимает место отдельной темы.
+    if len(errors) <= 5 and all(kind == "http_error_5xx" for kind in failures):
         if quota is not None or report.get("quota_deferred_count"):
             return "quota_conflict"
+        if len(errors) > 2 and not _confirmed_batch(report, calls, hosted):
+            return "reserve_unconfirmed"
         return "eligible"
     if invalid_order or audit_failure or failures != ["http_error_429"] or not quota:
         return "failure_limit"
