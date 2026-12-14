@@ -56,6 +56,26 @@ def _can_defer_rejection_audit(session: Session, raw_id: int, now: datetime) -> 
         return False
 
 
+def _reserve_early_media(
+    protected: list[dict[str, Any]], pool: list[dict[str, Any]], *,
+    queue_only: bool, deadlines: dict[int, datetime], until: datetime,
+) -> dict[str, Any] | None:
+    covered = [row for row in protected if "early_media_order" in row]
+    options = sorted((row for row in pool if "early_media_order" in row),
+                     key=lambda row: row["early_media_order"])
+    if not covered:
+        return options[0] if options else None
+    # Ночью между полными проходами прошло 34–38 минут. Если ближайшую
+    # тему уже защитили, ещё четыре могут истечь до следующего сбора.
+    if (queue_only or len(covered) != 1 or covered[0].get("first_attempt_rescue") != "media"
+            or len(options) < 4):
+        return None
+    cutoff = until + NEXT_COLLECTION_WINDOW + timedelta(minutes=10)
+    if all(deadlines[row["raw_item_id"]] <= cutoff for row in [*covered, *options[:4]]):
+        return options[0]
+    return None
+
+
 def _missed_early_media(previous: dict[str, Any] | None) -> bool:
     attempts = previous.get("first_attempts") if previous else None
     if not isinstance(attempts, dict):
@@ -307,12 +327,14 @@ def run_cycle(
                     pool.remove(extra)
                 # Распределяем очередь до того, как вся группа станет срочной.
                 # Не переносим повторы ради этой позиции, оставляем место модели.
-                if (manifest.get("early_media_count", 0) >= 5
-                        and not any("early_media_order" in row for row in protected)
+                second_early = False
+                if (deadlines and manifest.get("early_media_count", 0) >= 5
                         and normal_limit - len(protected) >= 2):
-                    advance = min((row for row in pool if "early_media_order" in row),
-                                  key=lambda row: row["early_media_order"], default=None)
+                    advance = _reserve_early_media(
+                        protected, pool, queue_only=queue_only, deadlines=deadlines,
+                        until=aware_datetime(window["until"]))
                     if advance is not None:
+                        second_early = any("early_media_order" in row for row in protected)
                         advanced_media_id = advance["raw_item_id"]
                         protected.append(advance)
                         pool.remove(advance)
@@ -341,7 +363,9 @@ def run_cycle(
                     raise ValueError("preselection returned invalid candidate objects")
                 if manifest.get("early_media_count", 0) >= 5:
                     provider_failed = audit.get("status") == "fallback" and provider_handoff(audit)
-                    if has_early:
+                    if second_early:
+                        route = "second_reserved"
+                    elif has_early:
                         route = "reserved" if advanced_media_id is not None else "protected"
                     elif advanced_media_id is not None:
                         route = "after_miss" if audit.get("late_local_deferred") else "advanced"
