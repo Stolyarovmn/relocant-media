@@ -30,12 +30,21 @@ class ClaimsRecovery:
     grounded: bool = False
 
 
+@dataclass
+class RankRecovery:
+    """Один повтор первоначальной оценки новости, до исправлений ответа."""
+
+    failed_at: str
+    validated: bool = False
+
+
 class GeminiWorkerError(RuntimeError):
     phase = "unknown"
     invalid_response = False
     call_started_at: str | None = None
     transient_http = False
     claims_recovery: ClaimsRecovery | None = None
+    rank_recovery: RankRecovery | None = None
     quota: dict[str, Any] = {}
 
 

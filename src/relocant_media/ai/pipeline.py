@@ -241,6 +241,15 @@ class EditorialPipeline:
         retried_rank = False
         try:
             ranking = rank()
+        except GeminiWorkerError as error:
+            rank_recovery = error.rank_recovery
+            if rank_recovery is None or reader_report or evergreen:
+                raise
+            # Один и тот же документ. Повтор занимает место коррекции формата.
+            time.sleep(1)
+            retried_rank = True
+            ranking = rank()
+            rank_recovery.validated = True
         except StructuredOutputError as error:
             if error.stage != "rank":
                 raise

@@ -734,7 +734,8 @@ async def test_live_check_works_inside_a_running_event_loop(monkeypatch):
 
 
 @pytest.mark.parametrize("second", ["ranked", "failed", "invalid", "quota"])
-def test_queue_comparison_retry_before_any_claim(seeded, tmp_path, monkeypatch, second):
+@pytest.mark.parametrize("minutes", [240, 23])
+def test_queue_comparison_retry_before_any_claim(seeded, tmp_path, monkeypatch, second, minutes):
     from pathlib import Path
 
     from relocant_media.ai.gemini_process import GeminiWorkerError
@@ -787,7 +788,8 @@ def test_queue_comparison_retry_before_any_claim(seeded, tmp_path, monkeypatch, 
 
     def run(*args, **kwargs):
         kwargs["lifecycle_due"] = lambda: ([], set())
-        kwargs["first_attempt_deadlines"] = lambda: {i: now + timedelta(hours=4) for i in ids}
+        deadline = now + timedelta(minutes=minutes)
+        kwargs["first_attempt_deadlines"] = lambda: dict.fromkeys(ids, deadline)
         kwargs["process"] = lambda i: claims.append(i) or {"raw_item_id": i, "status": "skipped"}
         return original(*args, **kwargs)
 
@@ -808,7 +810,8 @@ def test_queue_comparison_retry_before_any_claim(seeded, tmp_path, monkeypatch, 
     assert all(c["model"] == "fake-model" and c["task"] == "batch_preselect" for c in calls)
     assert calls[-1]["status"] == ("completed" if second in ("ranked", "invalid") else "failed")
     assert bool(report.get("queue_recovery_paused")) is (second != "ranked")
-    assert len(set(claims)) == len(claims) == (8 if second == "ranked" else 0)
+    limit = 10 if minutes == 23 else 8
+    assert len(set(claims)) == len(claims) == (limit if second == "ranked" else 0)
     diagnostics = {}
     pending, reason = _schedule_queue({"queue_series": {"kind": "recheck"}}, output,
                                       queue_only=True, calls=calls, quota=None,
