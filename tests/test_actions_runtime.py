@@ -1645,6 +1645,46 @@ def _queue_worker(monkeypatch, report, calls):
     return commands
 
 
+@pytest.mark.parametrize(("remaining", "excluded", "started", "series"), [
+    (97, True, 5, True), (11, False, 1, True), (10, True, 1, True),
+    (10, False, 5, False), (9, True, 5, False), (97, True, 0, False),
+])
+def test_full_pass_with_proven_recovery_can_start_but_not_extend_a_series(
+        tmp_path, remaining, excluded, started, series):
+    report, calls = _recovered_http_report()
+    report.update(remaining_eligible_count=remaining, first_attempts={"started": started})
+    report["processing_errors"][0]["excluded_from_queue"] = excluded
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    full = datetime.now(UTC)
+    ready = {"last_editorial_at": full.isoformat()}
+    pending, reason = runtime._schedule_queue(ready, tmp_path, queue_only=False,
+                                              calls=calls, quota=None)
+    assert pending
+    assert reason == ("queue_pressure_after_recovery" if series else "recovered_gemini_5xx")
+    assert ("queue_series" in ready) is series
+    if series:
+        assert ready["queue_series"]["kind"] == "backlog"
+        ready.update(queue_pass_pending=True,
+                     last_intake_ok_at=(full + timedelta(minutes=2)).isoformat())
+        assert runtime.queue_pass_due(ready, full + timedelta(minutes=4))
+        report["queue_only"] = True
+        (tmp_path / "server-report.json").write_text(json.dumps(report))
+        assert not runtime._schedule_queue(ready, tmp_path, queue_only=True,
+                                           calls=calls, quota=None)[0]
+        assert "queue_series" not in ready
+
+
+@pytest.mark.parametrize("flag", ["scope_limited", "submissions_only"])
+def test_recovery_in_scoped_report_never_starts_a_series(tmp_path, flag):
+    report, calls = _recovered_http_report()
+    report.update(first_attempts={"started": 2})
+    report[flag] = True
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls, quota=None)
+    assert "queue_series" not in ready
+
+
 def test_large_queue_alternates_with_intake_and_preserves_full_clock(
         context, tmp_path, monkeypatch):
     store, _ = context

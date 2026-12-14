@@ -1189,11 +1189,18 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         gate = queue_cadence.recheck_gate(report, calls, quota)
         if diagnostics is not None:
             diagnostics["recheck_gate"] = gate
+    # Подтверждённое восстановление даёт право начать серию на других темах.
+    # При новом сбое в любом дополнительном проходе серия останавливается.
+    recovered = (not queue_only and reason == "recovered_gemini_5xx"
+                 and not report.get("scope_limited") and not report.get("submissions_only"))
+    available = queue_cadence.available_events(report) or 0
+    if recovered and report["processing_errors"][0].get("excluded_from_queue") is not True:
+        available -= 1
     if gate == "eligible":
         kind = "recheck"
-    elif (pending and reason == "backlog" and queue_cadence.made_progress(report, calls)
-          and (queue_only or (queue_cadence.available_events(report) or 0)
-               >= queue_cadence.LARGE_QUEUE)):
+    elif (pending and (reason == "backlog" or recovered)
+          and queue_cadence.made_progress(report, calls)
+          and (queue_only or available >= queue_cadence.LARGE_QUEUE)):
         kind = "backlog"
     elif queue_only:
         return False, "queue_pass_complete" if pending else reason
@@ -1202,6 +1209,8 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     full = ready["last_editorial_at"]
     ready["queue_series"] = {"kind": kind, "full": full, "done": done,
                              "last": ready["finished_at"] if queue_only else full}
+    if recovered:
+        return True, "queue_pressure_after_recovery"
     return True, "gemini_recheck" if kind == "recheck" else "queue_pressure"
 
 
