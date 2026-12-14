@@ -1570,12 +1570,13 @@ def test_fresh_queue_has_own_capacity_and_waits_for_confirmed_comparison(
     assert full["processed_raw_item_ids"][:2] == retries
 
 
-@pytest.mark.parametrize("check,status,limit,expected", [
-    (True, "ranked", 8, 7), (False, "ranked", 10, 9),
-    (True, "fallback", 8, 0), (True, "not_needed", 8, 0),
+@pytest.mark.parametrize("check,status,limit,extend,expected", [
+    (True, "ranked", 8, False, 7), (False, "ranked", 10, False, 9),
+    (True, "ranked", 8, True, 9),
+    (True, "fallback", 8, True, 0), (True, "not_needed", 8, True, 0),
 ])
 def test_extended_recovery_protects_nearest_media_but_requires_real_comparison(
-        queue, tmp_path, check, status, limit, expected):
+        queue, tmp_path, check, status, limit, extend, expected):
     engine, process = queue
     with Session(engine) as session:
         other = list(session.scalars(select(RawItem.id)))
@@ -1594,17 +1595,20 @@ def test_extended_recovery_protects_nearest_media_but_requires_real_comparison(
 
     def choose(pool, n):
         assert n == 1 and len(pool) > n
-        return [next(i for i in pool if i["raw_item_id"] in other)], {"status": status}
+        choice = next(i for i in pool if i["raw_item_id"] in other)
+        return [choice], {"status": status, "deferred_ids": [
+            i["raw_item_id"] for i in pool if i is not choice]}
 
     result = run_cycle(engine, city="belgrade", output=tmp_path / "recovery", now=NOW,
         ingest=lambda: {**ingest_ok(), "queue_only": True, "queue_first": True,
                         "queue_check": check},
         process=process, limit=limit, newest_first=True, close_window=False,
+        extend_media=extend,
         lifecycle_due=lambda: ([], set()), first_attempt_deadlines=lambda: deadlines,
         preselect=choose, freshness_timezone="Europe/Belgrade")
     assert result["status"] == "PRIMARY_PARTIAL", result
     chosen = result["processed_raw_item_ids"]
-    assert len(chosen) == (limit if expected else 0)
+    assert len(chosen) == (expected + 1 if expected else 0)
     assert set(chosen).intersection(urgent) == set(urgent[:expected])
     assert bool(result.get("queue_recovery_paused")) is (expected == 0)
 

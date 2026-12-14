@@ -144,6 +144,31 @@ def recovered_response(error: dict[str, Any], calls: object) -> bool:
     return recovered
 
 
+def recovered_rank_index(report: dict[str, Any], calls: list[Any]) -> int | None:
+    """Пара запросов первой оценки. Сверяем только первый сбой всего прохода."""
+    stamp = report.get("recovered_rank_at")
+    if (not isinstance(stamp, str) or not stamp or "recovered_claims_at" in report
+            or report.get("submissions_only") or not 2 <= len(calls) < 200
+            or not all(isinstance(row, dict) for row in calls)
+            or sum(row.get("occurred_at") == stamp for row in calls) != 1):
+        return None
+    for index, failed in enumerate(calls[:-1]):
+        if failed.get("status") == "completed" and not failed.get("error_phase"):
+            continue
+        retry = calls[index + 1]
+        if (failed.get("status") == "failed" and failed.get("occurred_at") == stamp
+                and failed.get("task") == "rank" and failed.get("error_phase") == "http_error_5xx"
+                and failed.get("provider") == retry.get("provider") == "gemini"
+                and not failed.get("quota") and not retry.get("quota")
+                and isinstance(failed.get("model"), str) and failed["model"]
+                and retry.get("model") == failed["model"]
+                and retry.get("status") == "completed" and not retry.get("error_phase")
+                and _later_same_task(failed, retry) and failed["duration_seconds"] <= 10):
+            return index
+        break
+    return None
+
+
 def recovered_claims(report: dict[str, Any], calls: object) -> bool:
     """Повтор самой операции завершён внутри первичного разбора той же карточки."""
     stamp = report.get("recovered_claims_at")

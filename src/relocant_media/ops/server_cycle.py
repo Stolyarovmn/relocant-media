@@ -27,6 +27,7 @@ from relocant_media.ai.gemini_process import (
     ClaimsRecovery,
     GeminiWorkerError,
     IsolatedGeminiProvider,
+    RankRecovery,
 )
 from relocant_media.ai.model_roles import RoleRoutedProvider, cache_model_id, role_models
 from relocant_media.ai.models import (
@@ -247,13 +248,15 @@ class ServerAI:
     """Keep server roles Russian and bind relevance decisions to the actual date."""
     def __init__(self, provider: StructuredAIProvider, *, audit_path: Path | None = None,
                  provider_name: str = "unknown", model_id: str | None = None,
-                 allow_claims_recovery: bool = False):
+                 allow_claims_recovery: bool = False, allow_rank_recovery: bool = False):
         self.provider = provider
         self.audit_path = audit_path
         self.provider_name = provider_name
         self.model_id = model_id
         self._allow_claims_recovery = allow_claims_recovery
         self.claims_recovery: ClaimsRecovery | None = None
+        self._allow_rank_recovery = allow_rank_recovery
+        self.rank_recovery: RankRecovery | None = None
 
     def generate_json(self, *, task: str, system_instruction: str, prompt: str,
                       response_schema: dict[str, Any]) -> str:
@@ -306,17 +309,24 @@ class ServerAI:
         except Exception as error:
             record.update(status="failed", error_type=type(error).__name__)
             # Только первый сбой модели за проход. SDK каждый запрос делает один раз.
-            allow_recovery = self._allow_claims_recovery
+            allow_recovery = ((self._allow_claims_recovery and task == "claims")
+                              or (self._allow_rank_recovery and task == "rank"))
             self._allow_claims_recovery = False
+            self._allow_rank_recovery = False
             if type(error) is GeminiWorkerError and (
                     error.invalid_response or error.phase == "http_error_5xx"):
                 error.call_started_at = record["occurred_at"]
-                if (allow_recovery and task == "claims" and self.provider_name == "gemini"
+                if (allow_recovery and self.provider_name == "gemini"
                         and self.audit_path is not None and record["model"]
-                        and error.phase == "http_error_5xx" and error.transient_http
-                        and not error.quota and time.monotonic() - started < 10):
-                    self.claims_recovery = ClaimsRecovery(record["occurred_at"])
-                    error.claims_recovery = self.claims_recovery
+                        and error.phase == "http_error_5xx" and error.transient_http is True
+                        and not error.invalid_response and not error.quota
+                        and time.monotonic() - started < 10):
+                    if task == "rank":
+                        self.rank_recovery = RankRecovery(record["occurred_at"])
+                        error.rank_recovery = self.rank_recovery
+                    else:
+                        self.claims_recovery = ClaimsRecovery(record["occurred_at"])
+                        error.claims_recovery = self.claims_recovery
             phase = getattr(error, "phase", None)
             if phase in AI_PHASES:
                 record["error_phase"] = phase
@@ -2145,6 +2155,7 @@ def main() -> None:
         primary_ai = ServerAI(
             routed, audit_path=args.output / "ai-calls.jsonl", provider_name="gemini",
             model_id=models["default"], allow_claims_recovery=not args.submissions_only,
+            allow_rank_recovery=not args.submissions_only,
         )
         provider = PublicPreparationCache(
             primary_ai,
@@ -2254,7 +2265,7 @@ def main() -> None:
             outside_headline_phrases=locality_hints.outside_headline_phrases,
             limit=primary_limit(submissions=args.submissions_only, first_only=args.queue_first,
                                 probe=args.queue_check),
-            extend_media=not (args.submissions_only or args.queue_first or args.queue_check),
+            extend_media=not args.submissions_only and (not args.queue_first or args.queue_check),
             close_window=not args.queue_only,
             preselect=None if args.submissions_only else preselect,
             locality_aliases=profile.geography.city_aliases,
@@ -2280,6 +2291,8 @@ def main() -> None:
         if (primary_ai.claims_recovery is not None and primary_ai.claims_recovery.grounded
                 and result.get("processing_errors") == []):
             result["recovered_claims_at"] = primary_ai.claims_recovery.failed_at
+        if primary_ai.rank_recovery is not None and primary_ai.rank_recovery.validated:
+            result["recovered_rank_at"] = primary_ai.rank_recovery.failed_at
         result["submissions_only"] = args.submissions_only
         if not feedback_status:
             send_feedback()

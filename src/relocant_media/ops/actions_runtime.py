@@ -64,6 +64,7 @@ from relocant_media.ops.material_errors import (
     isolated_material_error,
     local_validation_failure,
     recovered_claims,
+    recovered_rank_index,
     recovered_response,
     resolved_by_reserve,
 )
@@ -1185,7 +1186,10 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
                     diagnostics: dict[str, Any] | None = None) -> tuple[bool, str]:
     previous = ready.pop("queue_series", {})
     report = _queue_report(directory)
+    recovered = recovered_rank_index(report, calls)
     if diagnostics is not None:
+        if recovered is not None:
+            diagnostics["rank_recovered"] = True
         diagnostics["ranking"] = queue_cadence.ranking_result(report)
         batch = report.get("batch_preselection")
         count = batch.get("submitted_count") if isinstance(batch, dict) else None
@@ -1207,7 +1211,22 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
             return False, "queue_limit"
     if queue_only and report.get("queue_only") is not True:
         return False, "invalid_report"
-    pending, reason = _queue_eligibility(report, calls=calls, series=queue_only)
+    # Только для решения о расписании. В исходном журнале остаются оба запроса.
+    # Остальные ошибки по-прежнему требуют отдельного подтверждения.
+    if "recovered_rank_at" in report and recovered is None:
+        return False, "model_or_observation_failure"
+    original = calls
+    if recovered is not None:
+        calls = [*calls[:recovered], *calls[recovered + 1:]]
+    rank_only = recovered is not None and not _failed_calls(calls)
+    pending, reason = _queue_eligibility(
+        report, calls=calls if rank_only else original, series=queue_only)
+    if rank_only:
+        if (not pending or reason != "backlog" or not report.get("processed_raw_item_ids")
+                or not queue_cadence.made_progress(report, calls)
+                or report.get("scope_limited") and not queue_only):
+            return False, "model_or_observation_failure"
+        reason = "recovered_rank_5xx"
     if quota is not None:
         pending, reason = False, "model_or_observation_failure"
     gate = None
@@ -1220,11 +1239,12 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     used = queue_only and previous.get("isolated", False) is not False
     isolated = (pending and not used and not report.get("submissions_only")
                 and (queue_only or not report.get("scope_limited"))
-                and (reason == "recovered_gemini_5xx"
+                and (reason in ("recovered_gemini_5xx", "recovered_rank_5xx")
                      or (reason == "isolated_format_error"
                          and queue_cadence.isolated_format(report))))
     available = queue_cadence.available_events(report) or 0
-    if isolated and report["processing_errors"][0].get("excluded_from_queue") is not True:
+    if (isolated and reason != "recovered_rank_5xx"
+            and report["processing_errors"][0].get("excluded_from_queue") is not True):
         available -= 1
     if gate == "eligible":
         kind = "recheck"
@@ -1243,8 +1263,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
                              "last": ready["finished_at"] if queue_only else full,
                              "isolated": used or isolated}
     if isolated:
-        return True, ("queue_pressure_after_recovery" if reason == "recovered_gemini_5xx"
-                      else "queue_pressure_after_format_error")
+        if reason == "isolated_format_error":
+            return True, "queue_pressure_after_format_error"
+        return True, "queue_pressure_after_recovery"
     return True, "gemini_recheck" if kind == "recheck" else "queue_pressure"
 
 

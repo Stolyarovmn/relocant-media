@@ -585,7 +585,7 @@ def run_cycle(
                 manifest["candidates"].sort(key=lambda item: item["raw_item_id"] not in early_ids)
             extra_ids: set[int] = set()
             extra_early: set[int] = set()
-            if (extend_media and limit == MIXED_PASS and not queue_first
+            if (extend_media and limit == MIXED_PASS and (not queue_first or queue_check)
                     and preselect is not None and prioritize_expiring and deadlines
                     and len(manifest["candidates"]) == limit):
                 batch = manifest["batch_preselection"]
