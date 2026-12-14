@@ -554,6 +554,72 @@ def test_queue_pass_with_longer_local_deadlines_gets_one_early_media_attempt(
         assert seen[2] == rows[0]
 
 
+@pytest.mark.parametrize("minutes,retries,local,quota,second", [
+    ([33] * 11, 1, False, False, True),
+    ([32, 34, 36, 38, 40], 2, False, False, True),
+    ([32, 34, 36, 38, 41], 1, False, False, False),
+    ([32] * 4, 1, False, False, False),
+    ([33] * 8, 2, True, False, False),
+    ([33] * 8, 1, True, False, True),
+    ([33] * 8, 2, False, True, True),
+])
+def test_second_early_media_when_group_may_expire_before_next_collection(
+    queue, tmp_path, minutes, retries, local, quota, second,
+):
+    engine, _ = queue
+    with Session(engine) as session:
+        due = list(session.scalars(select(RawItem.id).order_by(RawItem.id).limit(retries)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        ids = []
+        for i, left in enumerate(minutes + [355] * 35):
+            stamp = NOW - timedelta(minutes=360 - left)
+            suffix = " u Beogradu" if local and i == len(minutes) else ""
+            row = RawItem(source_id=media.id, external_id=f"group-{i}",
+                          title=f"Rezultat {i}" + suffix, body=f"Podaci za temu {i}",
+                          url=f"https://nova.rs/group/{i}/", ingested_at=stamp,
+                          published_at=stamp, published_at_precision="instant")
+            session.add(row)
+            session.flush()
+            lifecycle_state(session, row.id, now=stamp)
+            ids.append(row.id)
+        session.commit()
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=NOW)
+    seen = []
+
+    def process(key):
+        seen.append(key)
+        if quota and len(seen) > 1:
+            return {"status": "quota_deferred"}
+        if key in due:
+            return {"status": "skipped"}
+        return runtime.process(key, lambda _: {"status": "skipped"})
+
+    def select_recent(pool, slots):
+        assert slots >= 1
+        return pool[:slots], {}
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "group", now=NOW,
+        ingest=ingest_ok, process=process, newest_first=True, lifecycle_due=lambda: (due, set()),
+        locality_aliases=("Beograd",), preselect=select_recent,
+        first_attempt_deadlines=lambda: runtime.reconcile().first_attempt_deadlines,
+        freshness_timezone="Europe/Belgrade")
+    assert len(set(seen)) == len(seen) == 5 and set(due) <= set(seen)
+    assert not result.get("rejection_audit_deferred")
+    if local:
+        assert seen[0] == ids[len(minutes)]
+    expected = ids[:1 + int(second)]
+    assert seen[int(local):int(local) + len(expected)] == expected
+    attempts = result["first_attempts"]
+    assert attempts["media_early_started"] == (1 if quota else len(expected))
+    assert attempts["media_advanced_started"] == int(second and not quota)
+    assert attempts.get("media_advanced_seconds") == (
+        minutes[1] * 60 if second and not quota else None)
+    assert attempts["media_30m_started"] == 0
+    if len(minutes) >= 5:
+        assert attempts["media_early_route"] == ("second_reserved" if second else "protected")
+
+
 @pytest.mark.parametrize("provider_fails", [False, True])
 @pytest.mark.parametrize("mode", ["ordinary", "quota", "late_local", "utility"])
 def test_two_passes_spread_early_media_behind_two_local_and_two_retries(
