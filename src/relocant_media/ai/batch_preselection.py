@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,6 +20,9 @@ from relocant_media.domain.freshness import (
 
 MAX_CANDIDATES = 30
 POLICY_VERSION = "batch-preselection-v11"
+# В проходах с 429 после сбора и поиска кандидатов до конца обработчика
+# оставалось 28–55 секунд работы. Запас касается только замены, не допуска GPT.
+MEDIA_PRESSURE_MIN_REMAINING = RESERVE_MIN_REMAINING + timedelta(minutes=1)
 _LOCAL_PROGRAM_TYPES = frozenset({
     "official_venue_events", "official_events", "official_sports_news",
 })
@@ -273,11 +276,11 @@ def preselect_candidates(
                   and by_id[i]["media_pressure_order"] >= 0
                   and (provider_failed or by_id[i].get("queue_deadline_30m") is True
                        or by_id[i].get("after_gemini_failure") is True)]
-        # Замер на входе в сравнение уже учитывает сбор. Если для резерва
-        # заведомо поздно, не вытесняем другую тему. Выбор самой модели сохраняем.
+        # Замер на входе в сравнение уже учитывает сбор. Оставляем время на
+        # предыдущие ответы, иначе можно вытеснить тему без пользы для срочной.
         viable = [i for i in urgent
                   if (deadline := _aware(by_id[i].get("media_pressure_deadline"))) is not None
-                  and deadline >= now + RESERVE_MIN_REMAINING]
+                  and deadline >= now + MEDIA_PRESSURE_MIN_REMAINING]
         if viable and not set(urgent).intersection(ordered_ids[:limit]):
             later = next((idx for idx in reversed(range(limit))
                           if by_id[ordered_ids[idx]].get("long_window_media") is True), None)

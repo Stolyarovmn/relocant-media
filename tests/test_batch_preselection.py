@@ -130,7 +130,9 @@ def test_media_pressure_keeps_priority_and_changes_only_one_late_choice(failure)
     assert "long_window_media" not in provider.calls[0]["prompt"]
 
 
-@pytest.mark.parametrize("left,replace", [(299, False), (300, True), (301, True)])
+@pytest.mark.parametrize("left,replace", [
+    (299, False), (300, False), (306, False), (359, False), (360, True), (361, True),
+])
 def test_media_pressure_accounts_for_time_spent_collecting(left, replace):
     rows = candidates(2)
     rows[0].update(media_pressure_order=0, queue_deadline_30m=True,
