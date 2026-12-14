@@ -116,6 +116,7 @@ def test_media_pressure_keeps_priority_and_changes_only_one_late_choice(failure)
     for i, row in enumerate(rows):
         if i in (2, 3):
             row.update(media_pressure_order=i, queue_deadline_30m=True)
+            row["media_pressure_deadline"] = (NOW + timedelta(minutes=12)).isoformat()
         else:
             row["long_window_media"] = True
     provider = Provider(error=RuntimeError("Нет ответа") if failure else None)
@@ -129,9 +130,24 @@ def test_media_pressure_keeps_priority_and_changes_only_one_late_choice(failure)
     assert "long_window_media" not in provider.calls[0]["prompt"]
 
 
+@pytest.mark.parametrize("left,replace", [(299, False), (300, True), (301, True)])
+def test_media_pressure_accounts_for_time_spent_collecting(left, replace):
+    rows = candidates(2)
+    rows[0].update(media_pressure_order=0, queue_deadline_30m=True,
+                   media_pressure_deadline=(NOW + timedelta(seconds=left)).isoformat())
+    rows[1]["long_window_media"] = True
+    chosen, audit = choose(rows, Provider(), limit=1)
+    assert chosen == [rows[0 if replace else 1]]
+    assert ("pressure_media_id" in audit) is replace
+    # Собственный выбор модели допустим и на последней минуте.
+    chosen, audit = choose(rows[::-1], Provider(), limit=1)
+    assert chosen == rows[:1] and "pressure_media_id" not in audit
+
+
 def test_media_pressure_preserves_local_official_and_invalid_response():
     rows = candidates(4)
     rows[0].update(media_pressure_order=0, queue_deadline_30m=True)
+    rows[0]["media_pressure_deadline"] = (NOW + timedelta(minutes=12)).isoformat()
     rows[1]["source"].update(ownership="official", type="official_sports_news")
     rows[2]["later_local_media"] = True
     rows[3]["local_road_closure"] = True

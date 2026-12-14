@@ -392,6 +392,7 @@ def select_candidates(
             candidates[-1]["queue_deadline_30m"] = True
         if item.id in pressure_order:
             candidates[-1]["media_pressure_order"] = pressure_order[item.id]
+            candidates[-1]["media_pressure_deadline"] = media_deadlines[item.id].isoformat()
         if item.id in early_order:
             candidates[-1]["early_media_order"] = early_order[item.id]
         if ((early_ids or pressure_order) and item.id in ordinary_media

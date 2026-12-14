@@ -12,7 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from relocant_media.ai.provider import StructuredAIProvider
 from relocant_media.domain.audience import local_reader_interest, local_utility_notice
 from relocant_media.domain.city_profile import CityEditorialProfile
-from relocant_media.domain.freshness import evidence_freshness, resolved_disruption
+from relocant_media.domain.freshness import (
+    RESERVE_MIN_REMAINING,
+    evidence_freshness,
+    resolved_disruption,
+)
 
 MAX_CANDIDATES = 30
 POLICY_VERSION = "batch-preselection-v11"
@@ -269,12 +273,17 @@ def preselect_candidates(
                   and by_id[i]["media_pressure_order"] >= 0
                   and (provider_failed or by_id[i].get("queue_deadline_30m") is True
                        or by_id[i].get("after_gemini_failure") is True)]
-        if urgent and not set(urgent).intersection(ordered_ids[:limit]):
+        # Замер на входе в сравнение уже учитывает сбор. Если для резерва
+        # заведомо поздно, не вытесняем другую тему. Выбор самой модели сохраняем.
+        viable = [i for i in urgent
+                  if (deadline := _aware(by_id[i].get("media_pressure_deadline"))) is not None
+                  and deadline >= now + RESERVE_MIN_REMAINING]
+        if viable and not set(urgent).intersection(ordered_ids[:limit]):
             later = next((idx for idx in reversed(range(limit))
                           if by_id[ordered_ids[idx]].get("long_window_media") is True), None)
             if later is not None:
-                choice = (min(urgent, key=lambda i: by_id[i]["media_pressure_order"])
-                          if provider_failed else urgent[0])
+                choice = (min(viable, key=lambda i: by_id[i]["media_pressure_order"])
+                          if provider_failed else viable[0])
                 ordered_ids.remove(choice)
                 displaced = ordered_ids[later]
                 ordered_ids[later] = choice

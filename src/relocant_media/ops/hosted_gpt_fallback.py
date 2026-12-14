@@ -1,7 +1,7 @@
 """Подхват открытого резерва в том же каноническом цикле Actions."""
 
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.engine import Engine
@@ -13,6 +13,7 @@ from relocant_media.ai.openai_responses import (
     OpenAIReserveError,
 )
 from relocant_media.ai.provider import StructuredOutputError
+from relocant_media.domain.freshness import RESERVE_MIN_REMAINING as MIN_REMAINING
 from relocant_media.ops.gpt_export_receipt import require_public_documents
 from relocant_media.ops.gpt_fallback_worker import (
     FallbackClaimError,
@@ -34,8 +35,6 @@ from relocant_media.services.material_lifecycle import (
     response_deadline,
 )
 from relocant_media.storage.locks import lock_editorial_city
-
-MIN_REMAINING = timedelta(minutes=5)
 
 
 def _utc_now() -> datetime:
