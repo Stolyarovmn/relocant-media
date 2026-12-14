@@ -18,6 +18,7 @@ from relocant_media.domain.dedup import EventCandidate, cluster_events, event_ke
 from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE, evidence_freshness
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.domain.queue_locality import queue_scope_matcher
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 from relocant_media.services.editorial import (
     ReviewedEventInputs,
     _reviewed_event_candidates,
@@ -298,7 +299,10 @@ def select_candidates(
         # Даже одна–три оставшиеся темы СМИ могут истечь до следующего сбора.
         # Сохраняем приоритет местных событий и не дублируем первое место.
         imminent = [key for stamp, key in near_deadline[1:] if stamp <= before_collection]
-        pressure_ids = list(dict.fromkeys([*pressure_ids, *imminent]))[:3]
+        # Сам разбор ограничит число мест после защищённых источников и
+        # повторов. В десятке оставляем одну позицию под обычный выбор,
+        # ещё одна уже отведена первому кандидату с близким сроком.
+        pressure_ids = list(dict.fromkeys([*pressure_ids, *imminent]))[:MAX_PRIMARY_ITEMS - 2]
     # Обычная позиция модели тоже должна видеть темы, которые не доживут
     # до следующего сбора. Меняем только хвост общей ленты СМИ, максимум треть окна.
     imminent_media = [key for stamp, key in media_due if stamp <= before_collection]

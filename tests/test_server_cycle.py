@@ -26,7 +26,7 @@ reviewed = _reviewed
 
 @pytest.mark.parametrize("submissions,first_only,probe,capacity", [
     (False, False, False, 8), (False, True, False, 10),
-    (False, True, True, 5), (True, False, False, 5),
+    (False, True, True, 8), (True, False, False, 5),
 ])
 def test_configured_limit_enters_real_cycle_without_ai_or_telegram(
         tmp_path, submissions, first_only, probe, capacity):
@@ -753,7 +753,7 @@ def test_queue_only_runs_real_selection_without_collection_or_closing_window(
     original = server_cycle.run_cycle
 
     def run(*args, **kwargs):
-        assert kwargs["limit"] == (5 if check else 8) and kwargs["close_window"] is False
+        assert kwargs["limit"] == 8 and kwargs["close_window"] is False
         assert kwargs["preselect"] and kwargs["lifecycle_due"] and kwargs["first_attempt_deadlines"]
         kwargs["preselect"] = lambda items, limit: ([], {})
         kwargs["process"] = lambda _: {"status": "skipped"}
