@@ -517,11 +517,31 @@ def test_media_pressure_uses_only_confirmed_recent_gemini_failures():
     assert not _recent_gemini_failure({"window": {"until": "invalid"}}, NOW)
 
 
+@pytest.mark.parametrize("phase,quota,expected", [
+    (None, 5, True), (None, 0, False), (None, True, False), (None, 6, False),
+    ("http_error_429", 0, True), ("http_error_5xx", 0, True), ("http_error_4xx", 2, False),
+])
+def test_gemini_preselection_failure_with_no_material_error(phase, quota, expected):
+    previous = {"window": {"until": (NOW - timedelta(minutes=37)).isoformat()},
+                "processing_errors": [], "quota_deferred_count": quota,
+                "batch_preselection": {"status": "fallback", "error_stage": "provider",
+                                       "error_type": "GeminiWorkerError"}}
+    if phase is not None:
+        previous["batch_preselection"]["error_phase"] = phase
+    assert _recent_gemini_failure(previous, NOW) is expected
+    assert not _recent_gemini_failure(previous, NOW + timedelta(minutes=24))
+    for override in ({"status": "ranked"}, {"error_stage": "response"},
+                     {"error_type": "RuntimeError"}):
+        assert not _recent_gemini_failure(
+            {**previous, "batch_preselection": previous["batch_preselection"] | override}, NOW)
+
+
 @pytest.mark.parametrize("minutes,previous,failed,quota,expected", [
     ([6, 8, 10, 12, 13, 52], None, False, True, True),
     ([6, 8, 10, 12, 13, 52], None, True, False, True),
     ([10, 44, 46, 48, 50, 55, 58], "http_error_429", False, False, True),
     ([10, 44, 46, 48, 50, 55, 58], "http_error_5xx", False, True, True),
+    ([10, 44, 46, 48, 50, 55, 58], "preselection_21930", False, False, True),
     ([10, 44, 46, 48, 50, 55, 58], None, True, False, True),
     ([10, 44, 46, 48, 50, 55, 58], None, False, False, False),
     ([10, 44, 46, 48, 50, 55, 58], "other", False, False, False),
@@ -538,6 +558,11 @@ def test_media_pressure_before_retries_with_two_retry_slots(
             earlier.details = {**earlier.details, "processing_errors": [
                 {"error_type": "GeminiWorkerError", "error_phase": previous},
             ]}
+            if previous == "preselection_21930":
+                earlier.details = {**earlier.details, "processing_errors": [],
+                    "quota_deferred_count": 5, "batch_preselection": {
+                        "status": "fallback", "error_stage": "provider",
+                        "error_type": "GeminiWorkerError"}}
         due = list(session.scalars(select(RawItem.id).order_by(RawItem.id).limit(2)))
         media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
         sync_source(session, "belgrade", media)
@@ -579,6 +604,8 @@ def test_media_pressure_before_retries_with_two_retry_slots(
             pool, Recent(), profile=load_city_profile("belgrade"), limit=n, now=NOW))
     assert len(set(seen)) == len(seen) == 5 and set(due) <= set(seen)
     attempts = result["first_attempts"]
+    if previous == "preselection_21930":
+        assert result["recent_gemini_failure"] is True
     if not expected:
         assert "media_pressure_seconds" not in attempts
         assert seen[-1] in ids[len(minutes):]

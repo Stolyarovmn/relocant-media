@@ -367,11 +367,14 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
                  "scope": "material_format", "review_format": {"stage": "independent_facts",
                  "code": "missing", "path": "PRIVATE", "input": "PRIVATE"}},
             ], "quota_deferred_count": 3, "quota_fallback_count": 2,
+            "recent_gemini_failure": True,
             "queue_selection": {"fresh": 3, "retries_and_audits": 2,
                                 "reassessments": True, "PRIVATE": 10},
             "remaining_due_count": 11, "remaining_gpt_event_count": 2,
             "remaining_eligible_count": 34, "remaining_local_deadline_count": 2,
             "batch_preselection": {"local_first_attempt_id": 7, "first_attempt_rescue_id": 91342,
+                                   "status": "fallback", "error_type": "GeminiWorkerError",
+                                   "error_stage": "provider", "error_phase": "http_error_429",
                                    "media_30m_submitted": 6,
                                    "first_attempt_rescue_scope": "city_source"},
             "first_attempts": {"selected": 3, "started": 2, "urgent_local": 4,
@@ -403,6 +406,8 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
         ))
     report = observe_cycle(snapshot, start)
     assert report["quota_deferred_count"] == 3 and report["quota_fallback_count"] == 2
+    assert report["preselection_phase"] == "http_error_429"
+    assert report["recent_gemini_failure"] is True
     assert "quota_fallback_ids" not in report
     assert report["queue_selection"] == {"fresh": 3, "retries_and_audits": 2}
     assert report["remaining_due_count"] == 11 and report["remaining_gpt_event_count"] == 2

@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.provider import StructuredAIProvider
 from relocant_media.domain.audience import local_reader_interest, local_utility_notice
 from relocant_media.domain.city_profile import CityEditorialProfile
@@ -101,6 +102,9 @@ def _failure(audit: dict[str, Any], error: Exception, stage: str) -> None:
     kind = type(error).__name__
     audit.update(status="fallback", error_stage=stage, error_type=(
         kind if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", kind) else "Error"))
+    if (stage == "provider" and isinstance(error, GeminiWorkerError)
+            and error.phase in ("http_error_429", "http_error_5xx", "quota_cooldown")):
+        audit["error_phase"] = error.phase
 
 
 def _local_first_party(candidate: dict[str, Any], locality_names: tuple[str, ...]) -> bool:
