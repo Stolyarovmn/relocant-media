@@ -1466,6 +1466,45 @@ def test_fresh_queue_has_own_capacity_and_waits_for_confirmed_comparison(
     assert full["processed_raw_item_ids"][:2] == retries
 
 
+@pytest.mark.parametrize("check,status,limit,expected", [
+    (True, "ranked", 8, 7), (False, "ranked", 10, 9),
+    (True, "fallback", 8, 0), (True, "not_needed", 8, 0),
+])
+def test_extended_recovery_protects_nearest_media_but_requires_real_comparison(
+        queue, tmp_path, check, status, limit, expected):
+    engine, process = queue
+    with Session(engine) as session:
+        other = list(session.scalars(select(RawItem.id)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = [RawItem(source_id=media.id, external_id=f"pressure-{i}", title=f"Vest {i}",
+                        url=f"https://nova.rs/pressure/{i}/", body=f"Podaci za sektor {i}",
+                        published_at=NOW - timedelta(hours=5), published_at_precision="instant")
+                for i in range(10)]
+        session.add_all(rows)
+        session.flush()
+        urgent = [row.id for row in rows]
+        session.commit()
+    deadlines = {i: NOW + timedelta(hours=4) for i in other}
+    deadlines.update({key: NOW + timedelta(minutes=10 + i) for i, key in enumerate(urgent)})
+
+    def choose(pool, n):
+        assert n == 1 and len(pool) > n
+        return [next(i for i in pool if i["raw_item_id"] in other)], {"status": status}
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "recovery", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": True, "queue_first": True,
+                        "queue_check": check},
+        process=process, limit=limit, newest_first=True, close_window=False,
+        lifecycle_due=lambda: ([], set()), first_attempt_deadlines=lambda: deadlines,
+        preselect=choose, freshness_timezone="Europe/Belgrade")
+    assert result["status"] == "PRIMARY_PARTIAL", result
+    chosen = result["processed_raw_item_ids"]
+    assert len(chosen) == (limit if expected else 0)
+    assert set(chosen).intersection(urgent) == set(urgent[:expected])
+    assert bool(result.get("queue_recovery_paused")) is (expected == 0)
+
+
 def test_recovery_pool_keeps_deadlines_roads_and_official_sources_in_order():
     rows = [{"raw_item_id": i, "source": {"ownership": "media"}} for i in range(30)]
     rows[15]["local_road_closure"] = True
