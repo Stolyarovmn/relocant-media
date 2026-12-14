@@ -859,7 +859,7 @@ def _report_hosted_gpt(run_dir: Path) -> None:
     materials = result.get("materials")
     statuses = ("ready", "human_review", "blocked", "skipped", "failed", "waiting")
     rows = []
-    for row in materials[:5] if isinstance(materials, list) else []:
+    for row in materials[:MAX_PRIMARY_ITEMS] if isinstance(materials, list) else []:
         if (not isinstance(row, dict) or type(row.get("raw_item_id")) is not int
                 or row.get("status") not in statuses):
             continue
@@ -874,6 +874,28 @@ def _report_hosted_gpt(run_dir: Path) -> None:
     summary = {"status": result["status"], **_counters(result, ("model_calls",)),
                "decisions": {status: count for status, count in counts.items() if count},
                "materials": rows}
+    sizes = result.get("packet_sizes")
+    if (isinstance(sizes, list) and 1 <= len(sizes) <= 2
+            and all(type(n) is int and 1 <= n <= 5 for n in sizes)):
+        summary["packet_sizes"] = sizes
+    # Показываем только причины для уже видимых ошибок первичного разбора.
+    # Номера старых заданий, частные сведения и текст исключения не выводим.
+    rejected = result.get("omitted")
+    errors = value.get("processing_errors")
+    if isinstance(errors, list) and isinstance(rejected, dict):
+        omitted = []
+        for error in errors[:MAX_PRIMARY_ITEMS]:
+            key = error.get("raw_item_id") if isinstance(error, dict) else None
+            if type(key) is not int or key <= 0:
+                continue
+            cause = rejected.get(str(key))
+            if cause in ("isolated", "not_pending", "linked_flight", "snapshot_ineligible",
+                         "deadline", "capacity", "already_reviewed", "candidate_invalid",
+                         "packet_invalid", "validation_or_claim", "not_claimed", "source_replaced",
+                         "reserve_stopped"):
+                omitted.append({"raw_item_id": key, "reason": cause})
+        if omitted:
+            summary["primary_omitted"] = omitted
     # Резерв может обработать и тему, на которой возникла ошибка, и отложенные
     # после неё. Сверяем конкретные записи этого прохода без вывода списка ожидания.
     offered = value.get("quota_fallback_ids")

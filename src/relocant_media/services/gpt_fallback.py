@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -396,6 +397,43 @@ def build_request(
     minimum_response_time: timedelta | None = None,
     include_linked_flights: bool = True,
 ) -> dict[str, Any] | None:
+    """Внешний обмен по-прежнему получает один конверт из пяти тем."""
+    requests = _build_requests(session, now=now, scheduler_run_id=scheduler_run_id,
+                               minimum_response_time=minimum_response_time,
+                               include_linked_flights=include_linked_flights, hosted=None)
+    return requests[0] if requests else None
+
+
+@dataclass
+class HostedSelection:
+    """Причины остаются внутри редакции до фильтрации по ошибкам текущего прохода."""
+
+    skip_raw_id: int | None = None
+    decisions: dict[int, str] = field(default_factory=dict)
+    sizes: list[int] = field(default_factory=list)
+
+
+def build_hosted_requests(
+    session: Session, *, now: datetime, cycle_id: int, selection: HostedSelection,
+    minimum_response_time: timedelta, current_only: bool,
+) -> list[dict[str, Any]]:
+    """Два независимо проверяемых пакета одного цикла с общим бюджетом провайдера."""
+    requests = _build_requests(session, now=now, scheduler_run_id=cycle_id,
+                               minimum_response_time=minimum_response_time,
+                               include_linked_flights=False, hosted=selection)
+    if not requests and not current_only and selection.skip_raw_id not in selection.decisions:
+        requests = _build_requests(session, now=now, scheduler_run_id=None,
+                                   minimum_response_time=minimum_response_time,
+                                   include_linked_flights=False, hosted=selection)
+    selection.sizes = [len(request["candidates"]) for request in requests]
+    return requests
+
+
+def _build_requests(
+    session: Session, *, now: datetime, scheduler_run_id: int | None,
+    minimum_response_time: timedelta | None, include_linked_flights: bool,
+    hosted: HostedSelection | None,
+) -> list[dict[str, Any]]:
     """Действующие коммунальные предупреждения идут перед обычной очередью резерва."""
     now = _utc(now)
     request_end = now + REQUEST_TTL
@@ -444,6 +482,14 @@ def build_request(
 
         references = published_post_references(session, city=profile.city_id, now=now)
         for run, failed in windows:
+            requests: list[dict[str, Any]] = []
+            decisions = hosted.decisions if hosted else {}
+            # Внутри одного приоритета сбои первичного разбора идут перед
+            # повторными проверками. Внешний порядок не меняется.
+            errors = run.details.get("processing_errors")
+            primary = {row["raw_item_id"] for row in errors if isinstance(row, dict)
+                       and type(row.get("raw_item_id")) is int} if (
+                           hosted and isinstance(errors, list)) else set()
             candidates: list[dict[str, Any]] = []
             request = {
                 "version": 1,
@@ -456,16 +502,26 @@ def build_request(
             }
             for raw_id in sorted(failed, key=lambda raw_id: (
                 raw_id not in urgent, raw_id not in flights, raw_id not in official,
+                raw_id not in primary,
             )):
+                if hosted and raw_id == hosted.skip_raw_id:
+                    decisions[raw_id] = "isolated"
+                    continue
                 if raw_id not in pending or (not include_linked_flights and raw_id in flights):
+                    decisions[raw_id] = "not_pending" if raw_id not in pending else "linked_flight"
                     continue
                 existing = session.get(EditorialRun, raw_id, populate_existing=True)
                 if (existing is not None and flight_review_marker(existing) is None
                         and not eligible_policy_reassessment(session, raw_id, now=now)
                         and not can_retry_snapshot(session, raw_id, now=now)):
+                    decisions[raw_id] = "snapshot_ineligible"
                     continue
                 respond_by = _candidate_respond_by(session, raw_id, request_end=request_end)
                 if cutoff is not None and datetime.fromisoformat(respond_by) < cutoff:
+                    decisions[raw_id] = "deadline"
+                    continue
+                if len(requests) == 2:
+                    decisions[raw_id] = "capacity"
                     continue
                 try:
                     candidate = _candidate_request(
@@ -475,8 +531,10 @@ def build_request(
                     source = session.get(Source, candidate["source_id"])
                     assert raw is not None and source is not None
                     if _reviewed_event_item(session, anchor=raw, anchor_source=source) is not None:
+                        decisions[raw_id] = "already_reviewed"
                         continue
                 except ValueError:
+                    decisions[raw_id] = "candidate_invalid"
                     continue
                 candidate["respond_by"] = respond_by
                 candidates.append(candidate)
@@ -486,11 +544,20 @@ def build_request(
                 except ValueError:
                     candidates.pop()
                     _apply_request_references(request, references)
+                    decisions[raw_id] = "packet_invalid"
+                    continue
+                decisions[raw_id] = "selected"
                 if len(candidates) == MAX_CANDIDATES:
-                    break
+                    if hosted is None:
+                        break
+                    requests.append(request)
+                    candidates = []
+                    request = {**request, "candidates": candidates}
             if candidates:
-                return request
-    return None
+                requests.append(request)
+            if requests:
+                return requests
+    return []
 
 
 def _fallback_origin(

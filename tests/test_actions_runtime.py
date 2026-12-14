@@ -1890,6 +1890,76 @@ def test_recheck_after_confirmed_reserve_decisions(tmp_path, count):
     assert gate(report, calls, None) == "reserve_status"
 
 
+@pytest.mark.parametrize("problem", [
+    "none", "wrong_offset", "no_cost", "uncounted", "not_rank", "missing", "double",
+    "wrong_wait", "wrong_status", "foreign", "failed", "quota", "audit_missing",
+    "two_audits", "duplicate_audit", "audit_overlap", "audit_unconfirmed",
+])
+def test_multiple_errors_need_disjoint_reserve_calls_and_matching_decisions(problem):
+    # Как в №22240, есть сбой сравнения, четыре сбоя оценки и один сбой проверки отказа.
+    report = _busy_report(169)
+    report.update(processing_errors=[{"raw_item_id": i, "error_type": "GeminiWorkerError",
+        "scope": "gemini_5xx", "error_phase": "http_error_5xx"} for i in range(1, 5)],
+        processed_raw_item_ids=[5, 6, 7, 8], deferred_audit_ids=[5], lifecycle_fallback_ids=[5, 6],
+        batch_preselection={"status": "fallback", "error_stage": "provider",
+                            "error_phase": "http_error_5xx", "error_type": "GeminiWorkerError"})
+    calls = [{"provider": "gemini", "status": "failed", "task": task,
+              "error_phase": "http_error_5xx"} for task in (
+                  "batch_preselect", "rank", "rank", "rank", "audit_rejection", "rank")]
+    materials = []
+    offset = 0
+    for key in range(1, 7):
+        manual = key in (1, 5)
+        tasks = ["rank", "claims", "verify", "draft"] if manual else ["rank"]
+        materials.append({"raw_item_id": key, "call_offset": offset, "call_count": len(tasks),
+                          "status": "human_review" if manual else "skipped",
+                          "reason": ("policy_requires_human_review" if manual
+                                     else "ranking_rejected"),
+                          "lifecycle_state": "waiting" if manual else "blocked",
+                          "lifecycle_reason": "waiting_for_owner_review_preparation" if manual
+                          else "separate_publication_approval_required"})
+        calls.extend({"provider": "openai", "status": "completed", "task": t} for t in tasks)
+        offset += len(tasks)
+    report["hosted_gpt_fallback"] = {"status": "processed", "materials": materials,
+                                      "model_calls": offset}
+    if problem == "wrong_offset":
+        materials[1]["call_offset"] = 0
+    elif problem == "no_cost":
+        materials[1]["call_count"] = 0
+    elif problem == "uncounted":
+        calls.pop()
+    elif problem == "not_rank":
+        calls[10]["task"] = "draft"
+    elif problem == "missing":
+        materials.pop(3)
+    elif problem == "double":
+        materials[2]["raw_item_id"] = 1
+    elif problem == "wrong_wait":
+        materials[4]["lifecycle_reason"] = "technical_review_hold"
+    elif problem == "wrong_status":
+        materials[0]["status"] = "waiting"
+    elif problem == "foreign":
+        materials[3]["raw_item_id"] = 11
+    elif problem == "failed":
+        calls[-1]["status"] = "failed"
+    elif problem == "quota":
+        report["quota_deferred_count"] = 1
+    elif problem == "audit_missing":
+        report["lifecycle_fallback_ids"] = [6]
+    elif problem in ("two_audits", "duplicate_audit", "audit_overlap", "audit_unconfirmed"):
+        calls.insert(5, dict(calls[4]))
+        report["deferred_audit_ids"] = [5, 6]
+        if problem == "duplicate_audit":
+            report["deferred_audit_ids"] = [5, 5]
+        elif problem == "audit_overlap":
+            report["processed_raw_item_ids"] = [5, 6, 1, 8]
+        elif problem == "audit_unconfirmed":
+            materials[-1]["lifecycle_state"] = "waiting"
+    expected = problem in ("none", "two_audits")
+    assert runtime.queue_cadence.can_recheck(report, calls, None) is expected
+    assert not runtime.queue_cadence.can_recheck({**report, "queue_only": True}, calls, None)
+
+
 def test_two_gemini_5xx_only_allow_one_gated_comparison(tmp_path):
     report = _busy_report(47)
     report["processing_errors"] = [{"raw_item_id": i, "error_type": "GeminiWorkerError",
@@ -2041,6 +2111,23 @@ def test_hosted_gpt_matches_quota_without_exporting_waiting_ids(
     assert summary.get("quota_matched_count") == matched
     assert summary.get("media_pressure_status") == decision
     assert "PRIVATE" not in str(summary) and "13" not in str(summary)
+
+
+def test_hosted_gpt_reports_both_packets_and_only_public_primary_omissions(tmp_path, capsys):
+    (tmp_path / "server-report.json").write_text(json.dumps({
+        "processing_errors": [{"raw_item_id": 11}, {"raw_item_id": 12}],
+        "hosted_gpt_fallback": {
+            "status": "processed", "packet_sizes": [5, 5],
+            "materials": [{"raw_item_id": k, "status": "skipped", "call_offset": k}
+                          for k in range(1, 11)],
+            "omitted": {"11": "deadline", "12": "PRIVATE", "13": "not_pending"},
+        },
+    }))
+    runtime._report_hosted_gpt(tmp_path)
+    result = json.loads(capsys.readouterr().out)["hosted_gpt_fallback"]
+    assert len(result["materials"]) == 10 and result["packet_sizes"] == [5, 5]
+    assert result["primary_omitted"] == [{"raw_item_id": 11, "reason": "deadline"}]
+    assert "PRIVATE" not in str(result) and "call_offset" not in str(result)
 
 
 def test_hosted_gpt_stop_coordinates_do_not_export_provider_data(tmp_path, capsys):
