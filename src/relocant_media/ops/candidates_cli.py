@@ -298,6 +298,12 @@ def select_candidates(
     imminent_media = [key for stamp, key in media_due if stamp <= before_collection]
     compare_ids = (imminent_media[:10] if prioritize_expiring and limit == 30
                    and len(imminent_media) >= 5 else [])
+    # После сбоя следующая возможность может появиться только через полный интервал.
+    # Используем те же события окна, без расширения списка для модели.
+    pressure_order = {}
+    if prioritize_expiring and limit == 30 and len(media_due) >= 5:
+        nearest = compare_ids or [key for _, key in media_due[:5]]
+        pressure_order = {key: index for index, key in enumerate(nearest)}
     # Следующая группа не должна ждать последних 30 минут. Отдельно от
     # часового счётчика учитываем только доступных представителей событий.
     early_media = sorted(
@@ -384,13 +390,19 @@ def select_candidates(
             candidates[-1]["urgent_media"] = True
         if item.id in compare_ids:
             candidates[-1]["queue_deadline_30m"] = True
+        if item.id in pressure_order:
+            candidates[-1]["media_pressure_order"] = pressure_order[item.id]
+            candidates[-1]["media_pressure_deadline"] = media_deadlines[item.id].isoformat()
         if item.id in early_order:
             candidates[-1]["early_media_order"] = early_order[item.id]
-        if (early_ids and item.id in ordinary_media
+        if ((early_ids or pressure_order) and item.id in ordinary_media
                 and ordinary_media[item.id] > until + MEDIA_LOOKAHEAD
                 and item.id not in local_closure_ids
                 and not any(member.raw_item_id in priority_ids for member in cluster)):
-            candidates[-1]["later_media"] = True
+            if early_ids:
+                candidates[-1]["later_media"] = True
+            if pressure_order and not _TRANSPORT_DISRUPTION.search(item.title):
+                candidates[-1]["long_window_media"] = True
         # Только дополнительная местная новость с большим запасом. Защищённые
         # обращения, перекрытия и практические предупреждения не участвуют.
         if (early_ids and newest_first and item.id in local_deadlines

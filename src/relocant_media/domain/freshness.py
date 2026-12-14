@@ -13,6 +13,9 @@ from zoneinfo import ZoneInfo
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.domain.road_work_time import overnight_road_windows, road_work_clauses
 
+# Резерв перепроверяет остаток непосредственно перед каждой попыткой.
+RESERVE_MIN_REMAINING = timedelta(minutes=5)
+
 
 @dataclass(frozen=True)
 class FreshnessDecision:

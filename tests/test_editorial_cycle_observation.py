@@ -381,6 +381,8 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
                                "media_early": 11, "media_early_started": 1,
                                "media_early_route": route,
                                "media_advanced_started": 1, "media_advanced_seconds": 4200,
+                               "media_pressure_seconds": 1800, "media_pressure_started": 0,
+                               "media_pressure_offered": 1, "pressure_media_id": 91342,
                                "urgent_media": True, "min_seconds_at_window_end": 120,
                                "PRIVATE": "PRIVATE"},
             "remaining_media_deadline_count": 5,
@@ -418,6 +420,8 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
                                         "media_early": 11, "media_early_started": 1,
                                         "media_early_route": route,
                                         "media_advanced_started": 1, "media_advanced_seconds": 4200,
+                                        "media_pressure_seconds": 1800, "media_pressure_started": 0,
+                                        "media_pressure_offered": 1,
                                         "media_30m_submitted": 6,
                                         "min_seconds_at_window_end": 120}
     assert report["first_attempt_rescue_scope"] == "city_source"

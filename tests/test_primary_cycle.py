@@ -15,7 +15,12 @@ from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.domain.city_profile import load_city_profile, load_queue_place_aliases
 from relocant_media.ingestion.persistence import sync_source
 from relocant_media.ops.actions_runtime import _queue_decision
-from relocant_media.ops.primary_cycle import _missed_early_media, begin_window, run_cycle
+from relocant_media.ops.primary_cycle import (
+    _missed_early_media,
+    _recent_gemini_failure,
+    begin_window,
+    run_cycle,
+)
 from relocant_media.ops.server_cycle import queue_priorities
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.material_lifecycle import lifecycle_state
@@ -495,6 +500,99 @@ def test_imminent_media_reach_model_beyond_first_thirty(
     assert len(set(offered + protected)) == 30
     assert set(offered + protected).intersection(ids[:urgent_count]) == set(ids[:exposed])
     assert len(result["processed_raw_item_ids"]) == 5
+
+
+def test_media_pressure_uses_only_confirmed_recent_gemini_failures():
+    error = {"error_type": "GeminiWorkerError", "error_phase": "http_error_429"}
+
+    def recent(minutes, errors):
+        until = (NOW - timedelta(minutes=minutes)).isoformat()
+        return _recent_gemini_failure({"window": {"until": until}, "processing_errors": errors},
+                                      NOW)
+
+    assert recent(60, [error])
+    assert not any(recent(age, [error]) for age in (61, 0, -5))
+    assert not recent(35, [dict(error, error_type="OtherError")])
+    assert not recent(35, [None, {"phase": "http_error_429"}])
+    assert not _recent_gemini_failure({"window": {"until": "invalid"}}, NOW)
+
+
+@pytest.mark.parametrize("minutes,previous,failed,quota,expected", [
+    ([6, 8, 10, 12, 13, 52], None, False, True, True),
+    ([6, 8, 10, 12, 13, 52], None, True, False, True),
+    ([10, 44, 46, 48, 50, 55, 58], "http_error_429", False, False, True),
+    ([10, 44, 46, 48, 50, 55, 58], "http_error_5xx", False, True, True),
+    ([10, 44, 46, 48, 50, 55, 58], None, True, False, True),
+    ([10, 44, 46, 48, 50, 55, 58], None, False, False, False),
+    ([10, 44, 46, 48, 50, 55, 58], "other", False, False, False),
+    ([10, 44, 46, 48], "http_error_429", False, False, False),
+])
+def test_media_pressure_before_retries_with_two_retry_slots(
+    queue, tmp_path, minutes, previous, failed, quota, expected,
+):
+    engine, _ = queue
+    with Session(engine) as session:
+        if previous:
+            earlier = begin_window(session, city="belgrade", now=NOW - timedelta(minutes=35))
+            earlier.status = "partial"
+            earlier.details = {**earlier.details, "processing_errors": [
+                {"error_type": "GeminiWorkerError", "error_phase": previous},
+            ]}
+        due = list(session.scalars(select(RawItem.id).order_by(RawItem.id).limit(2)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        ids = []
+        for i, left in enumerate(minutes + [355] * 35):
+            stamp = NOW - timedelta(minutes=360 - left)
+            row = RawItem(source_id=media.id, external_id=f"load-{i}", title=f"Rezultat {i}",
+                          body=f"Podaci o temi {i}", url=f"https://nova.rs/load/{i}/",
+                          published_at=stamp, ingested_at=stamp, published_at_precision="instant")
+            session.add(row)
+            session.flush()
+            lifecycle_state(session, row.id, now=stamp)
+            ids.append(row.id)
+        session.commit()
+
+    class Recent:
+        def generate_json(self, **request):
+            if failed:
+                raise RuntimeError("Нет ответа")
+            rows = json.loads(request["prompt"])["candidates"]
+            return json.dumps({"ranking": [row["candidate_number"] for row in rows]})
+
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=NOW)
+    seen = []
+
+    def process(key):
+        seen.append(key)
+        if key in due:
+            return {"status": "skipped"}
+        if quota and len(seen) > 1:
+            return {"status": "quota_deferred", "offer_fallback": True}
+        return runtime.process(key, lambda _: {"status": "skipped"})
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "pressure", now=NOW,
+        ingest=ingest_ok, process=process, newest_first=True, refresh_until=True,
+        lifecycle_due=lambda: (due, set()), freshness_timezone="Europe/Belgrade",
+        first_attempt_deadlines=lambda: runtime.reconcile().first_attempt_deadlines,
+        preselect=lambda pool, n: preselect_candidates(
+            pool, Recent(), profile=load_city_profile("belgrade"), limit=n, now=NOW))
+    assert len(set(seen)) == len(seen) == 5 and set(due) <= set(seen)
+    attempts = result["first_attempts"]
+    if not expected:
+        assert "media_pressure_seconds" not in attempts
+        assert seen[-1] in ids[len(minutes):]
+        return
+    assert seen[:2] == ids[:2] and seen[3:] == due
+    assert seen[2] in ids[2:5] and attempts["media_selected"] == 3
+    if failed:
+        assert seen[2] == ids[2]
+    assert attempts["media_pressure_seconds"] == minutes[ids.index(seen[2])] * 60
+    assert attempts["media_pressure_started"] == int(not quota)
+    assert attempts["media_pressure_offered"] == int(quota)
+    if quota:
+        assert result["quota_fallback_ids"] == seen[1:3]
+        assert attempts["started"] == 1
 
 
 @pytest.mark.parametrize("extra,count,minutes,retries,expected", [

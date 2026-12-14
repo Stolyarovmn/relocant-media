@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -12,10 +12,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from relocant_media.ai.provider import StructuredAIProvider
 from relocant_media.domain.audience import local_reader_interest, local_utility_notice
 from relocant_media.domain.city_profile import CityEditorialProfile
-from relocant_media.domain.freshness import evidence_freshness, resolved_disruption
+from relocant_media.domain.freshness import (
+    RESERVE_MIN_REMAINING,
+    evidence_freshness,
+    resolved_disruption,
+)
 
 MAX_CANDIDATES = 30
-POLICY_VERSION = "batch-preselection-v10"
+POLICY_VERSION = "batch-preselection-v11"
+# В проходах с 429 после сбора и поиска кандидатов до конца обработчика
+# оставалось 28–55 секунд работы. Запас касается только замены, не допуска GPT.
+MEDIA_PRESSURE_MIN_REMAINING = RESERVE_MIN_REMAINING + timedelta(minutes=1)
 _LOCAL_PROGRAM_TYPES = frozenset({
     "official_venue_events", "official_events", "official_sports_news",
 })
@@ -261,7 +268,32 @@ def preselect_candidates(
     # При сбое провайдера нет ранжирования. В том же проверенном списке
     # выбираем по ближайшему сроку без нового запроса и без снятия ошибки.
     provider_failed = audit["status"] == "fallback" and provider_handoff(audit)
+    # При нагрузке оставляем модели выбор из ближайших новостей. Если сравнение
+    # недоступно, берём ближайший срок. Переносим только одну далёкую тему СМИ.
+    if audit["status"] == "ranked" or provider_failed:
+        urgent = [i for i in ordered_ids
+                  if type(by_id[i].get("media_pressure_order")) is int
+                  and by_id[i]["media_pressure_order"] >= 0
+                  and (provider_failed or by_id[i].get("queue_deadline_30m") is True
+                       or by_id[i].get("after_gemini_failure") is True)]
+        # Замер на входе в сравнение уже учитывает сбор. Оставляем время на
+        # предыдущие ответы, иначе можно вытеснить тему без пользы для срочной.
+        viable = [i for i in urgent
+                  if (deadline := _aware(by_id[i].get("media_pressure_deadline"))) is not None
+                  and deadline >= now + MEDIA_PRESSURE_MIN_REMAINING]
+        if viable and not set(urgent).intersection(ordered_ids[:limit]):
+            later = next((idx for idx in reversed(range(limit))
+                          if by_id[ordered_ids[idx]].get("long_window_media") is True), None)
+            if later is not None:
+                choice = (min(viable, key=lambda i: by_id[i]["media_pressure_order"])
+                          if provider_failed else viable[0])
+                ordered_ids.remove(choice)
+                displaced = ordered_ids[later]
+                ordered_ids[later] = choice
+                ordered_ids.insert(limit, displaced)
+                audit["pressure_media_id"] = choice
     if ((audit["status"] == "ranked" or provider_failed)
+            and "pressure_media_id" not in audit
             and not any("early_media_order" in by_id[i] for i in ordered_ids[:limit])):
         later = next((idx for idx in reversed(range(limit))
                       if by_id[ordered_ids[idx]].get("later_media") is True), None)

@@ -510,6 +510,8 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                 ("media_30m_started", 5),
                 ("media_early", 1_000_000), ("media_early_started", 5),
                 ("media_advanced_started", 1), ("media_advanced_seconds", 5400),
+                ("media_pressure_seconds", 3600), ("media_pressure_started", 1),
+                ("media_pressure_offered", 1),
                 ("urgent_media", 1_000_000), ("min_seconds_at_window_end", 86_400),
             )
             if isinstance(attempts, dict) and type(attempts.get(key)) is int
