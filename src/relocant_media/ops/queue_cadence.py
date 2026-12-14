@@ -59,69 +59,105 @@ def _closed_audit(report: dict[str, Any], materials: list[Any]) -> bool:
             and matches[0].get("lifecycle_state") == "blocked")
 
 
+def ranking_result(report: dict[str, Any]) -> str:
+    """В журнал попадают только разрешённые коды без входных данных модели."""
+    batch = report.get("batch_preselection")
+    if not isinstance(batch, dict):
+        return "absent"
+    if batch.get("status") in ("ranked", "not_needed"):
+        return str(batch["status"])
+    if batch.get("status") == "fallback" and batch.get("error_stage") == "response":
+        if batch.get("error_detail") in ("invalid_json", "invalid_schema", "invalid_permutation"):
+            return str(batch["error_detail"])
+    return gemini_preselection_phase(report) or "unknown"
+
+
 def can_recheck(report: dict[str, Any], calls: list[Any],
                 quota: dict[str, Any] | None) -> bool:
+    return recheck_gate(report, calls, quota) == "eligible"
+
+
+def recheck_gate(report: dict[str, Any], calls: list[Any],
+                 quota: dict[str, Any] | None) -> str:
     """Разрешает одну попытку сравнения других тем. Успех GPT не доказывает
     восстановление Gemini. До успешного сравнения карточки не захватываются.
     """
     if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
-            or report.get("scope_limited") or report.get("submissions_only")
-            or (available_events(report) or 0) < LARGE_QUEUE or not 0 < len(calls) < 200):
-        return False
+            or report.get("scope_limited") or report.get("submissions_only")):
+        return "scope"
+    if (available_events(report) or 0) < LARGE_QUEUE:
+        return "small_queue"
+    if not 0 < len(calls) < 200:
+        return "call_count"
     hosted = report.get("hosted_gpt_fallback", {})
     if (not isinstance(hosted, dict) or hosted.get("status") not in (
             None, "not_configured", "processed", "no_pending_candidates")):
-        return False
+        return "reserve_status"
     materials = hosted.get("materials", [])
     if (not isinstance(materials, list) or any(
             not isinstance(row, dict) or row.get("status") not in (
                 "ready", "skipped", "human_review", "blocked") for row in materials)):
-        return False
+        return "reserve_result"
     errors = report.get("processing_errors")
     if not isinstance(errors, list):
-        return False
+        return "missing_errors"
     expected: list[str] = []
     phase = gemini_preselection_phase(report)
     batch = report.get("batch_preselection", {})
-    if not isinstance(batch, dict) or (batch.get("status") == "fallback" and not phase):
-        return False
+    if not isinstance(batch, dict):
+        return "invalid_batch"
+    invalid_order = batch.get("status") == "fallback" and not phase
+    if invalid_order:
+        orders = [call for call in calls
+                  if isinstance(call, dict) and call.get("task") == "batch_preselect"]
+        if (ranking_result(report) not in ("invalid_json", "invalid_schema", "invalid_permutation")
+                or type(batch.get("submitted_count")) is not int
+                or not 5 < batch["submitted_count"] <= 30 or len(orders) != 1
+                or orders[0].get("provider") != "gemini" or orders[0].get("status") != "completed"
+                or orders[0].get("error_phase")):
+            return "invalid_batch"
     if phase:
         expected.append(phase)
     for error in errors:
         if (not isinstance(error, dict) or error.get("error_type") != "GeminiWorkerError"
                 or type(error.get("raw_item_id")) is not int or error["raw_item_id"] <= 0
                 or error.get("error_phase") not in ("http_error_429", "http_error_5xx")):
-            return False
+            return "material_error"
         expected.append(error["error_phase"])
     failures: list[str] = []
     audit_failure = False
     for call in calls:
         if not isinstance(call, dict):
-            return False
+            return "invalid_call"
         if call.get("status") == "completed" and not call.get("error_phase"):
             continue
         if (call.get("provider") != "gemini" or call.get("status") != "failed"
                 or call.get("error_phase") not in ("http_error_429", "http_error_5xx")
                 or (call.get("task") == "batch_preselect") != (bool(phase) and not failures)):
-            return False
+            return "unexpected_failure"
         if call.get("task") == "audit_rejection":
             if (audit_failure or call["error_phase"] != "http_error_5xx"
                     or hosted.get("status") != "processed" or not _closed_audit(report, materials)):
-                return False
+                return "audit_unconfirmed"
             audit_failure = True
         else:
             failures.append(call["error_phase"])
     if audit_failure != bool(report.get("deferred_audit_ids")):
-        return False
+        return "audit_mismatch"
     if not failures or failures != expected:
-        return False
-    if failures in (["http_error_5xx"], ["http_error_5xx"] * 2):
-        return quota is None and not report.get("quota_deferred_count")
-    if audit_failure or failures != ["http_error_429"] or not quota:
-        return False
+        return "failure_mismatch"
+    # Сравнение всей группы не занимает ни одну из двух попыток отдельных тем.
+    if len(errors) <= 2 and all(kind == "http_error_5xx" for kind in failures):
+        if quota is not None or report.get("quota_deferred_count"):
+            return "quota_conflict"
+        return "eligible"
+    if invalid_order or audit_failure or failures != ["http_error_429"] or not quota:
+        return "failure_limit"
     # Длительность и координаты лимита уже проверены safe_quota. Не пробуем
     # снова при суточном лимите, неизвестном периоде или отсутствии срока.
     reports = quota["reports"]
-    return (len(reports) == 1 and 0 < reports[0].get("retry_seconds", 0) <= 600
+    if (len(reports) == 1 and 0 < reports[0].get("retry_seconds", 0) <= 600
             and all(limit["period"] == "minute" and limit.get("limit") != 0
-                    for limit in reports[0].get("limits", [])))
+                    for limit in reports[0].get("limits", []))):
+        return "eligible"
+    return "quota_delay"
