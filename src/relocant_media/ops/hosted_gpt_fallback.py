@@ -58,13 +58,14 @@ def run_hosted_fallback(
     prepare: Callable[[int], dict[str, Any]], check_access: Callable[[], None],
     can_start: Callable[[], bool], clock: Callable[[], datetime] = _utc_now,
     skip_raw_id: int | None = None,
+    current_only: bool = False,
 ) -> dict[str, Any]:
     """Использовать существующий лимит GPT и журнал, затем общую очередь доставки."""
     with Session(engine) as session:
         now = clock()
         request = build_request(session, now=now, scheduler_run_id=cycle_id,
                                 minimum_response_time=MIN_REMAINING, include_linked_flights=False)
-        if request is None:
+        if request is None and not current_only:
             request = build_request(session, now=now, minimum_response_time=MIN_REMAINING,
                                     include_linked_flights=False)
         if request is None:

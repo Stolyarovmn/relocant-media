@@ -1768,6 +1768,7 @@ def _fallback_required(result: dict[str, Any]) -> bool:
 
 def _process_hosted_gpt(
     engine: Engine, cycle_id: int, output: Path, key: str, *, skip_raw_id: int | None = None,
+    current_only: bool = False,
 ) -> dict[str, Any]:
     from relocant_media.ai.openai_responses import MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
@@ -1782,7 +1783,7 @@ def _process_hosted_gpt(
                 engine, raw_id, provider, output, public_only=True,
             ),
             check_access=reserve.check_access, can_start=reserve.can_start,
-            skip_raw_id=skip_raw_id,
+            skip_raw_id=skip_raw_id, current_only=current_only,
         )
         if result["status"] == "budget_or_provider_unavailable":
             result["stop_reason"] = reserve.stop_reason
@@ -2113,7 +2114,11 @@ def main() -> None:
     scope_args = parser.add_mutually_exclusive_group()
     scope_args.add_argument("--submissions-only", action="store_true")
     scope_args.add_argument("--queue-only", action="store_true")
+    parser.add_argument("--queue-first", action="store_true")
+    parser.add_argument("--queue-check", action="store_true")
     args = parser.parse_args()
+    if (args.queue_first and not args.queue_only) or (args.queue_check and not args.queue_first):
+        parser.error("Проверка восстановления доступна только при разборе первых попыток очереди")
     engine = None
     try:
         url = make_url(os.environ["DATABASE_URL"])
@@ -2175,7 +2180,8 @@ def main() -> None:
             if args.queue_only:
                 # Обрабатываем накопленные записи. Проверки первоисточника
                 # при подготовке и перед доставкой остаются обязательными.
-                return {"queue_only": True, "failures": 0}
+                return {"queue_only": True, "failures": 0, "queue_first": args.queue_first,
+                        "queue_check": args.queue_check}
             stats = asyncio.run(collect_sources(engine, output=args.output,
                                                submissions_only=args.submissions_only))
             scope.update(stats)
@@ -2264,13 +2270,15 @@ def main() -> None:
         if not feedback_status:
             send_feedback()
         result["private_feedback"] = feedback_status
-        if gpt_fallback_enabled:
+        paused = result.get("queue_recovery_paused") is True
+        if gpt_fallback_enabled and not paused:
             hosted_report: dict[str, Any] = {"status": "not_configured", "model_calls": 0}
             if hosted_key:
                 try:
                     hosted_report = _process_hosted_gpt(
                         engine, result["run_id"], args.output, hosted_key,
                         skip_raw_id=result.get("queue_isolated_raw_item_id"),
+                        current_only=args.queue_first,
                     )
                 except Exception as error:
                     hosted_report = {"status": "failed", "error_type": type(error).__name__}
@@ -2278,7 +2286,7 @@ def main() -> None:
         result["fallback_required"] = _fallback_required(result)
         result["sent_message_ids"] = []
         result["channel_transport"] = "disabled"
-        if result["status"] in {"PRIMARY_OK", "PRIMARY_PARTIAL"}:
+        if result["status"] in {"PRIMARY_OK", "PRIMARY_PARTIAL"} and not paused:
             enabled = os.environ.get("EDITORIAL_SEND_ENABLED") == "true"
             result["channel_transport"] = "bot-api" if enabled else "disabled"
             blocked: list[dict[str, Any]] = []
