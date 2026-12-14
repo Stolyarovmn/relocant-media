@@ -6,7 +6,7 @@ from time import monotonic
 
 COLLECTION_GROUPS = (
     "government_source", "reader_links", "published_watch", "city_pages", "municipality_pages",
-    "water_utility", "traffic_secretariat", "venues", "sports", "cited_tickets",
+    "parallel_sources", "water_utility", "traffic_secretariat", "venues", "sports", "cited_tickets",
     "media", "guides", "channel_previews",
     "channel_evidence", "news_feeds", "news_evidence", "utility_maps", "transport_map",
     "queue_triage", "reader_feedback", "persist_articles",

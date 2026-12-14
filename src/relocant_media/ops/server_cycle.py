@@ -5,9 +5,9 @@ import copy
 import json
 import os
 import time
-from collections.abc import Coroutine, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
@@ -373,23 +373,38 @@ def review_only_venue_sources() -> dict[str, SourceConfig]:
     }
 
 
+class _SourceHosts:
+    """Один запрос к сайту за раз во всех группах текущего сбора."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    @asynccontextmanager
+    async def hold(self, source: SourceConfig) -> AsyncIterator[None]:
+        hosts = {urlsplit(str(source.url)).hostname, *source.extraction.approved_hosts}
+        # Единый порядок захвата учитывает пересечения разрешённых перенаправлений.
+        async with AsyncExitStack() as stack:
+            for host in sorted({host.lower().removeprefix("www.") for host in hosts if host}):
+                await stack.enter_async_context(self._locks.setdefault(host, asyncio.Lock()))
+            yield
+
+
+type _SourceResult = list[CollectedRawItem] | Exception
+
+
 async def _collect_venues(
     sources: Mapping[str, SourceConfig], collectors: Mapping[str, Collector],
-) -> list[list[CollectedRawItem] | Exception]:
+    *, hosts: _SourceHosts | None = None,
+) -> list[_SourceResult]:
     limit = asyncio.Semaphore(3)
-    host_locks: dict[str, asyncio.Lock] = {}
+    shared_hosts = hosts or _SourceHosts()
 
-    async def collect(source_id: str, source: SourceConfig) -> list[CollectedRawItem] | Exception:
-        hosts = {urlsplit(str(source.url)).hostname, *source.extraction.approved_hosts}
-        # Sorted shared locks also cover redirects to a different approved host.
-        async with AsyncExitStack() as stack:
-            for host in sorted({host.removeprefix("www.") for host in hosts if host}):
-                await stack.enter_async_context(host_locks.setdefault(host, asyncio.Lock()))
-            async with limit:
-                try:
-                    return await collectors[source_id].collect()
-                except Exception as error:
-                    return error
+    async def collect(source_id: str, source: SourceConfig) -> _SourceResult:
+        async with shared_hosts.hold(source), limit:
+            try:
+                return await collectors[source_id].collect()
+            except Exception as error:
+                return error
 
     # Apply results in registry order even when a later source responds first.
     return await asyncio.gather(
@@ -1013,81 +1028,136 @@ async def collect_sources(
         utility_pages = {f"https://www.beograd.rs/lat/servisne-informacije/{section}"
                          for section in UTILITY_SECTIONS}
         pages.extend(("city_beograd_news", url) for url in sorted(utility_pages))
-        if submissions_only:
-            pages = []
-        for source_id, url in pages:
-            try:
-                utility_page = url in utility_pages
-                group = "city_pages" if source_id == "city_beograd_news" else "municipality_pages"
-                with measure_collection(collection_seconds, group):
-                    async with asyncio.timeout(20 if utility_page else None):
-                        page = await client.get(url, follow_redirects=False)
-                        page.raise_for_status()
-                        parser = (parse_beograd_news_list if source_id == "city_beograd_news"
-                                  else parse_cukarica_news_list)
-                        links = parser(page.text, sources[source_id])
-                        if not links or len(links) > 100:
-                            raise ValueError("unexpected source list")
-                        if utility_page:
-                            prefix = f"{urlsplit(url).path}/"
-                            links = [item for item in links
-                                     if urlsplit(item.url).path.startswith(prefix)]
-                        for item in links[:50]:
-                            # Cards expose the date before downloading any full text.
-                            # Up to seven days lets an ongoing dated closure survive.
-                            if (item.published_at is None or item.published_at > now
-                                    or item.published_at < now - timedelta(days=7)):
-                                result["discarded_before_article_fetch"] += 1
-                                continue
-                            try:
-                                await full_article(source_id, item.url)
-                            except CukaricaExtractionError:
-                                # Ошибка разметки одной статьи не отменяет соседние новости.
-                                result["failures"] += 1
-            except Exception:
-                result["failures"] += 1
+        hosts = _SourceHosts()
+        notice_slots = asyncio.Semaphore(2)
+
+        async def collect_pages() -> None:
+            for source_id, url in pages:
+                try:
+                    utility_page = url in utility_pages
+                    group = ("city_pages" if source_id == "city_beograd_news"
+                             else "municipality_pages")
+                    async with hosts.hold(sources[source_id]), asyncio.timeout(
+                        20 if utility_page else None,
+                    ):
+                        with measure_collection(collection_seconds, group):
+                            page = await client.get(url, follow_redirects=False)
+                            page.raise_for_status()
+                            parser = (parse_beograd_news_list if source_id == "city_beograd_news"
+                                      else parse_cukarica_news_list)
+                            links = parser(page.text, sources[source_id])
+                            if not links or len(links) > 100:
+                                raise ValueError("unexpected source list")
+                            if utility_page:
+                                prefix = f"{urlsplit(url).path}/"
+                                links = [item for item in links
+                                         if urlsplit(item.url).path.startswith(prefix)]
+                            for item in links[:50]:
+                                # Cards expose the date before downloading any full text.
+                                # Up to seven days lets an ongoing dated closure survive.
+                                if (item.published_at is None or item.published_at > now
+                                        or item.published_at < now - timedelta(days=7)):
+                                    result["discarded_before_article_fetch"] += 1
+                                    continue
+                                try:
+                                    await full_article(source_id, item.url)
+                                except CukaricaExtractionError:
+                                    # Ошибка разметки одной статьи не отменяет соседние новости.
+                                    result["failures"] += 1
+                except Exception:
+                    result["failures"] += 1
+
+        async def collect_notices(source_id: str, group: str, timeout: int) -> _SourceResult:
+            collector: Collector = collectors[source_id]
+            async with hosts.hold(sources[source_id]), notice_slots:
+                try:
+                    async with asyncio.timeout(timeout):
+                        with measure_collection(collection_seconds, group):
+                            return await collector.collect()
+                except Exception as error:
+                    return error
+
+        async def collect_transport_map(source: SourceConfig) -> _SourceResult:
+            async with hosts.hold(source), notice_slots:
+                try:
+                    async with asyncio.timeout(40), httpx.AsyncClient(
+                        timeout=12, trust_env=False, verify=source_ssl_context(),
+                    ) as transport_client:
+                        with measure_collection(collection_seconds, "transport_map"):
+                            return await BgprevozChangesCollector(
+                                source, transport_client,
+                            ).collect(limit=TRANSPORT_MAP_LIMIT)
+                except Exception as error:
+                    return error
+
+        async def collect_feeds(
+            group: str, batch_sources: Mapping[str, SourceConfig],
+        ) -> list[_SourceResult]:
+            if not batch_sources:
+                return []
+            with measure_collection(collection_seconds, group):
+                return await _collect_venues(batch_sources, collectors, hosts=hosts)
+
+        venues_to_collect = {} if submissions_only else runtime_venues
+        venue_results: list[_SourceResult] = []
+        media_results: list[_SourceResult] = []
+        sports_results: list[_SourceResult] = []
+        transport_source = None
         if not submissions_only:
+            transport_source = load_source_file(SOURCES / f"{TRANSPORT_MAP_SOURCE}.yaml")
+            # Только страницы города меняют articles во время загрузки. Остальные
+            # результаты применяем ниже в прежнем порядке независимо от скорости сайтов.
+            with measure_collection(collection_seconds, "parallel_sources"):
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(collect_pages())
+                    water_task = tasks.create_task(
+                        collect_notices(BVK_NEWS_SOURCE, "water_utility", 20),
+                    )
+                    traffic_task = tasks.create_task(
+                        collect_notices(TRAFFIC_SECRETARIAT_SOURCE, "traffic_secretariat", 35),
+                    )
+                    map_task = tasks.create_task(collect_transport_map(transport_source))
+                    # Один общий предел в три сборщика для всех лент.
+                    venue_results = await collect_feeds("venues", venues_to_collect)
+                    sports_results = await collect_feeds("sports", sports)
+                    media_results = await collect_feeds("media", media)
+
             try:
-                async with asyncio.timeout(20):
-                    with measure_collection(collection_seconds, "water_utility"):
-                        water_notices = await collectors[BVK_NEWS_SOURCE].collect()
-                    for item in water_notices:
-                        if freshness_decision(
-                            item.title, item.body, item.published_at, now,
-                            published_at_precision=item.published_at_precision,
-                        ).action == "keep":
-                            register_official(item)
+                water_notices = water_task.result()
+                if isinstance(water_notices, Exception):
+                    raise water_notices
+                for item in water_notices:
+                    if freshness_decision(
+                        item.title, item.body, item.published_at, now,
+                        published_at_precision=item.published_at_precision,
+                    ).action == "keep":
+                        register_official(item)
             except (TimeoutError, ValueError, httpx.HTTPError) as error:
                 result["bvk_outage_source_error"] = type(error).__name__
             traffic = collectors[TRAFFIC_SECRETARIAT_SOURCE]
             try:
-                async with asyncio.timeout(35):
-                    with measure_collection(collection_seconds, "traffic_secretariat"):
-                        notices = await traffic.collect()
-                    result["traffic_secretariat_items"] = len(notices)
-                    for item in notices:
-                        fresh = freshness_decision(
-                            item.title, item.body, item.published_at, now,
-                            published_at_precision=item.published_at_precision,
-                        )
-                        if fresh.action == "keep":
-                            register_official(item)
-                        elif fresh.reason != "publication_date_future":
-                            # The map uses official closure dates. Keep this evidence out of
-                            # article discovery while retaining amendments to older notices.
-                            traffic_map_notices.append(item)
-                        else:
-                            result["discarded_before_persistence"] += 1
+                notices = traffic_task.result()
+                if isinstance(notices, Exception):
+                    raise notices
+                result["traffic_secretariat_items"] = len(notices)
+                for item in notices:
+                    fresh = freshness_decision(
+                        item.title, item.body, item.published_at, now,
+                        published_at_precision=item.published_at_precision,
+                    )
+                    if fresh.action == "keep":
+                        register_official(item)
+                    elif fresh.reason != "publication_date_future":
+                        # The map uses official closure dates. Keep this evidence out of
+                        # article discovery while retaining amendments to older notices.
+                        traffic_map_notices.append(item)
+                    else:
+                        result["discarded_before_persistence"] += 1
             except (TimeoutError, ValueError, httpx.HTTPError) as error:
                 result["traffic_secretariat_error"] = type(error).__name__
             result["traffic_secretariat_article_failures"] = len(
                 getattr(traffic, "item_failures", []),
             )
-        venues_to_collect = {} if submissions_only else runtime_venues
-        venue_results = []
-        if venues_to_collect:
-            with measure_collection(collection_seconds, "venues"):
-                venue_results = await _collect_venues(venues_to_collect, collectors)
         for source_id, venue_notices in zip(venues_to_collect, venue_results, strict=True):
             collector = collectors[source_id]
             try:
@@ -1118,8 +1188,6 @@ async def collect_sources(
                 venue_errors.extend({"source_id": source_id, **error}
                                     for error in item_failures)
         if not submissions_only:
-            with measure_collection(collection_seconds, "sports"):
-                sports_results = await _collect_venues(sports, collectors)
             for source_id, batch in zip(sports, sports_results, strict=True):
                 result["sports_article_failures"] += len(
                     getattr(collectors[source_id], "item_failures", []),
@@ -1139,11 +1207,6 @@ async def collect_sources(
                         result["sports_deferred"] += 1
                         if fresh.action == "hold" and item.published_at_precision == "day":
                             metadata_holds.append(item)
-        media_results = []
-        if not submissions_only and media:
-            # Сохраняем порядок реестра и общий запрет одновременной загрузки одного хоста.
-            with measure_collection(collection_seconds, "media"):
-                media_results = await _collect_venues(media, collectors)
         for media_notices in media_results:
             try:
                 if isinstance(media_notices, Exception):
@@ -1321,18 +1384,12 @@ async def collect_sources(
                 await resolve_link(url)
         with measure_collection(collection_seconds, "utility_maps"):
             result["utility_map_requests"] = await _enrich_utility_maps(engine, client, articles)
-    transport_source = None
     transport_notices = []
-    if not submissions_only:
-        transport_source = load_source_file(SOURCES / f"{TRANSPORT_MAP_SOURCE}.yaml")
+    if transport_source is not None:
         try:
-            async with asyncio.timeout(40), httpx.AsyncClient(
-                timeout=12, trust_env=False, verify=source_ssl_context(),
-            ) as transport_client:
-                with measure_collection(collection_seconds, "transport_map"):
-                    fetched_notices = await BgprevozChangesCollector(
-                        transport_source, transport_client,
-                    ).collect(limit=TRANSPORT_MAP_LIMIT)
+            fetched_notices = map_task.result()
+            if isinstance(fetched_notices, Exception):
+                raise fetched_notices
             for notice in fetched_notices:
                 official = EvidenceDocument.model_validate(notice, from_attributes=True)
                 if extract_transport_map(official, notice.source_html or ""):
