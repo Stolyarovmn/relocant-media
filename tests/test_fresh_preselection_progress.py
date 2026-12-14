@@ -182,7 +182,8 @@ def test_production_main_keeps_full_processing_after_advisory_provider_error(
     monkeypatch.setattr(sys, "argv", ["server-cycle", "--output", str(output)])
     server_cycle.main()
     report = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
-    assert batch_calls == ["batch_preselect"] and len(calls) == 5
+    assert batch_calls == ["batch_preselect"] and len(calls) == len(set(calls)) == 8
+    assert calls == report["processed_raw_item_ids"]
     assert report["batch_preselection"]["error_stage"] == "provider"
     assert report["batch_preselection"]["status"] == "fallback"
     assert "gpt_candidate_ids" not in report["batch_preselection"]

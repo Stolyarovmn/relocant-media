@@ -4,9 +4,22 @@ from typing import Any
 
 from relocant_media.ai.diagnostics import gemini_preselection_phase
 from relocant_media.ops.material_errors import resolved_by_reserve
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 
 LARGE_QUEUE = 10
 MAX_EXTRA_PASSES = 3
+SERIES_WINDOW = timedelta(minutes=22)
+PASS_DELAY = timedelta(minutes=4)
+
+
+def has_time_for_extra(full: str, finished: str) -> bool:
+    """Учесть обязательную паузу уже при назначении следующего прохода."""
+    try:
+        start, end = datetime.fromisoformat(full), datetime.fromisoformat(finished)
+    except (TypeError, ValueError):
+        return False
+    return (start.tzinfo is not None and end.tzinfo is not None and start <= end
+            and end - start + PASS_DELAY < SERIES_WINDOW)
 
 
 def available_events(report: dict[str, Any]) -> int | None:
@@ -33,15 +46,38 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
         last = datetime.fromisoformat(series["last"])
     except (KeyError, ValueError, TypeError):
         return False
-    delay = timedelta(minutes=10 if kind == "recheck" else 4)
+    delay = timedelta(minutes=10) if kind == "recheck" else PASS_DELAY
     return (last.tzinfo is not None and full <= last < intake <= now
-            and now - last >= delay and now - full < timedelta(minutes=22))
+            and now - last >= delay and now - full < SERIES_WINDOW)
+
+
+def isolated_format(report: dict[str, Any]) -> bool:
+    """Вызывается после проверки одиночной ошибки и успешных вызовов провайдеров."""
+    hosted = report.get("hosted_gpt_fallback", {})
+    rows = hosted.get("materials", [])
+    failed_id = report["processing_errors"][0]["raw_item_id"]
+    matches = [row for row in rows if row.get("raw_item_id") == failed_id]
+    if not matches:
+        # При следующем проходе номер исключён из первичного и резервного разбора.
+        return True
+    if len(matches) != 1 or hosted.get("status") != "processed":
+        return False
+    row = matches[0]
+    if type(row["raw_item_id"]) is not int:
+        return False
+    if row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting":
+        # Подготовка ручного согласования остаётся отдельной задачей.
+        return row.get("lifecycle_reason") in (
+            "waiting_for_owner_review_preparation", "waiting_for_owner_approval")
+    return ((row.get("status") == "ready" and row.get("lifecycle_state") == "ready")
+            or (row.get("status") in ("human_review", "blocked", "skipped")
+                and row.get("lifecycle_state") == "blocked"))
 
 
 def made_progress(report: dict[str, Any], calls: list[Any]) -> bool:
     attempts = report.get("first_attempts")
     started = attempts.get("started") if isinstance(attempts, dict) else None
-    return (type(started) is int and 0 < started <= 5
+    return (type(started) is int and 0 < started <= MAX_PRIMARY_ITEMS
             and any(call.get("provider") == "gemini" and call.get("status") == "completed"
                     for call in calls if isinstance(call, dict)))
 
@@ -64,7 +100,7 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
     """При массовом сбое проверяем каждое решение резерва до разрешения пробы."""
     processed = report.get("processed_raw_item_ids")
     errors = report["processing_errors"]
-    if (not isinstance(processed, list) or len(processed) + len(errors) > 5
+    if (not isinstance(processed, list) or len(processed) + len(errors) > MAX_PRIMARY_ITEMS
             or any(type(i) is not int or i <= 0 for i in processed)
             or any(error.get("scope") != "gemini_5xx" for error in errors)):
         return False

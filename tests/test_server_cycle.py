@@ -24,16 +24,25 @@ from relocant_media.storage.sqlite_schema import initialize_sqlite
 reviewed = _reviewed
 
 
-def test_configured_limit_enters_real_cycle_without_ai_or_telegram(tmp_path):
+@pytest.mark.parametrize("submissions,first_only,probe,capacity", [
+    (False, False, False, 8), (False, True, False, 10),
+    (False, True, True, 5), (True, False, False, 5),
+])
+def test_configured_limit_enters_real_cycle_without_ai_or_telegram(
+        tmp_path, submissions, first_only, probe, capacity):
     from relocant_media.ops.primary_cycle import run_cycle
 
     path = tmp_path / "editorial.sqlite3"
     initialize_sqlite(path)
     engine = create_engine(f"sqlite:///{path}")
     try:
+        limit = server_cycle.primary_limit(submissions=submissions, first_only=first_only,
+                                           probe=probe)
+        assert limit == capacity
         result = run_cycle(
             engine, city="belgrade", output=tmp_path / "cycle", now=datetime.now(UTC),
-            limit=server_cycle.PROCESS_LIMIT, ingest=lambda: {"failures": 0},
+            limit=limit,
+            ingest=lambda: {"failures": 0},
             process=lambda raw_id: pytest.fail("empty queue must not call AI or Telegram"),
         )
         assert result["status"] == "PRIMARY_OK"
@@ -316,7 +325,7 @@ def test_failed_or_busy_main_never_enters_publisher(
     monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", str(actions_managed).lower())
     monkeypatch.setattr(sys, "argv", ["server-cycle", "--output", str(output)])
     def cycle(*args, **kwargs):
-        assert kwargs["limit"] == server_cycle.PROCESS_LIMIT == 5
+        assert kwargs["limit"] == 8
         output.mkdir()
         return {"status": status, "window_complete": False}
 
@@ -744,7 +753,7 @@ def test_queue_only_runs_real_selection_without_collection_or_closing_window(
     original = server_cycle.run_cycle
 
     def run(*args, **kwargs):
-        assert kwargs["limit"] == 5 and kwargs["close_window"] is False
+        assert kwargs["limit"] == (5 if check else 8) and kwargs["close_window"] is False
         assert kwargs["preselect"] and kwargs["lifecycle_due"] and kwargs["first_attempt_deadlines"]
         kwargs["preselect"] = lambda items, limit: ([], {})
         kwargs["process"] = lambda _: {"status": "skipped"}

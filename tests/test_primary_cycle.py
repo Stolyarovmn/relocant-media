@@ -421,6 +421,82 @@ def test_only_safe_rejection_audit_yields_to_first_attempts(
         assert not next_cycle.get("rejection_audit_deferred")
 
 
+@pytest.mark.parametrize("mixed,age,short,shift", [
+    (True, 1, False, True), (False, 1, False, False),
+    (True, 4, False, False), (True, 1, True, False),
+])
+def test_extended_pass_only_moves_nonurgent_audit_for_real_extra_item(
+        queue, tmp_path, mixed, age, short, shift):
+    engine, process = queue
+    with Session(engine) as session:
+        retry, *fresh = session.scalars(select(RawItem.id).order_by(RawItem.id))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        item = RawItem(source_id=media.id, external_id="audit", title="Vest",
+                       url="https://nova.rs/article/audit/", body="Podaci",
+                       published_at=NOW - timedelta(hours=age), published_at_precision="instant")
+        session.add(item)
+        session.flush()
+        audit = item.id
+        session.add(EditorialRun(raw_item_id=audit, delivery_status="pending", evidence={},
+                                 outcome={"status": "skipped", "reason": "ranking_rejected"}))
+        session.flush()
+        state = lifecycle_state(session, audit, now=NOW - timedelta(hours=age))
+        session.commit()
+    due = [retry, audit]
+
+    def handle(raw_id):
+        if raw_id in due:
+            due.remove(raw_id)
+            return {"raw_item_id": raw_id}
+        return process(raw_id)
+
+    def run(folder, extra, now):
+        return run_cycle(engine, city="belgrade", output=tmp_path / folder, now=now,
+            ingest=lambda: {**ingest_ok(), "queue_only": extra}, process=handle, limit=8,
+            lifecycle_due=lambda: (list(due), {audit}), close_window=not extra,
+            first_attempt_deadlines=lambda: {i: NOW + timedelta(hours=4) for i in fresh},
+            preselect=lambda pool, n: (pool[:min(n, 6) if short else n], {"status": "ranked"}))
+
+    result = run("mixed", mixed, NOW)
+    assert result.get("rejection_audit_deferred", False) is shift
+    assert result["queue_selection"]["fresh"] == (7 if shift else 6)
+    assert len(set(result["processed_raw_item_ids"])) == 8
+    assert due == ([audit] if shift else [])
+    if shift:
+        with Session(engine) as session:
+            assert lifecycle_state(session, audit, now=NOW) == state
+        assert audit in run("next-full", False, NOW + timedelta(minutes=25))[
+            "processed_raw_item_ids"]
+
+
+def test_extended_pass_saves_small_imminent_media_group_before_next_collection(queue, tmp_path):
+    engine, process = queue
+    with Session(engine) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = [RawItem(source_id=media.id, external_id=f"imminent-{i}", title=f"Vest {i}",
+                        url=f"https://nova.rs/urgent/{i}/", body=f"Podaci za sektor {i}",
+                        published_at=NOW - timedelta(hours=5), published_at_precision="instant")
+                for i in range(3)]
+        session.add_all(rows)
+        session.flush()
+        urgent = [row.id for row in rows]
+        others = list(session.scalars(select(RawItem.id).where(RawItem.id.not_in(urgent))))
+        session.commit()
+    due = others[:2]
+    deadlines = {i: NOW + timedelta(hours=4) for i in others[2:]}
+    deadlines.update({i: NOW + timedelta(minutes=12) for i in urgent})
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "small", now=NOW,
+        ingest=ingest_ok, process=process, limit=8, newest_first=True,
+        lifecycle_due=lambda: (due, set()), first_attempt_deadlines=lambda: deadlines,
+        preselect=lambda pool, n: ([i for i in pool if i["raw_item_id"] not in urgent][:n], {}),
+        freshness_timezone="Europe/Belgrade")
+    assert result["first_attempts"]["media_30m"] == 3
+    assert set(urgent + due) <= set(result["processed_raw_item_ids"])
+    assert len(result["processed_raw_item_ids"]) == 8
+
+
 def test_media_pressure_outside_shortlist_with_quota_and_two_technical_retries(queue, tmp_path):
     engine, _ = queue
     with Session(engine) as session:
@@ -1097,6 +1173,49 @@ def test_failed_ingestion_cannot_advance_checkpoint_or_call_ai(queue, tmp_path):
         assert run.details["collection_seconds"] == {"city_pages": 20}
         retry = begin_window(session, city="belgrade", now=NOW + timedelta(hours=3))
         assert retry.details["window"] == report["window"]
+
+
+@pytest.mark.parametrize("first,stop", [
+    (True, None), (False, None), (True, "time"), (False, "time"),
+    (True, "quota"), (False, "errors"),
+])
+def test_extended_pass_preserves_unstarted_items(queue, tmp_path, monkeypatch, first, stop):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    limit = 10 if first else 8
+    seen = []
+    elapsed = [0]
+    monkeypatch.setattr("relocant_media.ops.primary_cycle.monotonic", lambda: elapsed[0])
+
+    def handle(raw_id):
+        seen.append(raw_id)
+        if stop == "quota":
+            return {"status": "quota_deferred", "offer_fallback": True}
+        if stop == "errors":
+            raise RuntimeError("проверка ограничения")
+        if stop == "time" and len(seen) == 5:
+            elapsed[0] = 240 if first else 300
+        return process(raw_id)
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "extended", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": first, "queue_first": first},
+        process=handle, lifecycle_due=lambda: ([], set()), limit=limit, continue_on_error=True,
+        first_attempt_deadlines=lambda: {i: NOW + timedelta(hours=4) for i in ids},
+        preselect=lambda pool, n: (pool[:n], {"status": "ranked"}), close_window=not first)
+    assert result["status"] == "PRIMARY_PARTIAL", result
+    assert result["first_attempts"]["selected"] == limit
+    assert len(set(seen)) == len(seen) == (5 if stop else limit)
+    assert result.get("extension_stop") == stop
+    assert result.get("extension_deferred_count", 0) == limit - len(seen)
+    assert result["remaining_eligible_count"] == 12 - len(result["processed_raw_item_ids"])
+    if stop == "quota":
+        assert result["quota_fallback_ids"] == seen
+    if stop:
+        resumed = run_cycle(engine, city="belgrade", output=tmp_path / "resume",
+            now=NOW + timedelta(minutes=30), ingest=ingest_ok, process=process, limit=10,
+            deferred_items=lambda _: set(seen))
+        assert set(resumed["processed_raw_item_ids"]) == set(ids) - set(seen)
 
 
 def test_stage_measurements_are_saved_with_the_cycle(queue, tmp_path, monkeypatch):

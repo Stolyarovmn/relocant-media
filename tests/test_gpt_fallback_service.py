@@ -1586,6 +1586,19 @@ def test_registry_http_endpoint_uses_same_public_checks():
     assert gpt_fallback._public_host("http://www.beograd.rs:80/page") == "beograd.rs"
 
 
+@pytest.mark.parametrize("field", ["lifecycle_fallback_ids", "quota_fallback_ids"])
+def test_extended_primary_preserves_reserve_candidates_without_larger_requests(field):
+    run = SchedulerRun(task_key="editorial-primary:belgrade", task_type="editorial_primary",
+                       city="belgrade", status="partial", started_at=NOW, finished_at=NOW)
+    ids = list(range(1, 11))
+    run.details = {field: ids}
+    assert gpt_fallback._failed_ids(run, NOW) == ids
+    assert gpt_fallback.MAX_CANDIDATES == 5
+    for bad in (ids + [11], ids[1:] + [True], ids[1:] + [2]):
+        run.details = {field: bad}
+        assert gpt_fallback._failed_ids(run, NOW) == []
+
+
 @pytest.mark.parametrize("failure", [None, "network", "transaction"])
 def test_refresh_preserves_unconfirmed_rejection_history_and_original_budget(
     fallback_session, monkeypatch, failure,

@@ -224,7 +224,7 @@ def test_ledger_is_excluded_before_public_and_cli_run_limits(reviewed, monkeypat
     assert [row["id"] for row in status["runs"]] == [visible.id]
 
 
-@pytest.mark.parametrize("ids", [[True], ["1"], [1, 1], [1, 2, 3, 4, 5, 6], [-1]])
+@pytest.mark.parametrize("ids", [[True], ["1"], [1, 1], list(range(1, 12)), [-1]])
 def test_fallback_dispatch_rejects_malformed_lifecycle_lists(fallback_session, ids):
     _, _, cycle = fallback_session
     cycle.details = {"processing_errors": [], "lifecycle_fallback_ids": ids}

@@ -1929,6 +1929,46 @@ def test_series_stops_when_extra_pass_cannot_continue(tmp_path, change):
     assert "queue_series" not in ready
 
 
+@pytest.mark.parametrize("reason", ["isolated_format_error", "recovered_gemini_5xx"])
+def test_one_confirmed_incident_does_not_cancel_other_first_attempts(tmp_path, reason):
+    full = datetime.now(UTC)
+    ready = {"last_editorial_at": full.isoformat(),
+             "finished_at": (full + timedelta(minutes=9)).isoformat(),
+             "queue_series": {"kind": "backlog", "done": 0}}
+    report, calls = _recovered_http_report()
+    report.update(queue_only=True, scope_limited=True, first_attempts={"started": 10},
+                  processed_raw_item_ids=list(range(8, 17)))
+    if reason == "isolated_format_error":
+        # Отдельная карточка ждёт ручной проверки, работа по ней не возобновляется.
+        report["processing_errors"] = [{"raw_item_id": 7, "error_type": "StructuredOutputError",
+                                         "scope": "material_format"}]
+        report["hosted_gpt_fallback"]["materials"][0].update(
+            lifecycle_state="waiting", lifecycle_reason="waiting_for_owner_review_preparation")
+        calls.pop(0)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    pending, why = runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls,
+                                           quota=None)
+    assert pending and why.startswith("queue_pressure_after_")
+    assert ready["queue_series"]["isolated"] is True
+    ready["finished_at"] = (full + timedelta(minutes=15)).isoformat()
+    assert not runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls, quota=None)[0]
+    assert "queue_series" not in ready
+
+
+@pytest.mark.parametrize("seconds,allowed", [(1079, True), (1080, False), (1341, False)])
+def test_next_pass_needs_room_for_the_pause(tmp_path, seconds, allowed):
+    full = datetime.now(UTC)
+    ready = {"last_editorial_at": full.isoformat(),
+             "finished_at": (full + timedelta(seconds=seconds)).isoformat(),
+             "queue_series": {"kind": "backlog", "done": 1}}
+    (tmp_path / "server-report.json").write_text(json.dumps({**_busy_report(), "queue_only": True}))
+    calls = [{"provider": "gemini", "status": "completed", "task": "rank"}]
+    pending, reason = runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls,
+                                              quota=None)
+    assert pending is allowed
+    assert reason == ("queue_pressure" if allowed else "queue_window_closed")
+
+
 def test_queue_series_rejects_stale_or_malformed_state():
     now = datetime.now(UTC)
     full = now - timedelta(minutes=15)
@@ -1982,6 +2022,7 @@ def test_interrupted_projection_has_already_released_writer(context, tmp_path, m
 @pytest.mark.parametrize("offered,chosen,matched,decision", [
     ([12, 13], 12, 1, "skipped"), ([13], 13, 0, None), ([11, 12], 11, 2, "blocked"),
     ([True, 13], False, None, None), ([13, 13], "12", None, None),
+    (list(range(3, 13)), 12, 2, "skipped"), (list(range(2, 13)), 12, None, "skipped"),
 ])
 def test_hosted_gpt_matches_quota_without_exporting_waiting_ids(
     tmp_path, capsys, offered, chosen, matched, decision,

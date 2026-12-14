@@ -377,9 +377,9 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
                                    "error_stage": "provider", "error_phase": "http_error_429",
                                    "media_30m_submitted": 6,
                                    "first_attempt_rescue_scope": "city_source"},
-            "first_attempts": {"selected": 3, "started": 2, "urgent_local": 4,
+            "first_attempts": {"selected": 10, "started": 8, "urgent_local": 4,
                                "urgent_city_source": 1,
-                               "media_30m": 8, "media_selected": 2, "media_started": 6,
+                               "media_30m": 8, "media_selected": 2, "media_started": 11,
                                "media_30m_started": 1,
                                "media_early": 11, "media_early_started": 1,
                                "media_early_route": route,
@@ -418,7 +418,7 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
     assert report["remaining_city_source_deadline_count"] == 0
     assert report["remaining_media_30m_count"] == 4
     assert report["rejection_audit_deferred"] is True
-    assert report["first_attempts"] == {"selected": 3, "started": 2, "urgent_local": 4,
+    assert report["first_attempts"] == {"selected": 10, "started": 8, "urgent_local": 4,
                                         "urgent_city_source": 1,
                                         "media_30m": 8, "media_selected": 2,
                                         "media_30m_started": 1,

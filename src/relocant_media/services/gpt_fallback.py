@@ -36,6 +36,7 @@ from relocant_media.domain.editorial_products import EditorialPresentation
 from relocant_media.domain.freshness import evidence_freshness
 from relocant_media.domain.policy import SOURCE_REPLACED_REASON
 from relocant_media.domain.source_locations import is_public_https_url
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import (
     MAX_CANDIDATE_TEXT,
@@ -149,7 +150,8 @@ def _failed_ids(run: SchedulerRun, now: datetime) -> list[int]:
     result: list[int] = []
     for key in ("flight_review_ids", "lifecycle_fallback_ids"):
         fallback_ids = run.details.get(key)
-        if (isinstance(fallback_ids, list) and len(fallback_ids) <= MAX_CANDIDATES
+        cap = MAX_PRIMARY_ITEMS if key == "lifecycle_fallback_ids" else MAX_CANDIDATES
+        if (isinstance(fallback_ids, list) and len(fallback_ids) <= cap
                 and all(type(raw_id) is int and raw_id > 0 for raw_id in fallback_ids)
                 and len(set(fallback_ids)) == len(fallback_ids)):
             result.extend(raw_id for raw_id in fallback_ids if raw_id not in result)
@@ -167,7 +169,7 @@ def _failed_ids(run: SchedulerRun, now: datetime) -> list[int]:
             result.append(raw_id)
     # Сначала сохраняем порядок уже открытого резерва и ошибок реальных попыток.
     deferred = run.details.get("quota_fallback_ids")
-    if (isinstance(deferred, list) and len(deferred) <= MAX_CANDIDATES
+    if (isinstance(deferred, list) and len(deferred) <= MAX_PRIMARY_ITEMS
             and all(type(i) is int and i > 0 for i in deferred)
             and len(set(deferred)) == len(deferred)):
         result.extend(i for i in deferred if i not in result)
