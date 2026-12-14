@@ -2215,6 +2215,7 @@ def main() -> None:
                 recent = recent_publications(session, "belgrade", now=datetime.now(UTC))
             return preselect_candidates(
                 items, provider, profile=profile, limit=limit, local_place_aliases=local_places,
+                queue_check=args.queue_check,
                 now=datetime.now(UTC), recent_publications=[
                     {"id": str(row["id"]), "title": row["title"], "body": row["body"]}
                     for row in recent[:20]],

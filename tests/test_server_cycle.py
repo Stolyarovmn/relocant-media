@@ -733,6 +733,91 @@ async def test_live_check_works_inside_a_running_event_loop(monkeypatch):
     assert [d.title for d in documents] == ["Guide"]
 
 
+@pytest.mark.parametrize("second", ["ranked", "failed", "invalid", "quota"])
+def test_queue_comparison_retry_before_any_claim(seeded, tmp_path, monkeypatch, second):
+    from pathlib import Path
+
+    from relocant_media.ai.gemini_process import GeminiWorkerError
+    from relocant_media.ingestion.persistence import sync_source
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.sources.registry import load_source_file
+
+    engine, _, _ = seeded
+    output = tmp_path / "recheck"
+    now = datetime.now(UTC)
+    with Session(engine) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = [RawItem(source_id=media.id, external_id=f"check-{i}",
+                        url=f"https://nova.rs/check/{i}/", title=f"Vest broj {i}",
+                        body=f"Detalji sektora {i}", published_at=now - timedelta(hours=1),
+                        ingested_at=now - timedelta(hours=1), published_at_precision="instant")
+                for i in range(12)]
+        session.add_all(rows)
+        session.flush()
+        ids = [row.id for row in rows]
+        session.commit()
+    monkeypatch.setenv("DATABASE_URL", str(engine.url))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setenv("GEMINI_MODEL", "fake-model")
+    monkeypatch.setenv("EDITORIAL_INTAKE_MODE", "batch")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    monkeypatch.setenv("EDITORIAL_SEND_ENABLED", "false")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["server-cycle", "--output", str(output), "--queue-only",
+                                     "--queue-first", "--queue-check"])
+    prompts, claims, delays = [], [], []
+    monkeypatch.setattr("relocant_media.ai.batch_preselection.sleep", delays.append)
+
+    class Worker:
+        def generate_json(self, **kwargs):
+            assert kwargs["task"] == "batch_preselect" and not claims
+            prompts.append(kwargs["prompt"])
+            if len(prompts) == 1 or second in ("failed", "quota"):
+                error = GeminiWorkerError("PRIVATE")
+                error.phase = "http_error_429" if second == "quota" else "http_error_5xx"
+                error.transient_http = second != "quota"
+                raise error
+            if second == "invalid":
+                return '{"ranking":[1,1]}'
+            size = len(json.loads(kwargs["prompt"])["candidates"])
+            return json.dumps({"ranking": list(range(size, 0, -1))})
+
+    original = server_cycle.run_cycle
+
+    def run(*args, **kwargs):
+        kwargs["lifecycle_due"] = lambda: ([], set())
+        kwargs["first_attempt_deadlines"] = lambda: {i: now + timedelta(hours=4) for i in ids}
+        kwargs["process"] = lambda i: claims.append(i) or {"raw_item_id": i, "status": "skipped"}
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(server_cycle, "IsolatedGeminiProvider", lambda *a, **kw: Worker())
+    monkeypatch.setattr(server_cycle, "run_cycle", run)
+    if second != "ranked":
+        monkeypatch.setenv("OPENAI_API_KEY", "fake")
+        monkeypatch.setattr(server_cycle, "_process_hosted_gpt",
+                            lambda *a, **kw: pytest.fail("Нельзя запускать резерв"))
+        monkeypatch.setattr(server_cycle, "publish_pending",
+                            lambda *a, **kw: pytest.fail("Нельзя запускать отправку"))
+    server_cycle.main()
+    report = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
+    calls = [json.loads(line) for line in (output / "ai-calls.jsonl").read_text().splitlines()]
+    assert len(calls) == len(prompts) == (1 if second == "quota" else 2)
+    assert len(set(prompts)) == 1 and delays == ([] if second == "quota" else [1])
+    assert calls[0]["status"] == "failed" and "PRIVATE" not in json.dumps([report, calls])
+    assert all(c["model"] == "fake-model" and c["task"] == "batch_preselect" for c in calls)
+    assert calls[-1]["status"] == ("completed" if second in ("ranked", "invalid") else "failed")
+    assert bool(report.get("queue_recovery_paused")) is (second != "ranked")
+    assert len(set(claims)) == len(claims) == (8 if second == "ranked" else 0)
+    diagnostics = {}
+    pending, reason = _schedule_queue({"queue_series": {"kind": "recheck"}}, output,
+                                      queue_only=True, calls=calls, quota=None,
+                                      diagnostics=diagnostics)
+    assert not pending
+    assert reason == ("queue_pass_complete" if second == "ranked" else "gemini_recheck_paused")
+    assert diagnostics.get("comparison_retry") == (None if second == "quota" else "http_error_5xx")
+
+
 @pytest.mark.parametrize("check", [False, True])
 def test_queue_only_runs_real_selection_without_collection_or_closing_window(
         seeded, tmp_path, monkeypatch, check):

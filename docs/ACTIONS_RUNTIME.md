@@ -308,6 +308,11 @@ single-attempt failure policy without changing watchdogs or scheduling.
 исключает повтор независимо от значения. Правила проверки журнала и продолжения
 очереди приведены в [аудите покрытия](DAILY_COVERAGE_AUDIT.md).
 
+При отдельной проверке восстановления Gemini тот же признак позволяет
+один раз повторить быстрое неудачное сравнение группы. Для ответа с ошибкой
+формата также разрешён один повтор. В сумме не более двух вызовов сравнения
+внутри одного прохода. Ограничения квоты и проверка результата сохраняются.
+
 ## Quota evidence and local cooldown
 
 HTTP 429 alone does not establish RPM, input TPM, RPD, tier or an exact project
