@@ -2253,6 +2253,7 @@ def main() -> None:
             outside_headline_phrases=locality_hints.outside_headline_phrases,
             limit=primary_limit(submissions=args.submissions_only, first_only=args.queue_first,
                                 probe=args.queue_check),
+            extend_media=not (args.submissions_only or args.queue_first or args.queue_check),
             close_window=not args.queue_only,
             preselect=None if args.submissions_only else preselect,
             locality_aliases=profile.geography.city_aliases,

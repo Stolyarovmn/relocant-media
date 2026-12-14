@@ -16,6 +16,7 @@ from relocant_media.domain.city_profile import load_city_profile, load_queue_pla
 from relocant_media.ingestion.persistence import sync_source
 from relocant_media.ops.actions_runtime import _queue_decision
 from relocant_media.ops.primary_cycle import (
+    _media_extension,
     _missed_early_media,
     _recent_gemini_failure,
     _recovery_pool,
@@ -495,6 +496,109 @@ def test_extended_pass_saves_small_imminent_media_group_before_next_collection(q
     assert result["first_attempts"]["media_30m"] == 3
     assert set(urgent + due) <= set(result["processed_raw_item_ids"])
     assert len(result["processed_raw_item_ids"]) == 8
+
+
+@pytest.mark.parametrize("minutes,expected", [
+    (0, [4, 2]), (1, [4, 3]), (5, [5, 3]), (30, [5, 4]), (31, [5]),
+])
+def test_extra_media_include_collection_review_and_reserve_time(minutes, expected):
+    deadlines = {i: NOW + timedelta(minutes=m)
+                 for i, m in enumerate([5, 9, 10, 19, 40, 70, 80, 85])}
+    rows = [{"raw_item_id": i, **({"urgent_media": True} if i < 4 else {"early_media_order": i})}
+            for i in deadlines if i > 0]
+    # №6 уже занят, №7 исключён при проверке свежести. Вторая позиция
+    # с ближайшим сроком должна оставлять пять минут и на разбор, и на GPT.
+    selected = _media_extension(
+        rows, {"status": "ranked", "deferred_ids": list(range(1, 7))}, deadlines, occupied={6},
+        review_at=NOW + timedelta(minutes=minutes), review_budget=timedelta(minutes=5),
+        early_count=5,
+    )
+    assert [row["raw_item_id"] for row in selected] == expected
+
+
+@pytest.mark.parametrize("status,stage,minutes,count,allowed", [
+    ("ranked", None, 50, 1, True), ("ranked", None, 51, 1, False),
+    ("ranked", None, 75, 5, True), ("fallback", "provider", 41, 1, True),
+    ("fallback", "response", 41, 1, False), ("not_needed", None, 41, 1, False),
+])
+def test_extra_media_only_when_eligible_and_at_risk(status, stage, minutes, count, allowed):
+    rows = [{"raw_item_id": 1, "early_media_order": 0}, {"raw_item_id": 2}]
+    selected = _media_extension(
+        rows, {"status": status, "error_stage": stage, "deferred_ids": [1, 2, 3]},
+        {i: NOW + timedelta(minutes=minutes) for i in (1, 2, 3)}, occupied=set(),
+        review_at=NOW, review_budget=timedelta(minutes=5), early_count=count,
+    )
+    assert selected == (rows[:1] if allowed else [])
+
+
+@pytest.mark.parametrize("mixed,stop", [
+    (False, None), (True, None), (False, "quota"), (False, "reserve_deadline"),
+])
+def test_media_extension_keeps_base_eight_and_records_only_real_attempts(
+        queue, tmp_path, mixed, stop):
+    from relocant_media.ai.gemini_process import GeminiWorkerError
+
+    engine, _ = queue
+    with Session(engine) as session:
+        existing = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        ids = []
+        for i, minutes in enumerate([9, 13, 14, 15, 16, 17, 18, 42, 46, 50, 60, 75]):
+            stamp = NOW - timedelta(minutes=360 - minutes)
+            row = RawItem(source_id=media.id, external_id=f"queue-{i}", title=f"Vest broj {i}",
+                          url=f"https://nova.rs/news/{i}/", body=f"Detalji sektora {i}",
+                          ingested_at=stamp, published_at=stamp, published_at_precision="instant")
+            session.add(row)
+            session.flush()
+            lifecycle_state(session, row.id, now=stamp)
+            ids.append(row.id)
+        session.commit()
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=NOW)
+    calls = []
+
+    def choose(pool, n):
+        # Одна позиция модели сохраняется за материалом из другого источника.
+        selected = [next(row for row in pool if row["raw_item_id"] == existing[2])]
+        assert n == 1
+        return selected, {"status": "ranked", "selected_ids": [existing[2]],
+                          "deferred_ids": [row["raw_item_id"] for row in pool
+                                           if row not in selected]}
+
+    def process(raw_id):
+        calls.append(raw_id)
+        if stop == "reserve_deadline" and raw_id == ids[0]:
+            error = GeminiWorkerError()
+            error.phase = "http_error_5xx"
+            raise error
+        if stop == "quota" and len(calls) == 8:
+            return {"status": "quota_deferred"}
+        if raw_id in existing:
+            return {"raw_item_id": raw_id}
+        return runtime.process(raw_id, lambda _: {"status": "skipped"})
+
+    result = run_cycle(
+        engine, city="belgrade", output=tmp_path / "extra", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": mixed}, process=process,
+        limit=8, extend_media=True, newest_first=True, close_window=not mixed,
+        continue_on_error=True,
+        lifecycle_due=lambda: (existing[:2], set()), preselect=choose,
+        first_attempt_deadlines=lambda: runtime.reconcile().first_attempt_deadlines,
+        freshness_timezone="Europe/Belgrade",
+    )
+    assert set(calls[:8]) == set(existing[:3] + ids[:5])
+    batch = result["batch_preselection"]
+    assert batch["media_extension_ids"] == [ids[7], ids[5]]
+    assert len(set(batch["full_review_ids"])) == 10
+    assert not set(batch["full_review_ids"]).intersection(batch["deferred_ids"])
+    assert calls[8:] == ([] if stop else [ids[7], ids[5]])
+    attempts = result["first_attempts"]
+    assert attempts["media_extra_selected"] == 2
+    assert attempts["media_extra_started"] == (0 if stop else 2)
+    assert attempts["media_extra_early_started"] == (0 if stop else 1)
+    if stop:
+        assert result["extension_stop"] == stop and result["extension_deferred_count"] == 2
+        assert set(batch["media_extension_ids"]) <= set(runtime.reconcile().first_attempt_deadlines)
 
 
 def test_media_pressure_outside_shortlist_with_quota_and_two_technical_retries(queue, tmp_path):
