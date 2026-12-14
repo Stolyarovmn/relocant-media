@@ -221,6 +221,18 @@ def run_cycle(
             (output / "ingest.json").write_text(json.dumps(collection), encoding="utf-8")
             isolated: set[int] = set()
             queue_only = collection.get("queue_only") is True
+            queue_first = queue_only and collection.get("queue_first") is True
+            queue_check = queue_first and collection.get("queue_check") is True
+            if queue_first:
+                if (not lifecycle_due or not preselect or not first_attempt_deadlines
+                        or close_window or submissions_only or allowed_items or defer_failed_batch):
+                    raise ValueError("Для первых попыток требуется отдельный разбор очереди")
+                heartbeat["queue_first"] = True
+                # Весь список повторов по-прежнему исключается из обычного отбора.
+                # Его обрабатывают полные и смешанные проходы.
+                lifecycle_retry_slots = 0
+                reassessment_ids = None
+                lifecycle_fallback_items = None
             previous = None
             if queue_only or (preselect and not submissions_only and first_attempt_deadlines):
                 # У приёма обращений другой ключ. Он не отменяет обязательный возврат проверки.
@@ -273,7 +285,8 @@ def run_cycle(
                     until=aware_datetime(window["until"]),
                     limit=30 if preselect else max(1, normal_limit), newest_first=newest_first,
                     priority_raw_ids=priority_ids,
-                    allowed_raw_ids=allowed, excluded_raw_ids=deferred,
+                    allowed_raw_ids=set(deadlines or {}) if queue_first else allowed,
+                    excluded_raw_ids=deferred,
                     recent_source_counts=recent_source_counts() if recent_source_counts else None,
                     locality_aliases=locality_aliases,
                     local_place_aliases=local_place_aliases,
@@ -486,6 +499,12 @@ def run_cycle(
                 ]
                 manifest["candidate_count"] = len(manifest["candidates"])
                 heartbeat["lifecycle_due_count"] = len(due)
+            if queue_check and heartbeat["batch_preselection"].get("status") != "ranked":
+                # Без подтверждённого ответа Gemini даже защищённые позиции
+                # остаются до следующего полного цикла. Не расходуем попытки.
+                heartbeat["queue_recovery_paused"] = True
+                manifest["candidates"] = []
+                manifest["candidate_count"] = 0
             if early_ids:
                 manifest["candidates"].sort(key=lambda item: item["raw_item_id"] not in early_ids)
             reassessments = sum(c.get("reassessment") is True for c in manifest["candidates"])
@@ -535,6 +554,11 @@ def run_cycle(
                     if result.get("offer_fallback") is True and raw_id not in quota_fallback:
                         quota_fallback.append(raw_id)
                     continue
+                # Ошибку проверки отказа жизненный цикл может сам передать GPT.
+                # Это отдельный маршрут, не исключение в processing_errors.
+                if (result.get("status") == "waiting_fallback"
+                        and result.get("reason") == "rejection_audit_model_unavailable"):
+                    heartbeat.setdefault("deferred_audit_ids", []).append(raw_id)
                 (output / f"editorial-{raw_id}.json").write_text(
                     json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
                 if result.get("replaced_unavailable_raw_item_id") == raw_id:

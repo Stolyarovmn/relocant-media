@@ -1306,6 +1306,46 @@ def test_primary_records_exhausted_attempts_without_requesting_gpt_again(queue, 
         assert _fallback_required({**report, **change})
 
 
+@pytest.mark.parametrize(("check", "status", "slots"), [
+    (False, "ranked", 5), (True, "ranked", 5), (True, "fallback", 0), (True, "not_needed", 0),
+])
+def test_fresh_queue_has_own_capacity_and_waits_for_confirmed_comparison(
+        queue, tmp_path, check, status, slots):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    retries = ids[:2]
+    reserve = ids[2]
+    fresh = set(ids[3:])
+
+    def preselect(pool, count):
+        return pool[:count], {"status": status}
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "fresh", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": True, "queue_first": True,
+                        "queue_check": check},
+        process=process, lifecycle_due=lambda: (retries, set()),
+        first_attempt_deadlines=lambda: {i: NOW + timedelta(hours=4) for i in fresh | {reserve}},
+        deferred_items=lambda session: {reserve},
+        reassessment_ids=lambda: pytest.fail("Пересмотр занимает чужое место"),
+        lifecycle_fallback_items=lambda: {reserve}, preselect=preselect, close_window=False)
+    assert result["status"] == "PRIMARY_PARTIAL", result
+    assert result["queue_selection"] == {
+        "fresh": slots, "retries_and_audits": 0, "reassessments": 0}
+    assert len(result["processed_raw_item_ids"]) == slots
+    assert set(result["processed_raw_item_ids"]) <= fresh
+    assert result["first_attempts"]["selected"] == slots
+    assert result["remaining_due_count"] == 2
+    assert not result.get("lifecycle_fallback_ids")
+    assert bool(result.get("queue_recovery_paused")) is (slots == 0)
+    assert not result["window_complete"]
+
+    full = run_cycle(engine, city="belgrade", output=tmp_path / "next-full",
+                     now=NOW + timedelta(minutes=30), refresh_until=True, ingest=ingest_ok,
+                     process=process, lifecycle_due=lambda: (retries, set()))
+    assert full["processed_raw_item_ids"][:2] == retries
+
+
 def test_only_the_next_queue_pass_skips_the_invalid_review(queue, tmp_path):
     engine, process = queue
     attempted = []

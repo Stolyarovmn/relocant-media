@@ -1622,6 +1622,203 @@ def test_auto_queue_pass_is_bounded_and_does_not_move_full_collection(
     assert store.state["queue_pass_pending"] is False
 
 
+def _busy_report(count=30):
+    return {"status": "PRIMARY_PARTIAL", "processing_errors": [], "run_id": 213,
+            "processed_raw_item_ids": [1, 2, 3, 4, 5], "first_attempts": {"started": 3},
+            "remaining_eligible_count": count, "gpt_deferred_count": 0}
+
+
+def _queue_worker(monkeypatch, report, calls):
+    commands = []
+
+    def child(command, env):
+        commands.append(command)
+        if "--output" in command:
+            path = Path(command[command.index("--output") + 1])
+            path.mkdir()
+            body = {**report, "queue_only": "--queue-only" in command}
+            (path / "server-report.json").write_text(json.dumps(body))
+            (path / "ai-calls.jsonl").write_text("\n".join(map(json.dumps, calls)))
+        return 0
+
+    monkeypatch.setattr(runtime, "run_child", child)
+    return commands
+
+
+def test_large_queue_alternates_with_intake_and_preserves_full_clock(
+        context, tmp_path, monkeypatch):
+    store, _ = context
+    clock = [datetime.now(UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(runtime, "datetime", Clock)
+    commands = _queue_worker(monkeypatch, _busy_report(), [
+        {"provider": "gemini", "status": "completed", "task": "rank"}])
+    start = clock[0]
+    for minute, mode in [(0, "full"), (4, "intake"), (5, "fresh"), (9, "intake"),
+                         (11, "mixed"), (15, "intake"), (18, "fresh"), (19, "intake"),
+                         (22, "intake"), (30, "full")]:
+        clock[0] = start + timedelta(minutes=minute)
+        assert execute(context, tmp_path / str(minute), monkeypatch, mode="auto") == 0
+        cmd = commands[-1]
+        assert ("--queue-only" in cmd) == (mode in ("fresh", "mixed"))
+        assert ("--queue-first" in cmd) == (mode == "fresh")
+        assert cmd[2].endswith("intake_batch") == (mode == "intake")
+        assert store.state["last_editorial_at"] == (clock[0] if minute == 30 else start).isoformat()
+        if minute == 18:
+            assert not store.state["queue_pass_pending"]
+
+
+@pytest.mark.parametrize("phase", ["http_error_429", "http_error_5xx"])
+def test_recheck_only_after_pause_and_intake(context, tmp_path, monkeypatch, phase, capsys):
+    store, _ = context
+    clock = [datetime.now(UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(runtime, "datetime", Clock)
+    report = _busy_report()
+    report.update(processed_raw_item_ids=[], quota_deferred_count=5 if phase.endswith("429") else 0,
+                  batch_preselection={"status": "fallback", "error_phase": phase,
+                                      "error_type": "GeminiWorkerError", "error_stage": "provider"})
+    calls = [{"provider": "gemini", "status": "failed", "error_phase": phase,
+              "quota": {"retry_seconds": 55}, "task": "batch_preselect"}]
+    commands = _queue_worker(monkeypatch, report, calls)
+    assert execute(context, tmp_path / "full", monkeypatch, mode="auto") == 0
+    assert store.state["queue_pass_pending"]
+    clock[0] += timedelta(minutes=8)
+    assert execute(context, tmp_path / "intake", monkeypatch, mode="auto") == 0
+    assert commands[-1][2].endswith("intake_batch")
+    clock[0] += timedelta(minutes=3)
+    report["queue_recovery_paused"] = True
+    assert execute(context, tmp_path / "check", monkeypatch, mode="auto") == 0
+    assert {"--queue-only", "--queue-first", "--queue-check"} <= set(commands[-1])
+    assert not store.state["queue_pass_pending"]
+    assert "gemini_recheck_paused" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("problem", "expected"), [
+    ("none", True), ("quota_day", False), ("quota_unknown", False), ("long_wait", False),
+    ("no_delay", False), ("short_queue", False), ("mixed", False), ("failed_reserve", False),
+    ("different_task", False), ("truncated", False), ("no_quota", False),
+])
+def test_queue_recheck_requires_evidence_of_a_temporary_failure(problem, expected):
+    report = _busy_report()
+    report.update(batch_preselection={"status": "fallback", "error_stage": "provider",
+        "error_type": "GeminiWorkerError", "error_phase": "http_error_429"})
+    calls = [{"status": "failed", "error_phase": "http_error_429", "provider": "gemini",
+              "task": "batch_preselect"}]
+    quota = {"reports": [{"retry_seconds": 55, "limits": [{"period": "minute"}]}]}
+    if problem.startswith("quota_"):
+        quota["reports"][0]["limits"][0]["period"] = problem.removeprefix("quota_")
+    elif problem == "long_wait":
+        quota["reports"][0]["retry_seconds"] = 601
+    elif problem == "no_delay":
+        del quota["reports"][0]["retry_seconds"]
+    elif problem == "short_queue":
+        report.update(remaining_eligible_count=10, gpt_deferred_count=1)
+    elif problem == "mixed":
+        calls.append({"status": "failed", "provider": "openai"})
+    elif problem == "failed_reserve":
+        report["hosted_gpt_fallback"] = {"status": "budget_or_provider_unavailable"}
+    elif problem == "different_task":
+        calls[0]["task"] = "rank"
+    elif problem == "truncated":
+        calls *= 200
+    elif problem == "no_quota":
+        quota = None
+    assert runtime.queue_cadence.can_recheck(report, calls, quota) is expected
+
+
+@pytest.mark.parametrize("problem", ["none", "wrong_id", "not_deferred", "other_task",
+                                      "duplicate", "pending", "no_audit_call", "other_phase"])
+def test_fallback_for_rejection_review_is_separate_from_primary_errors(problem):
+    report = _busy_report(57)
+    report.update(processing_errors=[{"raw_item_id": i, "error_type": "GeminiWorkerError",
+        "error_phase": "http_error_5xx"} for i in [6, 7]], lifecycle_fallback_ids=[1, 2],
+        deferred_audit_ids=[1])
+    audit = {"raw_item_id": 1, "status": "blocked", "lifecycle_state": "blocked"}
+    report["hosted_gpt_fallback"] = {"status": "processed", "materials": [audit]}
+    calls = [{"status": "failed", "provider": "gemini", "task": task,
+              "error_phase": "http_error_5xx"} for task in ["audit_rejection", "rank", "rank"]]
+    if problem == "wrong_id":
+        audit["raw_item_id"] = 2
+    elif problem == "not_deferred":
+        report["lifecycle_fallback_ids"] = [2]
+    elif problem == "other_task":
+        calls[0]["task"] = "rank"
+    elif problem == "duplicate":
+        calls.insert(0, calls[0])
+    elif problem == "pending":
+        audit["lifecycle_state"] = "waiting"
+    elif problem == "no_audit_call":
+        calls.pop(0)
+    elif problem == "other_phase":
+        calls[0]["error_phase"] = "http_error_429"
+    assert runtime.queue_cadence.can_recheck(report, calls, None) is (problem == "none")
+
+
+def test_two_gemini_5xx_only_allow_one_gated_comparison(tmp_path):
+    report = _busy_report(47)
+    report["processing_errors"] = [{"raw_item_id": i, "error_type": "GeminiWorkerError",
+        "error_phase": "http_error_5xx", "scope": "gemini_5xx"} for i in [6, 7]]
+    report["hosted_gpt_fallback"] = {"status": "processed", "materials": [
+        {"raw_item_id": 6, "status": "human_review"}, {"raw_item_id": 7, "status": "blocked"}]}
+    calls = [{"status": "failed", "provider": "gemini", "task": "rank",
+              "error_phase": "http_error_5xx"}] * 2
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert not runtime._queue_decision(tmp_path, calls=calls)[0]
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert not runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls,
+                                       quota=None)[0]
+    assert not runtime.queue_cadence.can_recheck(report, calls[1:], None)
+
+
+@pytest.mark.parametrize("change", ["no_progress", "small", "missing", "no_provider", "quota"])
+def test_series_stops_when_extra_pass_cannot_continue(tmp_path, change):
+    report = {**_busy_report(), "queue_only": True}
+    calls = [{"provider": "gemini", "task": "rank", "status": "completed"}]
+    if change == "no_progress":
+        report["first_attempts"]["started"] = 0
+    elif change == "small":
+        report["remaining_eligible_count"] = 4
+    elif change == "missing":
+        del report["queue_only"]
+    elif change == "no_provider":
+        calls.clear()
+    elif change == "quota":
+        report["quota_deferred_count"] = 1
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"queue_series": {"kind": "backlog", "done": 0}}
+    assert not runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls,
+                                       quota=None)[0]
+    assert "queue_series" not in ready
+
+
+def test_queue_series_rejects_stale_or_malformed_state():
+    now = datetime.now(UTC)
+    full = now - timedelta(minutes=15)
+    last = now - timedelta(minutes=5)
+    series = {"full": full.isoformat(), "last": last.isoformat(), "done": 1, "kind": "backlog"}
+    state = {"last_editorial_at": full.isoformat(), "queue_series": series,
+             "last_intake_ok_at": now.isoformat(), "queue_pass_pending": True}
+    assert runtime.queue_pass_due(state, now)
+    assert not runtime.queue_pass_due(state, now + timedelta(minutes=7))
+    for update in ({"full": "stale"}, {"last": None}, {"done": False}, {"done": 3},
+                   {"kind": "recheck"}, {"last": now.isoformat()}, {"last": "invalid"}):
+        state["queue_series"] = {**series, **update}
+        assert not runtime.queue_pass_due(state, now)
+
+
 def test_intake_quota_cancels_already_pending_pass(context, tmp_path, monkeypatch):
     store, _ = context
     store.state.update(queue_pass_pending=True,

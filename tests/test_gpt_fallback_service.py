@@ -180,6 +180,17 @@ def fallback_session():
     engine.dispose()
 
 
+def test_fresh_queue_leaves_previous_gpt_work_for_regular_pass(fallback_session):
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+
+    session, raw, run = fallback_session
+    result = run_hosted_fallback(session.get_bind(), run.id + 100, current_only=True,
+        prepare=lambda _: pytest.fail("Старое задание"), clock=lambda: NOW,
+        check_access=lambda: pytest.fail("Обращение к провайдеру"), can_start=lambda: True)
+    assert result == {"status": "no_pending_candidates", "materials": []}
+    assert raw.id in gpt_fallback.pending_gpt_ids(session, now=NOW)
+
+
 def test_hosted_fallback_uses_reserved_attempt_and_keeps_saved_decision(fallback_session):
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
 

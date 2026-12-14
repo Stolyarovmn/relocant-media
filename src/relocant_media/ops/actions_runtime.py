@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 from relocant_media.ai.batch_preselection import provider_handoff
 from relocant_media.ai.package import EditorialPackage, canonical_json
 from relocant_media.ai.quota_diagnostics import safe_quota
+from relocant_media.ops import queue_cadence
 from relocant_media.ops.belgrade_digests import (
     DIGEST_ATTEMPT_KEYS,
     DIGEST_SKIP_REASONS,
@@ -1044,12 +1045,15 @@ def editorial_due(state: dict[str, Any], now: datetime) -> bool:
 
 
 def queue_pass_due(state: dict[str, Any], now: datetime) -> bool:
-    """Один добавочный проход между сборами, только после успешного приёма заявок."""
+    """Между любыми двумя разборами обязателен успешный приём заявок."""
     full = parse_state_timestamp(state.get("last_editorial_at"), now)
     intake = parse_state_timestamp(state.get("last_intake_ok_at"), now)
-    return (state.get("queue_pass_pending") is True
-            and full is not None and intake is not None and full < intake <= now
-            and timedelta(minutes=10) <= now - full < timedelta(minutes=20))
+    if (state.get("queue_pass_pending") is not True or full is None or intake is None
+            or not full < intake <= now):
+        return False
+    if "queue_series" in state:
+        return queue_cadence.series_due(state["queue_series"], full, intake, now)
+    return timedelta(minutes=10) <= now - full < timedelta(minutes=20)
 
 
 def _failed_calls(calls: object) -> bool:
@@ -1058,15 +1062,26 @@ def _failed_calls(calls: object) -> bool:
                    or call.get("error_phase") for call in calls))
 
 
-def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple[bool, str]:
-    """Причина для журнала не содержит идентификаторов и данных материалов."""
+def _queue_report(directory: Path) -> dict[str, Any]:
     try:
         report = json.loads((directory / "server-report.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
+def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple[bool, str]:
+    return _queue_eligibility(_queue_report(directory), calls=calls)
+
+
+def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
+                       series: bool = False) -> tuple[bool, str]:
+    """Причина для журнала не содержит идентификаторов и данных материалов."""
+    if not report:
         return False, "invalid_report"
-    if not isinstance(report, dict) or report.get("status") != "PRIMARY_PARTIAL":
+    if report.get("status") != "PRIMARY_PARTIAL":
         return False, "no_partial_queue"
-    if report.get("queue_only"):
+    if report.get("queue_only") and not series:
         return False, "queue_pass_complete"
     if report.get("quota_deferred_count"):
         return False, "primary_quota_cooldown"
@@ -1119,16 +1134,9 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
                     or not all(type(i) is int and i > 0 for i in processed)):
                 return False, "fallback_error"
             failed_id = reserve_id
-    remaining = report.get("remaining_eligible_count")
-    deferred = report.get("gpt_deferred_count")
-    if type(remaining) is not int or type(deferred) is not int or min(remaining, deferred) < 0:
+    available = queue_cadence.available_events(report)
+    if available is None:
         return False, "invalid_counts"
-    # Older checkpoints only counted raw IDs. New scans count the intersection
-    # of the GPT reserve with the remaining events, once per fully deferred event.
-    held = report.get("remaining_gpt_event_count", deferred)
-    if type(held) is not int or not 0 <= held <= deferred:
-        return False, "invalid_counts"
-    available = remaining - held
     reason = "recovered_claims_5xx" if claims_recovered else "backlog"
     if failed_id is not None:
         if primary.get("excluded_from_queue") is not True:
@@ -1147,6 +1155,42 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
             return True, "local_deadline"
         return False, "insufficient_backlog"
     return True, reason
+
+
+def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
+                    calls: list[Any], quota: dict[str, Any] | None) -> tuple[bool, str]:
+    previous = ready.pop("queue_series", {})
+    report = _queue_report(directory)
+    done = 0
+    if queue_only:
+        # Серия проверена при выборе запуска. Старые одиночные проходы и
+        # проверка после сбоя никогда не продлевают сами себя.
+        if previous.get("kind") == "recheck" and report.get("queue_recovery_paused"):
+            return False, "gemini_recheck_paused"
+        if previous.get("kind") != "backlog":
+            return False, "queue_pass_complete"
+        done = previous["done"] + 1
+        if done >= queue_cadence.MAX_EXTRA_PASSES:
+            return False, "queue_limit"
+    if queue_only and report.get("queue_only") is not True:
+        return False, "invalid_report"
+    pending, reason = _queue_eligibility(report, calls=calls, series=queue_only)
+    if quota is not None:
+        pending, reason = False, "model_or_observation_failure"
+    if not queue_only and not pending and queue_cadence.can_recheck(report, calls, quota):
+        kind = "recheck"
+    elif (pending and reason == "backlog" and queue_cadence.made_progress(report, calls)
+          and (queue_only or (queue_cadence.available_events(report) or 0)
+               >= queue_cadence.LARGE_QUEUE)):
+        kind = "backlog"
+    elif queue_only:
+        return False, "queue_pass_complete" if pending else reason
+    else:
+        return pending, reason
+    full = ready["last_editorial_at"]
+    ready["queue_series"] = {"kind": kind, "full": full, "done": done,
+                             "last": ready["finished_at"] if queue_only else full}
+    return True, "gemini_recheck" if kind == "recheck" else "queue_pressure"
 
 
 def private_quota_observation(directory: Path) -> dict[str, Any] | None:
@@ -1242,11 +1286,16 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     ingress_config(state.get("intake_state", {}))
     _runtime_phase("state_read_verified")
     queue_only = False
+    queue_first = queue_check = False
     if mode == "auto":
         now = datetime.now(UTC)
         queue_only = queue_pass_due(state, now)
         mode = "editorial" if editorial_due(state, now) or queue_only else "intake"
         if queue_only:
+            if "queue_series" in state:
+                series = state["queue_series"]
+                queue_check = series["kind"] == "recheck"
+                queue_first = series["done"] in (0, 2)
             _runtime_phase("queue_pass_selected")
     slot = (due_digest_slot(datetime.now(UTC)) if mode in {"digest", "editorial", "intake"}
             and environment.get("GITHUB_ACTIONS") == "true"
@@ -1453,6 +1502,10 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                    "--output", str(run_dir)]
         if queue_only:
             command.append("--queue-only")
+            if queue_first:
+                command.append("--queue-first")
+            if queue_check:
+                command.append("--queue-check")
         if mode == "discovery":
             command.append("--submissions-only")
             env["EDITORIAL_PRIVATE_FEEDBACK_ENABLED"] = "false"
@@ -1565,17 +1618,18 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     model_failure = observation_failed or _failed_calls(calls)
     if mode == "editorial":
         ready["queue_pass_pending"] = False
-        if queue_only:
-            queue_reason = "queue_pass_complete"
-        elif (quota_observation is not None or observation_failed or observed_run is None
-              or not isinstance(calls, list)):
+        if observation_failed or observed_run is None or not isinstance(calls, list):
             queue_reason = "model_or_observation_failure"
         elif code == 0:
-            ready["queue_pass_pending"], queue_reason = _queue_decision(run_dir, calls=calls)
+            ready["queue_pass_pending"], queue_reason = _schedule_queue(
+                ready, run_dir, queue_only=queue_only, calls=calls, quota=quota_observation)
+        if not ready["queue_pass_pending"]:
+            ready.pop("queue_series", None)
     elif mode == "intake":
         ready["last_intake_ok_at"] = ready["finished_at"] if code == 0 else None
         if quota_observation is not None or (observed_run is not None and model_failure):
             ready["queue_pass_pending"] = False
+            ready.pop("queue_series", None)
     if quota_observation is not None:
         ready["last_quota_observation"] = {
             **quota_observation, "run_id": environment.get("GITHUB_RUN_ID")}
@@ -1598,7 +1652,9 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     _runtime_phase("state_committed")
     if mode == "editorial":
         print(json.dumps({"queue_pass": {"pending": ready["queue_pass_pending"],
-                                        "reason": queue_reason}}), flush=True)
+            "reason": queue_reason, "first_only": queue_first, "recheck": queue_check,
+            "number": state.get("queue_series", {}).get("done", 0) + 1 if queue_only else 0}}),
+            flush=True)
         _report_hosted_gpt(run_dir)
     if (mode in {"editorial", "drain"} and code == 0
             and environment.get("GITHUB_ACTIONS") == "true"
