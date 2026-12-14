@@ -15,7 +15,7 @@ from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import evidence_freshness, resolved_disruption
 
 MAX_CANDIDATES = 30
-POLICY_VERSION = "batch-preselection-v10"
+POLICY_VERSION = "batch-preselection-v11"
 _LOCAL_PROGRAM_TYPES = frozenset({
     "official_venue_events", "official_events", "official_sports_news",
 })
@@ -261,7 +261,27 @@ def preselect_candidates(
     # При сбое провайдера нет ранжирования. В том же проверенном списке
     # выбираем по ближайшему сроку без нового запроса и без снятия ошибки.
     provider_failed = audit["status"] == "fallback" and provider_handoff(audit)
+    # При нагрузке оставляем модели выбор из ближайших новостей. Если сравнение
+    # недоступно, берём ближайший срок. Переносим только одну далёкую тему СМИ.
+    if audit["status"] == "ranked" or provider_failed:
+        urgent = [i for i in ordered_ids
+                  if type(by_id[i].get("media_pressure_order")) is int
+                  and by_id[i]["media_pressure_order"] >= 0
+                  and (provider_failed or by_id[i].get("queue_deadline_30m") is True
+                       or by_id[i].get("after_gemini_failure") is True)]
+        if urgent and not set(urgent).intersection(ordered_ids[:limit]):
+            later = next((idx for idx in reversed(range(limit))
+                          if by_id[ordered_ids[idx]].get("long_window_media") is True), None)
+            if later is not None:
+                choice = (min(urgent, key=lambda i: by_id[i]["media_pressure_order"])
+                          if provider_failed else urgent[0])
+                ordered_ids.remove(choice)
+                displaced = ordered_ids[later]
+                ordered_ids[later] = choice
+                ordered_ids.insert(limit, displaced)
+                audit["pressure_media_id"] = choice
     if ((audit["status"] == "ranked" or provider_failed)
+            and "pressure_media_id" not in audit
             and not any("early_media_order" in by_id[i] for i in ordered_ids[:limit])):
         later = next((idx for idx in reversed(range(limit))
                       if by_id[ordered_ids[idx]].get("later_media") is True), None)

@@ -872,6 +872,23 @@ def _report_hosted_gpt(run_dir: Path) -> None:
     summary = {"status": result["status"], **_counters(result, ("model_calls",)),
                "decisions": {status: count for status, count in counts.items() if count},
                "materials": rows}
+    # Резерв может обработать и тему, на которой возникла ошибка, и отложенные
+    # после неё. Сверяем конкретные записи этого прохода без вывода списка ожидания.
+    offered = value.get("quota_fallback_ids")
+    if (isinstance(offered, list) and 0 < len(offered) <= 5
+            and all(type(key) is int and key > 0 for key in offered)
+            and len(set(offered)) == len(offered)):
+        summary["quota_matched_count"] = len(set(offered).intersection(
+            row["raw_item_id"] for row in rows))
+    batch = value.get("batch_preselection")
+    attempts = value.get("first_attempts")
+    if (isinstance(batch, dict) and isinstance(attempts, dict)
+            and "media_pressure_seconds" in attempts):
+        chosen = batch.get("pressure_media_id")
+        if type(chosen) is int and chosen > 0:
+            matches = [row["status"] for row in rows if row["raw_item_id"] == chosen]
+            if len(matches) == 1:
+                summary["media_pressure_status"] = matches[0]
     if result["status"] == "budget_or_provider_unavailable" and result.get("stop_reason") in (
         "call_budget", "time_budget", "provider_unavailable",
     ):

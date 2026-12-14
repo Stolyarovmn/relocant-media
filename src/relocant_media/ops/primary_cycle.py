@@ -86,6 +86,23 @@ def _missed_early_media(previous: dict[str, Any] | None) -> bool:
             and attempts.get("media_early_route") not in ("after_miss", "fallback_after_miss"))
 
 
+def _recent_gemini_failure(previous: dict[str, Any] | None, now: datetime) -> bool:
+    if not previous or not isinstance(window := previous.get("window"), dict):
+        return False
+    try:
+        elapsed = now - aware_datetime(window.get("until", ""))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not timedelta(0) < elapsed <= timedelta(hours=1):
+        return False
+    errors = previous.get("processing_errors")
+    return isinstance(errors, list) and any(
+        isinstance(row, dict) and row.get("error_type") == "GeminiWorkerError"
+        and row.get("error_phase") in ("http_error_429", "http_error_5xx")
+        for row in errors
+    )
+
+
 def begin_window(
     session: Session, *, city: str, now: datetime, refresh_until: bool = False,
     submissions_only: bool = False,
@@ -272,6 +289,7 @@ def run_cycle(
             protected_count = 0
             early_ids: set[int] = set()
             advanced_media_id = None
+            pressure_media_id = None
             if preselect is not None:
                 next_stage("batch_preselection")
                 candidates = manifest["candidates"]
@@ -352,6 +370,10 @@ def run_cycle(
                     for row in pool:
                         if row.get("later_local_media") is True:
                             row["later_media"] = True
+                if _recent_gemini_failure(previous, now):
+                    for row in pool:
+                        if "media_pressure_order" in row:
+                            row["after_gemini_failure"] = True
                 selected, audit = preselect(pool, batch_slots)
                 if advanced_media_id is None:
                     advanced_media_id = audit.get("advanced_media_id")
@@ -420,6 +442,14 @@ def run_cycle(
                     # До возможной паузы по квоте успеваем начать срочные темы.
                     early_ids = {item["raw_item_id"]
                                  for item in manifest["candidates"][:protected_count]}
+                for item in selected:
+                    if ("media_pressure_order" in item
+                            and item["raw_item_id"] == audit.get("pressure_media_id")):
+                        pressure_media_id = item["raw_item_id"]
+                        # Переносим вместе с защищёнными темами только первый выбор.
+                        # Нельзя обойти более высокие позиции, в том числе перекрытия.
+                        if early_ids and item is selected[0]:
+                            early_ids.add(pressure_media_id)
                 manifest["candidate_count"] = len(manifest["candidates"])
                 heartbeat["batch_preselection"] = manifest["batch_preselection"]
             if reassessment_ids is not None and not gpt_waiting:
@@ -522,6 +552,7 @@ def run_cycle(
                     started = 0
                     early_media_started = 0
                     advanced_media_started = 0
+                    pressure_media_started = 0
                     media_started = 0
                     media_30m_started = 0
                     before_collection = aware_datetime(window["until"]) + NEXT_COLLECTION_WINDOW
@@ -530,6 +561,7 @@ def run_cycle(
                         attempts = record.details.get("attempts") if record else None
                         if type(attempts) is int and attempts > 0:
                             started += 1
+                            pressure_media_started += int(first_id == pressure_media_id)
                             if first_id in early_media_ids:
                                 early_media_started += 1
                                 advanced_media_started += int(first_id == advanced_media_id)
@@ -556,6 +588,14 @@ def run_cycle(
                             0, int((closest - aware_datetime(window["until"])).total_seconds()))
                     if route_name := manifest.get("media_early_route"):
                         heartbeat["first_attempts"]["media_early_route"] = route_name
+                    if pressure_media_id is not None and pressure_media_id in first_ids:
+                        heartbeat["first_attempts"].update(
+                            media_pressure_seconds=int(
+                                (deadlines[pressure_media_id]
+                                 - aware_datetime(window["until"])).total_seconds()),
+                            media_pressure_started=pressure_media_started,
+                            media_pressure_offered=int(pressure_media_id in quota_fallback),
+                        )
                     if advanced_media_started and advanced_media_id is not None:
                         heartbeat["first_attempts"]["media_advanced_seconds"] = int(
                             (deadlines[advanced_media_id] - aware_datetime(window["until"]))

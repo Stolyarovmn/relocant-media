@@ -110,6 +110,42 @@ def test_queue_deadline_is_a_bounded_tiebreaker_only():
     assert "PRIVATE" not in prompt
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_media_pressure_keeps_priority_and_changes_only_one_late_choice(failure):
+    rows = candidates(6)
+    for i, row in enumerate(rows):
+        if i in (2, 3):
+            row.update(media_pressure_order=i, queue_deadline_30m=True)
+        else:
+            row["long_window_media"] = True
+    provider = Provider(error=RuntimeError("Нет ответа") if failure else None)
+    selected, audit = choose(rows, provider, limit=2)
+    assert audit["selected_ids"] == ([1, 3] if failure else [6, 4])
+    assert selected[1] is rows[2 if failure else 3]
+    assert audit["deferred_ids"][0] == (2 if failure else 5)
+    assert sorted(audit["selected_ids"] + audit["deferred_ids"]) == list(range(1, 7))
+    assert len(provider.calls) == 1
+    assert "media_pressure" not in provider.calls[0]["prompt"]
+    assert "long_window_media" not in provider.calls[0]["prompt"]
+
+
+def test_media_pressure_preserves_local_official_and_invalid_response():
+    rows = candidates(4)
+    rows[0].update(media_pressure_order=0, queue_deadline_30m=True)
+    rows[1]["source"].update(ownership="official", type="official_sports_news")
+    rows[2]["later_local_media"] = True
+    rows[3]["local_road_closure"] = True
+    selected, audit = choose(rows, Provider(), limit=2)
+    assert selected == [rows[3], rows[1]] and "pressure_media_id" not in audit
+    rows[3].pop("local_road_closure")
+    rows[3]["long_window_media"] = True
+    selected, audit = choose(rows[::-1], Provider(response="{}"), limit=1)
+    assert selected == [rows[3]] and "pressure_media_id" not in audit
+    rows[3].pop("long_window_media")
+    selected, audit = choose(rows, Provider(), limit=3)
+    assert selected == rows[::-1][:3] and "pressure_media_id" not in audit
+
+
 def test_early_media_use_model_order_without_displacing_other_selected_topics():
     rows = candidates(8)
     rows[0]["early_media_order"] = 0

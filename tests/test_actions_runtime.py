@@ -1657,6 +1657,29 @@ def test_interrupted_projection_has_already_released_writer(context, tmp_path, m
     assert not (tmp_path / "public.json").exists()
 
 
+@pytest.mark.parametrize("offered,chosen,matched,decision", [
+    ([12, 13], 12, 1, "skipped"), ([13], 13, 0, None), ([11, 12], 11, 2, "blocked"),
+    ([True, 13], False, None, None), ([13, 13], "12", None, None),
+])
+def test_hosted_gpt_matches_quota_without_exporting_waiting_ids(
+    tmp_path, capsys, offered, chosen, matched, decision,
+):
+    (tmp_path / "server-report.json").write_text(json.dumps({
+        "quota_fallback_ids": offered, "batch_preselection": {"pressure_media_id": chosen},
+        "first_attempts": {"media_pressure_seconds": 500},
+        "hosted_gpt_fallback": {"status": "processed", "materials": [
+            {"raw_item_id": 11, "status": "blocked"},
+            {"raw_item_id": 12, "status": "skipped"},
+            {"raw_item_id": 13, "status": "PRIVATE"},
+        ]},
+    }))
+    runtime._report_hosted_gpt(tmp_path)
+    summary = json.loads(capsys.readouterr().out)["hosted_gpt_fallback"]
+    assert summary.get("quota_matched_count") == matched
+    assert summary.get("media_pressure_status") == decision
+    assert "PRIVATE" not in str(summary) and "13" not in str(summary)
+
+
 def test_hosted_gpt_stop_coordinates_do_not_export_provider_data(tmp_path, capsys):
     (tmp_path / "server-report.json").write_text(json.dumps({"hosted_gpt_fallback": {
         "status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
