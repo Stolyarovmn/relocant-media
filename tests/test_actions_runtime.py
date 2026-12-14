@@ -1960,6 +1960,97 @@ def test_multiple_errors_need_disjoint_reserve_calls_and_matching_decisions(prob
     assert not runtime.queue_cadence.can_recheck({**report, "queue_only": True}, calls, None)
 
 
+@pytest.mark.parametrize("limited", [True, False])
+@pytest.mark.parametrize("problem", [
+    "none", "no_progress", "no_order", "bad_order", "bad_model", "missing_call",
+    "missing_decision", "wrong_id", "quota", "other_error", "unfinished", "another_failure",
+    "extra_order",
+])
+def test_probe_only_when_primary_decisions_are_saved(tmp_path, limited, problem):
+    # Два варианта остановки полных сборов №22284 и №22306.
+    report = _busy_report()
+    failures = [{"error_type": "GeminiWorkerError", "scope": "gemini_5xx",
+                 "error_phase": "http_error_5xx", "raw_item_id": i} for i in (1, 2, 3)]
+    report.update(processed_raw_item_ids=[4, 5, 6, 7, 8], processing_errors=failures,
+                  batch_preselection={"status": "ranked", "submitted_count": 20})
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": "http_error_5xx"} for _ in range(3 if limited else 2))
+    rows = []
+    reserve = {"status": "processed", "packet_sizes": [3], "materials": rows}
+    report["hosted_gpt_fallback"] = reserve
+    sequences = [["rank"], ["rank"], ["rank", "claims", "verify", "draft",
+                                        "independent_facts", "independent_utility"]]
+    if limited:
+        report.update(lifecycle_fallback_ids=[4, 5], deferred_audit_ids=[4])
+        calls.append({"provider": "gemini", "task": "audit_rejection", "status": "failed",
+                      "error_phase": "http_error_5xx"})
+        reserve.update(status="budget_or_provider_unavailable", stop_reason="call_budget",
+                       packet_sizes=[5], not_started_count=1, omitted={"5": "reserve_stopped"})
+        sequences[2].extend(["repair_draft", "independent_facts"] * 4)
+        sequences.append(["rank", "claims", "verify", "draft"])
+    else:
+        failures[2] = {"raw_item_id": 3, "error_type": "StructuredOutputError",
+                       "scope": "material_format"}
+    offset = 0
+    for i, sequence in enumerate(sequences, 1):
+        rows.append({"raw_item_id": i, "call_offset": offset, "call_count": len(sequence),
+                     "status": "skipped" if i < 3 else "human_review",
+                     "reason": "ranking_rejected" if i < 3 else "policy_requires_human_review",
+                     "lifecycle_state": "waiting" if i == 4 else "blocked",
+                     "lifecycle_reason": ("waiting_for_owner_review_preparation" if i == 4
+                                          else "separate_publication_approval_required")})
+        calls.extend({"provider": "openai", "status": "completed", "task": t} for t in sequence)
+        offset += len(sequence)
+    reserve["model_calls"] = offset
+    if problem == "no_progress":
+        report["first_attempts"]["started"] = 0
+    elif problem == "no_order":
+        calls.pop(0)
+    elif problem == "extra_order":
+        calls.insert(0, dict(calls[0]))
+    elif problem == "bad_order":
+        report["batch_preselection"]["status"] = "not_needed"
+    elif problem == "bad_model":
+        calls[-1]["status"] = "failed"
+    elif problem == "missing_call":
+        rows[1]["call_offset"] = 0
+    elif problem == "missing_decision":
+        rows.pop(0)
+    elif problem == "wrong_id":
+        rows[0]["raw_item_id"] = 9
+    elif problem == "quota":
+        report["quota_deferred_count"] = 1
+    elif problem == "other_error":
+        failures[2]["error_type"] = "ValueError"
+    elif problem == "unfinished":
+        rows[2]["lifecycle_state"] = "waiting"
+    elif problem == "another_failure":
+        failures.append({"raw_item_id": 9, "error_type": "StructuredOutputError",
+                         "scope": "material_format"})
+    gate = runtime.queue_cadence.can_recheck
+    assert gate(report, calls, None) is (problem == "none")
+    if problem != "none":
+        return
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert not runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls,
+                                       quota=None)[0]
+    if limited:
+        for change in ({"stop_reason": "time_budget"}, {"stop_reason": "provider_unavailable"},
+                       {"not_started_count": True}, {"packet_sizes": [4]}, {"omitted": {}},
+                       {"omitted": {"1": "reserve_stopped"}}, {"omitted": {"9": "reserve_stopped"}},
+                       {"omitted": {"5": "not_claimed"}}):
+            assert not gate({**report, "hosted_gpt_fallback": {**reserve, **change}}, calls, None)
+        assert not gate({**report, "deferred_audit_ids": [5]}, calls, None)
+        rows[2]["call_count"] -= 2
+        rows[3]["call_offset"] -= 2
+        reserve["model_calls"] -= 2
+        assert not gate(report, calls[:-6] + calls[-4:], None)
+
+
 def test_two_gemini_5xx_only_allow_one_gated_comparison(tmp_path):
     report = _busy_report(47)
     report["processing_errors"] = [{"raw_item_id": i, "error_type": "GeminiWorkerError",

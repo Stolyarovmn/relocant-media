@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from relocant_media.ai.diagnostics import gemini_preselection_phase
-from relocant_media.ai.openai_responses import MAX_CALLS
+from relocant_media.ai.openai_responses import MAX_CALLS, MIN_CALLS_TO_START
 from relocant_media.ops.material_errors import resolved_by_reserve
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 
@@ -87,7 +87,8 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
     """Сопоставить последовательные решения с непересекающимися вызовами GPT."""
     count = hosted.get("model_calls")
     reserve = [row for row in calls if isinstance(row, dict) and row.get("provider") == "openai"]
-    if (hosted.get("status") != "processed" or type(count) is not int
+    if (hosted.get("status") not in ("processed", "budget_or_provider_unavailable")
+            or type(count) is not int
             or not 1 <= count <= MAX_CALLS or count != len(reserve) or calls[-count:] != reserve
             or any(row.get("status") != "completed" or row.get("error_phase")
                    or not isinstance(row.get("task"), str) for row in reserve)):
@@ -109,12 +110,36 @@ def _assigned_decision(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool
     sequence = tasks.get(row["raw_item_id"], [])
     outcome = (row.get("status"), row.get("reason"),
                row.get("lifecycle_state"), row.get("lifecycle_reason"))
-    if outcome == ("skipped", "ranking_rejected", "blocked",
-                   "separate_publication_approval_required"):
+    if (outcome[:3] == ("skipped", "ranking_rejected", "blocked")
+            and outcome[3] in ("separate_publication_approval_required",
+                               "fallback_editorial_rejection")):
         return sequence == ["rank"]
+    if (outcome[0] == "human_review"
+            and outcome[2:] == ("blocked", "separate_publication_approval_required")):
+        return sequence[:1] == ["rank"]
     return (outcome == ("human_review", "policy_requires_human_review", "waiting",
                         "waiting_for_owner_review_preparation")
             and sequence[:1] == ["rank"] and "verify" in sequence and sequence[-1] == "draft")
+
+
+def _only_retry_left(report: dict[str, Any], hosted: dict[str, Any],
+                     materials: list[Any], tasks: dict[int, list[str]]) -> bool:
+    """Лимит остановил резерв до захвата одной отдельной повторной проверки."""
+    pending = report.get("lifecycle_fallback_ids")
+    omitted = hosted.get("omitted")
+    sizes = hosted.get("packet_sizes")
+    if (not tasks or hosted.get("stop_reason") != "call_budget"
+            or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS
+            or type(hosted.get("not_started_count")) is not int or hosted["not_started_count"] != 1
+            or not isinstance(sizes, list) or not 1 <= len(sizes) <= 2
+            or not all(type(n) is int and 1 <= n <= 5 for n in sizes)
+            or sum(sizes) != len(materials) + 1
+            or not isinstance(omitted, dict) or len(omitted) != 1
+            or not isinstance(pending, list) or not all(type(i) is int and i > 0 for i in pending)
+            or len(pending) != len(set(pending))):
+        return False
+    return (any(omitted == {str(i): "reserve_stopped"} and i not in tasks for i in pending)
+            and all(_assigned_decision(row, tasks) for row in materials))
 
 
 def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: int,
@@ -145,7 +170,8 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
     errors = report["processing_errors"]
     if (not isinstance(processed, list) or len(processed) + len(errors) > MAX_PRIMARY_ITEMS
             or any(type(i) is not int or i <= 0 for i in processed)
-            or any(error.get("scope") != "gemini_5xx" for error in errors)):
+            or any(error.get("scope") not in ("gemini_5xx", "material_format")
+                   for error in errors)):
         return False
     failed = [error["raw_item_id"] for error in errors]
     materials = hosted.get("materials", [])
@@ -190,7 +216,8 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
         return "call_count"
     hosted = report.get("hosted_gpt_fallback", {})
     if (not isinstance(hosted, dict) or hosted.get("status") not in (
-            None, "not_configured", "processed", "no_pending_candidates")):
+            None, "not_configured", "processed", "no_pending_candidates",
+            "budget_or_provider_unavailable")):
         return "reserve_status"
     materials = hosted.get("materials", [])
     if (not isinstance(materials, list) or any(
@@ -200,6 +227,11 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
     errors = report.get("processing_errors")
     if not isinstance(errors, list):
         return "missing_errors"
+    tasks = _reserve_tasks(hosted, calls)
+    limited = hosted.get("status") == "budget_or_provider_unavailable"
+    if limited and not _only_retry_left(report, hosted, materials, tasks):
+        return "reserve_status"
+    format_id = None
     expected: list[str] = []
     phase = gemini_preselection_phase(report)
     batch = report.get("batch_preselection", {})
@@ -218,11 +250,35 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
     if phase:
         expected.append(phase)
     for error in errors:
-        if (not isinstance(error, dict) or error.get("error_type") != "GeminiWorkerError"
-                or type(error.get("raw_item_id")) is not int or error["raw_item_id"] <= 0
+        if (not isinstance(error, dict) or type(error.get("raw_item_id")) is not int
+                or error["raw_item_id"] <= 0):
+            return "material_error"
+        if (error.get("error_type") == "StructuredOutputError"
+                and error.get("scope") == "material_format" and not error.get("error_phase")
+                and format_id is None and not limited):
+            format_id = error["raw_item_id"]
+            continue
+        if (error.get("error_type") != "GeminiWorkerError"
+                or error.get("scope") == "material_format"
                 or error.get("error_phase") not in ("http_error_429", "http_error_5xx")):
             return "material_error"
         expected.append(error["error_phase"])
+    require_trace = limited or format_id is not None
+    if require_trace:
+        # Оба исключения касаются только успешно отсортированной группы с 5xx
+        # на других карточках. Нужна полная привязка всех решений к вызовам.
+        comparisons = [call for call in calls
+                       if isinstance(call, dict) and call.get("task") == "batch_preselect"]
+        if (not tasks or not expected or any(kind != "http_error_5xx" for kind in expected)
+                or ranking_result(report) != "ranked" or not made_progress(report, calls)
+                or not report.get("processed_raw_item_ids")
+                or len(comparisons) != 1 or comparisons[0].get("provider") != "gemini"
+                or comparisons[0].get("status") != "completed"):
+            return "reserve_unconfirmed"
+        if format_id is not None and not any(
+                row["raw_item_id"] == format_id and row.get("lifecycle_state") == "blocked"
+                and _assigned_decision(row, tasks) for row in materials):
+            return "material_error"
     failures: list[str] = []
     audit_failures = 0
     for call in calls:
@@ -235,14 +291,14 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
                 or (call.get("task") == "batch_preselect") != (bool(phase) and not failures)):
             return "unexpected_failure"
         if call.get("task") == "audit_rejection":
-            if call["error_phase"] != "http_error_5xx" or hosted.get("status") != "processed":
+            if (call["error_phase"] != "http_error_5xx"
+                    or (hosted.get("status") != "processed" and not limited)):
                 return "audit_unconfirmed"
             audit_failures += 1
         else:
             failures.append(call["error_phase"])
     if bool(audit_failures) != bool(report.get("deferred_audit_ids")):
         return "audit_mismatch"
-    tasks = _reserve_tasks(hosted, calls)
     if audit_failures and not _confirmed_audits(report, materials, audit_failures, tasks):
         return "audit_unconfirmed"
     if not failures or failures != expected:
@@ -254,7 +310,7 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
         manual_audit = audit_failures and any(
             row.get("raw_item_id") in report["deferred_audit_ids"]
             and row.get("lifecycle_state") == "waiting" for row in materials)
-        if ((len(errors) > 2 or manual_audit or audit_failures > 1)
+        if ((require_trace or len(errors) > 2 or manual_audit or audit_failures > 1)
                 and not _confirmed_batch(report, calls, hosted, tasks)):
             return "reserve_unconfirmed"
         return "eligible"

@@ -10,6 +10,7 @@ import httpx
 API = "https://api.openai.com/v1"
 MODEL = "gpt-5.4-mini"
 MAX_CALLS = 24
+MIN_CALLS_TO_START = 6
 MAX_INPUT_BYTES = 192 * 1024
 MAX_OUTPUT_TOKENS = 8_192
 MAX_SECONDS = 420
@@ -89,7 +90,7 @@ class OpenAIResponsesProvider:
         """Запомнить причину отказа в момент проверки, до следующего обращения к часам."""
         if self.unavailable:
             self.stop_reason = "provider_unavailable"
-        elif self.calls + 6 > MAX_CALLS:
+        elif self.calls + MIN_CALLS_TO_START > MAX_CALLS:
             self.stop_reason = "call_budget"
         elif time.monotonic() + 40 >= self._deadline:
             self.stop_reason = "time_budget"
