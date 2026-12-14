@@ -326,6 +326,7 @@ def test_failed_or_busy_main_never_enters_publisher(
     monkeypatch.setattr(sys, "argv", ["server-cycle", "--output", str(output)])
     def cycle(*args, **kwargs):
         assert kwargs["limit"] == 8
+        assert kwargs["extend_media"] is True
         output.mkdir()
         return {"status": status, "window_complete": False}
 

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from relocant_media.ai.batch_preselection import provider_handoff
 from relocant_media.ai.diagnostics import gemini_preselection_phase
 from relocant_media.ai.jev import jev_enabled, rank_shadow
+from relocant_media.domain.freshness import RESERVE_MIN_REMAINING
 from relocant_media.ops.candidates_cli import (
     NEXT_COLLECTION_WINDOW,
     aware_datetime,
@@ -28,7 +29,7 @@ from relocant_media.ops.material_errors import (
     lifecycle_at_error,
     material_failure,
 )
-from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, SMALL_PASS
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
 from relocant_media.services.material_lifecycle import _read_record
@@ -76,6 +77,42 @@ def _reserve_early_media(
     if all(deadlines[row["raw_item_id"]] <= cutoff for row in [*covered, *options[:4]]):
         return options[0]
     return None
+
+
+def _media_extension(
+    pool: list[dict[str, Any]], audit: dict[str, Any], deadlines: dict[int, datetime],
+    *, occupied: set[int], review_at: datetime, review_budget: timedelta, early_count: int,
+) -> list[dict[str, Any]]:
+    """Только дополнительные места после штатного отбора и проверки свежести."""
+    if audit.get("status") != "ranked" and not (
+            audit.get("status") == "fallback" and provider_handoff(audit)):
+        return []
+    deferred = audit.get("deferred_ids")
+    if not isinstance(deferred, list) or not all(type(i) is int for i in deferred):
+        return []
+    available = set(deferred) - occupied
+    # Сбор и сравнение уже закончились. Закладываем длительность разбора
+    # до отсечки и полный запас на старт GPT к концу прохода.
+    review_end = review_at + review_budget
+    earliest = review_end + RESERVE_MIN_REMAINING
+    # Следующий полный сбор может начаться через 30–40 минут. При плотной
+    # очереди можно опередить и более далёкие сроки из окна 30–90 минут.
+    next_reserve = earliest + NEXT_COLLECTION_WINDOW + timedelta(minutes=10)
+    viable = sorted(
+        (row for row in pool if row["raw_item_id"] in available
+         and (row.get("urgent_media") or "early_media_order" in row)
+         and (deadline := deadlines.get(row["raw_item_id"])) is not None
+         and deadline >= earliest and (deadline <= next_reserve or early_count >= SMALL_PASS)),
+        key=lambda row: (deadlines[row["raw_item_id"]], row["raw_item_id"]),
+    )
+    # Хотя бы одну тему начинаем до последних 30 минут, даже когда текущая
+    # срочная группа целиком заняла все места основного отбора.
+    early = next((row for row in viable
+                  if deadlines[row["raw_item_id"]] > review_end + NEXT_COLLECTION_WINDOW), None)
+    if early is not None:
+        viable.remove(early)
+        viable.insert(0, early)
+    return viable[:MAX_PRIMARY_ITEMS - MIXED_PASS]
 
 
 def _recovery_pool(pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -193,9 +230,11 @@ def run_cycle(
     first_attempt_deadlines: Callable[[], dict[int, datetime]] | None = None,
     outside_headline_phrases: tuple[str, ...] = (),
     lifecycle_retry_slots: int = 2,
+    extend_media: bool = False,
     close_window: bool = True,
 ) -> dict[str, Any]:
     if (engine.dialect.name not in {"postgresql", "sqlite"}
+            or type(extend_media) is not bool
             or not city.strip() or type(limit) is not int or not 1 <= limit <= MAX_PRIMARY_ITEMS
             or (limit > SMALL_PASS and (submissions_only or defer_failed_batch))
             or type(lifecycle_retry_slots) is not int or not 0 <= lifecycle_retry_slots <= 5
@@ -223,6 +262,7 @@ def run_cycle(
         stage_seconds: dict[str, float] = {}
         active_stage = "collection"
         stage_started = monotonic()
+        cycle_started = stage_started
 
         def next_stage(name: str) -> None:
             nonlocal active_stage, stage_started
@@ -239,6 +279,7 @@ def run_cycle(
             queue_only = collection.get("queue_only") is True
             queue_first = queue_only and collection.get("queue_first") is True
             queue_check = queue_first and collection.get("queue_check") is True
+            review_budget = timedelta(minutes=4 if queue_only else 5)
             if queue_first:
                 if (not lifecycle_due or not preselect or not first_attempt_deadlines
                         or close_window or submissions_only or allowed_items or defer_failed_batch):
@@ -542,6 +583,24 @@ def run_cycle(
                 manifest["candidate_count"] = 0
             if early_ids:
                 manifest["candidates"].sort(key=lambda item: item["raw_item_id"] not in early_ids)
+            extra_ids: set[int] = set()
+            extra_early: set[int] = set()
+            if (extend_media and limit == MIXED_PASS and not queue_first
+                    and preselect is not None and prioritize_expiring and deadlines
+                    and len(manifest["candidates"]) == limit):
+                batch = manifest["batch_preselection"]
+                extra = _media_extension(
+                    pool, batch, deadlines,
+                    occupied={row["raw_item_id"] for row in manifest["candidates"]},
+                    review_at=now + timedelta(seconds=monotonic() - cycle_started),
+                    review_budget=review_budget, early_count=manifest["early_media_count"],
+                )
+                if extra:
+                    extra_ids = {row["raw_item_id"] for row in extra}
+                    manifest["candidates"].extend(extra)
+                    manifest["candidate_count"] = len(manifest["candidates"])
+                    batch["media_extension_ids"] = [row["raw_item_id"] for row in extra]
+                    batch["deferred_ids"] = [i for i in batch["deferred_ids"] if i not in extra_ids]
             reassessments = sum(c.get("reassessment") is True for c in manifest["candidates"])
             heartbeat["queue_selection"] = {
                 "fresh": len(manifest["candidates"]) - len(retry_ids) - reassessments,
@@ -565,6 +624,8 @@ def run_cycle(
             (output / "manifest.json").write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             next_stage("material_review")
+            review_start = now + timedelta(seconds=stage_started - cycle_started)
+            review_end = review_start + review_budget
             processed = []
             processing_errors: list[dict[str, Any]] = []
             quota_deferred: set[int] = set()
@@ -577,13 +638,29 @@ def run_cycle(
                         heartbeat["extension_stop"] = "quota"
                     elif len(processing_errors) >= SMALL_PASS:
                         heartbeat["extension_stop"] = "errors"
-                    elif monotonic() - stage_started >= (240 if queue_only else 300):
+                    elif monotonic() - stage_started >= review_budget.total_seconds():
                         heartbeat["extension_stop"] = "time"
                     if "extension_stop" in heartbeat:
                         count = len(manifest["candidates"]) - position
                         heartbeat["extension_deferred_count"] = count
                         break
                 raw_id = candidate["raw_item_id"]
+                if deadlines and raw_id in extra_ids:
+                    at = now + timedelta(seconds=monotonic() - cycle_started)
+                    # Если Gemini уже отказал, нельзя тратить остаток окна GPT
+                    # на дополнительные позиции. При остатке меньше пяти минут
+                    # резерв эту карточку уже не примет.
+                    if any(
+                        error["error_type"] == "GeminiWorkerError"
+                        and (due_at := deadlines.get(error["raw_item_id"])) is not None
+                        and at <= due_at - RESERVE_MIN_REMAINING <= review_end
+                        for error in processing_errors
+                    ):
+                        heartbeat["extension_stop"] = "reserve_deadline"
+                        heartbeat["extension_deferred_count"] = len(extra_ids) - (position - limit)
+                        break
+                    if deadlines[raw_id] > at + NEXT_COLLECTION_WINDOW:
+                        extra_early.add(raw_id)
                 try:
                     result = process(raw_id)
                 except Exception as error:
@@ -629,6 +706,7 @@ def run_cycle(
                     early_media_started = 0
                     advanced_media_started = 0
                     pressure_media_started = 0
+                    extra_started: set[int] = set()
                     media_started = 0
                     media_30m_started = 0
                     before_collection = aware_datetime(window["until"]) + NEXT_COLLECTION_WINDOW
@@ -637,6 +715,8 @@ def run_cycle(
                         attempts = record.details.get("attempts") if record else None
                         if type(attempts) is int and attempts > 0:
                             started += 1
+                            if first_id in extra_ids:
+                                extra_started.add(first_id)
                             pressure_media_started += int(first_id == pressure_media_id)
                             if first_id in early_media_ids:
                                 early_media_started += 1
@@ -662,6 +742,12 @@ def run_cycle(
                         closest = min(deadlines[key] for key in first_ids)
                         heartbeat["first_attempts"]["min_seconds_at_window_end"] = max(
                             0, int((closest - aware_datetime(window["until"])).total_seconds()))
+                    if extra_ids:
+                        heartbeat["first_attempts"].update(
+                            media_extra_selected=len(extra_ids),
+                            media_extra_started=len(extra_started),
+                            media_extra_early_started=len(extra_started & extra_early),
+                        )
                     if route_name := manifest.get("media_early_route"):
                         heartbeat["first_attempts"]["media_early_route"] = route_name
                     if pressure_media_id is not None and pressure_media_id in first_ids:
@@ -706,7 +792,7 @@ def run_cycle(
                 if (failed_id in lifecycle_excluded or failed_id in gpt_deferred
                         or failed_id in due_tail):
                     processing_errors[0]["excluded_from_queue"] = True
-            fallback_ids = sorted(lifecycle_fallback_items())[:limit] if (
+            fallback_ids = sorted(lifecycle_fallback_items())[:limit + len(extra_ids)] if (
                 lifecycle_fallback_items) else []
             if quota_deferred:
                 heartbeat["quota_deferred_count"] = len(quota_deferred)

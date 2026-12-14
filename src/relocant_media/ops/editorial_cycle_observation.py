@@ -516,6 +516,8 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                 ("media_started", MAX_PRIMARY_ITEMS), ("media_30m_started", MAX_PRIMARY_ITEMS),
                 ("media_early", 1_000_000), ("media_early_started", MAX_PRIMARY_ITEMS),
                 ("media_advanced_started", 1), ("media_advanced_seconds", 5400),
+                ("media_extra_selected", 2), ("media_extra_started", 2),
+                ("media_extra_early_started", 2),
                 ("media_pressure_seconds", 3600), ("media_pressure_started", 1),
                 ("media_pressure_offered", 1),
                 ("urgent_media", 1_000_000), ("min_seconds_at_window_end", 86_400),
@@ -570,7 +572,8 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                     local_first in details.get("processed_raw_item_ids", [])}
                    if type(local_first) is int else {}),
                 **({"extension_stop": details["extension_stop"]}
-                   if details.get("extension_stop") in ("quota", "errors", "time") else {}),
+                   if details.get("extension_stop") in (
+                       "quota", "errors", "time", "reserve_deadline") else {}),
                 **{key: details[key] for key in (
                     "quota_deferred_count", "quota_fallback_count", "extension_deferred_count")
                    if type(details.get(key)) is int and 0 < details[key] <= MAX_PRIMARY_ITEMS},
