@@ -18,6 +18,7 @@ from relocant_media.domain.freshness import (
     evidence_freshness,
     resolved_disruption,
 )
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 
 MAX_CANDIDATES = 30
 POLICY_VERSION = "batch-preselection-v11"
@@ -134,14 +135,14 @@ def preselect_candidates(
     recent_publications: list[dict[str, str]] | None = None,
     local_place_aliases: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Вернуть до пяти исходных объектов; невыбранные не получают отказ и не меняются.
+    """Вернуть до десяти исходных объектов. Невыбранные не получают отказ и не меняются.
 
     При ошибке провайдера/формата сохраняется исходный детерминированный порядок
     актуальных кандидатов. Полные исходники и окончательное решение проверяются
     отдельным пайплайном. Гайды требуют явного verified_at, а не выдуманной даты.
     """
-    if type(limit) is not int or not 0 <= limit <= 5 or _aware(now) is None:
-        raise ValueError("limit 0..5 and aware now required")
+    if type(limit) is not int or not 0 <= limit <= MAX_PRIMARY_ITEMS or _aware(now) is None:
+        raise ValueError(f"limit 0..{MAX_PRIMARY_ITEMS} and aware now required")
     scanned = candidates[:MAX_CANDIDATES]
     audit: dict[str, Any] = {
         "version": 1,

@@ -79,6 +79,7 @@ from relocant_media.ops.sqlite_snapshot_codec import (
 )
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient, _state_digest
 from relocant_media.ops.vercel_inbox import acknowledge_inbox, ingress_config, sequence_cursor
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 from relocant_media.services.cloud_discovery import batch_receipt, ingest_batch, parse_batch
 from relocant_media.services.material_lifecycle import can_admit_queued_fallback, sweep_materials
 
@@ -876,7 +877,7 @@ def _report_hosted_gpt(run_dir: Path) -> None:
     # Резерв может обработать и тему, на которой возникла ошибка, и отложенные
     # после неё. Сверяем конкретные записи этого прохода без вывода списка ожидания.
     offered = value.get("quota_fallback_ids")
-    if (isinstance(offered, list) and 0 < len(offered) <= 5
+    if (isinstance(offered, list) and 0 < len(offered) <= MAX_PRIMARY_ITEMS
             and all(type(key) is int and key > 0 for key in offered)
             and len(set(offered)) == len(offered)):
         summary["quota_matched_count"] = len(set(offered).intersection(
@@ -1189,16 +1190,20 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         gate = queue_cadence.recheck_gate(report, calls, quota)
         if diagnostics is not None:
             diagnostics["recheck_gate"] = gate
-    # Подтверждённое восстановление даёт право начать серию на других темах.
-    # При новом сбое в любом дополнительном проходе серия останавливается.
-    recovered = (not queue_only and reason == "recovered_gemini_5xx"
-                 and not report.get("scope_limited") and not report.get("submissions_only"))
+    # За серию разрешаем один изолированный сбой, включая полный проход.
+    # Повторный сбой, недоступная модель и незаконченный резерв серию останавливают.
+    used = queue_only and previous.get("isolated", False) is not False
+    isolated = (pending and not used and not report.get("submissions_only")
+                and (queue_only or not report.get("scope_limited"))
+                and (reason == "recovered_gemini_5xx"
+                     or (reason == "isolated_format_error"
+                         and queue_cadence.isolated_format(report))))
     available = queue_cadence.available_events(report) or 0
-    if recovered and report["processing_errors"][0].get("excluded_from_queue") is not True:
+    if isolated and report["processing_errors"][0].get("excluded_from_queue") is not True:
         available -= 1
     if gate == "eligible":
         kind = "recheck"
-    elif (pending and (reason == "backlog" or recovered)
+    elif (pending and (reason == "backlog" or isolated)
           and queue_cadence.made_progress(report, calls)
           and (queue_only or available >= queue_cadence.LARGE_QUEUE)):
         kind = "backlog"
@@ -1207,10 +1212,14 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     else:
         return pending, reason
     full = ready["last_editorial_at"]
+    if queue_only and not queue_cadence.has_time_for_extra(full, ready["finished_at"]):
+        return False, "queue_window_closed"
     ready["queue_series"] = {"kind": kind, "full": full, "done": done,
-                             "last": ready["finished_at"] if queue_only else full}
-    if recovered:
-        return True, "queue_pressure_after_recovery"
+                             "last": ready["finished_at"] if queue_only else full,
+                             "isolated": used or isolated}
+    if isolated:
+        return True, ("queue_pressure_after_recovery" if reason == "recovered_gemini_5xx"
+                      else "queue_pressure_after_format_error")
     return True, "gemini_recheck" if kind == "recheck" else "queue_pressure"
 
 

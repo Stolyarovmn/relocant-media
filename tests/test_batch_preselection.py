@@ -414,7 +414,15 @@ def test_payload_is_bounded_even_when_caller_supplies_more_than_thirty():
     assert len(json.loads(provider.calls[0]["prompt"])["candidates"]) == 30
 
 
-@pytest.mark.parametrize("limit", [-1, 6, True])
+@pytest.mark.parametrize("limit", [8, 10])
+def test_extended_review_respects_order_and_size(limit):
+    rows = candidates()
+    selected, audit = choose(rows, Provider(), limit)
+    assert selected == rows[::-1][:limit]
+    assert audit["status"] == "ranked"
+
+
+@pytest.mark.parametrize("limit", [-1, 11, True])
 def test_invalid_full_review_limit_is_a_configuration_error(limit):
     with pytest.raises(ValueError):
         choose(candidates(), Provider(), limit=limit)

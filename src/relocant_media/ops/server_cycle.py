@@ -125,6 +125,7 @@ from relocant_media.ops.newsroom_status import summarize
 from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.ops.primary_cycle import run_cycle
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
+from relocant_media.queue_limits import primary_limit
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.audience_observation import observe_audience
 from relocant_media.services.channel_delivery import (
@@ -410,11 +411,6 @@ async def _collect_venues(
     return await asyncio.gather(
         *(collect(source_id, source) for source_id, source in sources.items())
     )
-
-
-# Candidates fully assessed per cycle. Ranking is one cheap call and most items are rejected
-# there, so five per cycle drains the verified-media backlog without a second queue.
-PROCESS_LIMIT = 5
 
 
 def lifecycle_due_order(audit_ids: Iterable[int], retry_ids: Iterable[int]) -> list[int]:
@@ -2240,7 +2236,8 @@ def main() -> None:
             lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
             first_attempt_deadlines=lambda: first_deadlines,
             outside_headline_phrases=locality_hints.outside_headline_phrases,
-            limit=PROCESS_LIMIT,
+            limit=primary_limit(submissions=args.submissions_only, first_only=args.queue_first,
+                                probe=args.queue_check),
             close_window=not args.queue_only,
             preselect=None if args.submissions_only else preselect,
             locality_aliases=profile.geography.city_aliases,

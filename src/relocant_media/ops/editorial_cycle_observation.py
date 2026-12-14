@@ -28,6 +28,7 @@ from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof,
 from relocant_media.ops.collection_timing import COLLECTION_GROUPS
 from relocant_media.ops.material_errors import lifecycle_at_error
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 from relocant_media.services.editorial_flow import late_freshness_triage
 
 _TOKEN = re.compile(r"[a-zA-Z0-9_.:-]{1,80}")
@@ -459,7 +460,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         cycle_id, status, raw_details = cycle
         details = json.loads(raw_details)
         materials = []
-        for raw_id in details.get("processed_raw_item_ids", [])[:5]:
+        for raw_id in details.get("processed_raw_item_ids", [])[:MAX_PRIMARY_ITEMS]:
             row = db.execute(
                 """SELECT raw_item.source_id, editorial_run.outcome, editorial_run.post_id,
                           editorial_run.delivery_status, post.telegram_message_id, post.category
@@ -508,11 +509,12 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         attempts = details.get("first_attempts")
         first_attempts = {
             key: attempts[key] for key, limit in (
-                ("selected", 5), ("started", 5), ("urgent_local", 1_000_000),
+                ("selected", MAX_PRIMARY_ITEMS), ("started", MAX_PRIMARY_ITEMS),
+                ("urgent_local", 1_000_000),
                 ("urgent_city_source", 1_000_000),
-                ("media_30m", 1_000_000), ("media_selected", 5), ("media_started", 5),
-                ("media_30m_started", 5),
-                ("media_early", 1_000_000), ("media_early_started", 5),
+                ("media_30m", 1_000_000), ("media_selected", MAX_PRIMARY_ITEMS),
+                ("media_started", MAX_PRIMARY_ITEMS), ("media_30m_started", MAX_PRIMARY_ITEMS),
+                ("media_early", 1_000_000), ("media_early_started", MAX_PRIMARY_ITEMS),
                 ("media_advanced_started", 1), ("media_advanced_seconds", 5400),
                 ("media_pressure_seconds", 3600), ("media_pressure_started", 1),
                 ("media_pressure_offered", 1),
@@ -544,7 +546,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         selection = details.get("queue_selection")
         slots = {name: selection[name] for name in ("fresh", "retries_and_audits", "reassessments")
                  if isinstance(selection, dict) and type(selection.get(name)) is int
-                 and 0 <= selection[name] <= 5}
+                 and 0 <= selection[name] <= MAX_PRIMARY_ITEMS}
         preselection_phase = gemini_preselection_phase(details)
         return {"scheduler_run_id": cycle_id, "status": _token(status),
                 **({"preselection_phase": preselection_phase} if preselection_phase else {}),
@@ -567,8 +569,11 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                 **({"local_first_attempt_completed":
                     local_first in details.get("processed_raw_item_ids", [])}
                    if type(local_first) is int else {}),
-                **{key: details[key] for key in ("quota_deferred_count", "quota_fallback_count")
-                   if type(details.get(key)) is int and 0 < details[key] <= 5},
+                **({"extension_stop": details["extension_stop"]}
+                   if details.get("extension_stop") in ("quota", "errors", "time") else {}),
+                **{key: details[key] for key in (
+                    "quota_deferred_count", "quota_fallback_count", "extension_deferred_count")
+                   if type(details.get(key)) is int and 0 < details[key] <= MAX_PRIMARY_ITEMS},
                 **({"local_deadline_first_attempt_completed":
                     local_due in details.get("processed_raw_item_ids", [])}
                    if type(local_due) is int else {}),
@@ -585,7 +590,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                      **({"scope": error["scope"]} if error.get("scope") in (
                          "material_format", "evidence_changed", "gemini_response", "gemini_5xx",
                      ) else {})}
-                    for error in details.get("processing_errors", [])[:5]
+                    for error in details.get("processing_errors", [])[:MAX_PRIMARY_ITEMS]
                 ]}
 
 

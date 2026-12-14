@@ -28,6 +28,7 @@ from relocant_media.ops.material_errors import (
     lifecycle_at_error,
     material_failure,
 )
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
 from relocant_media.services.material_lifecycle import _read_record
@@ -195,10 +196,11 @@ def run_cycle(
     close_window: bool = True,
 ) -> dict[str, Any]:
     if (engine.dialect.name not in {"postgresql", "sqlite"}
-            or not city.strip() or not 1 <= limit <= 5
+            or not city.strip() or type(limit) is not int or not 1 <= limit <= MAX_PRIMARY_ITEMS
+            or (limit > SMALL_PASS and (submissions_only or defer_failed_batch))
             or type(lifecycle_retry_slots) is not int or not 0 <= lifecycle_retry_slots <= 5
             or type(close_window) is not bool):
-        raise ValueError("supported database, city and limit 1..5 required")
+        raise ValueError("unsupported database, city or cycle limits")
     if output.exists():
         raise ValueError("new output directory required")
     verify_sqlite_schema(engine)
@@ -288,7 +290,7 @@ def run_cycle(
                 deadlines = (dict(first_attempt_deadlines())
                              if first_attempt_deadlines and preselect else None)
                 prioritize_expiring = bool(
-                    limit == 5 and deadlines and allowed is None and not submissions_only
+                    limit >= SMALL_PASS and deadlines and allowed is None and not submissions_only
                     and not defer_failed_batch and (queue_only or close_window))
                 can_defer_audit = (
                     prioritize_expiring and len(retry_ids) == 2
@@ -307,6 +309,7 @@ def run_cycle(
                     local_sports_club_aliases=local_sports_club_aliases,
                     first_attempt_deadlines=deadlines,
                     prioritize_expiring=prioritize_expiring,
+                    expanded_pass=limit > SMALL_PASS,
                     allow_extra_audit_slot=queue_only and can_defer_audit,
                     queue_only=queue_only,
                     outside_headline_phrases=outside_headline_phrases,
@@ -361,9 +364,14 @@ def run_cycle(
                                 key=lambda item: item["first_attempt_priority"])
                 if "first_attempt_rescue_id" not in local_selection:
                     extras = []
-                if extras and can_defer_audit and len(protected) < normal_limit:
-                    # Только меняем состав пятёрки. Сам отказ остаётся в списке due
-                    # и не получает ни решения, ни дополнительной попытки.
+                # В полном расширенном проходе сохраняем оба места повторов.
+                # В смешанном переносим только первую несрочную проверку отказа,
+                # если дополнительно есть кому отдать это место.
+                borrow = (bool(extras) if limit == SMALL_PASS else
+                          queue_only and len(candidates) > normal_limit
+                          and sum(row["raw_item_id"] in (deadlines or {})
+                                  for row in candidates) > normal_limit)
+                if borrow and can_defer_audit and len(protected) < normal_limit:
                     retry_ids = retry_ids[:1]
                     normal_limit += 1
                     heartbeat["rejection_audit_deferred"] = True
@@ -464,6 +472,17 @@ def run_cycle(
                     "protected_ids": [item["raw_item_id"] for item in protected],
                     **local_selection}
                 manifest["candidates"] = [*protected, *selected]
+                if limit > SMALL_PASS and heartbeat.get("rejection_audit_deferred"):
+                    # Отбор мог исключить устаревшие материалы. Возвращаем
+                    # проверку, если дополнительная первая попытка не выбрана.
+                    chosen = manifest["candidates"]
+                    if (len(chosen) < normal_limit
+                            or chosen[-1]["raw_item_id"] not in (deadlines or {})):
+                        retry_ids = due[:2]
+                        normal_limit -= 1
+                        del chosen[normal_limit:]
+                        selected = chosen[len(protected):]
+                        del heartbeat["rejection_audit_deferred"]
                 if selected and selected[0].get("local_road_closure") is True:
                     # Защита от пересмотра и приоритет перед дополнительными позициями.
                     protected_count += 1
@@ -495,7 +514,7 @@ def run_cycle(
                 # Для пересмотра выделяем одно место. При срочной нагрузке два
                 # назначенных повтора уже исчерпали резерв, свободные места можно занять.
                 if (corrections and protected_count < normal_limit
-                        and (not early_ids or not two_retries_reserved
+                        and ((not early_ids and limit <= SMALL_PASS) or not two_retries_reserved
                              or len(manifest["candidates"]) < normal_limit)):
                     manifest["candidates"].insert(0, {
                         "raw_item_id": corrections[0], "reassessment": True,
@@ -547,10 +566,23 @@ def run_cycle(
                 json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             next_stage("material_review")
             processed = []
-            processing_errors = []
+            processing_errors: list[dict[str, Any]] = []
             quota_deferred: set[int] = set()
             quota_fallback: list[int] = []
-            for candidate in manifest["candidates"]:
+            for position, candidate in enumerate(manifest["candidates"]):
+                # После базовых пяти не захватываем новые карточки на паузе
+                # провайдера или при затянувшемся разборе. Хвост остаётся в БД.
+                if position >= SMALL_PASS:
+                    if quota_deferred:
+                        heartbeat["extension_stop"] = "quota"
+                    elif len(processing_errors) >= SMALL_PASS:
+                        heartbeat["extension_stop"] = "errors"
+                    elif monotonic() - stage_started >= (240 if queue_only else 300):
+                        heartbeat["extension_stop"] = "time"
+                    if "extension_stop" in heartbeat:
+                        count = len(manifest["candidates"]) - position
+                        heartbeat["extension_deferred_count"] = count
+                        break
                 raw_id = candidate["raw_item_id"]
                 try:
                     result = process(raw_id)

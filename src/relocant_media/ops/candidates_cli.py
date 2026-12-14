@@ -93,6 +93,7 @@ def select_candidates(
     freshness_timezone: str | None = None,
     first_attempt_deadlines: dict[int, datetime] | None = None,
     prioritize_expiring: bool = False,
+    expanded_pass: bool = False,
     allow_extra_audit_slot: bool = False,
     queue_only: bool = False,
     outside_headline_phrases: tuple[str, ...] = (),
@@ -293,6 +294,11 @@ def select_candidates(
             # На свободное место сначала претендуют местные и городские до часа.
             pressure_ids = [key for stamp, key in near_deadline[1:]
                             if stamp <= until + FIRST_ATTEMPT_WINDOW][:1]
+    if prioritize_expiring and expanded_pass:
+        # Даже одна–три оставшиеся темы СМИ могут истечь до следующего сбора.
+        # Сохраняем приоритет местных событий и не дублируем первое место.
+        imminent = [key for stamp, key in near_deadline[1:] if stamp <= before_collection]
+        pressure_ids = list(dict.fromkeys([*pressure_ids, *imminent]))[:3]
     # Обычная позиция модели тоже должна видеть темы, которые не доживут
     # до следующего сбора. Меняем только хвост общей ленты СМИ, максимум треть окна.
     imminent_media = [key for stamp, key in media_due if stamp <= before_collection]
