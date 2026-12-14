@@ -47,6 +47,64 @@ def choose(rows, provider, limit=5, **kwargs):
     return preselect_candidates(rows, provider, profile=PROFILE, limit=limit, now=NOW, **kwargs)
 
 
+def _worker_failure(phase="http_error_5xx", transient=True):
+    error = GeminiWorkerError("PRIVATE")
+    error.phase = phase
+    error.transient_http = transient
+    return error
+
+
+@pytest.mark.parametrize("first,reason", [
+    (_worker_failure(), "http_error_5xx"),
+    ("PRIVATE", "invalid_json"),
+    ('{"ranking":[true,2,3]}', "invalid_schema"),
+    ('{"ranking":[1,1,3]}', "invalid_permutation"),
+])
+def test_queue_check_repeats_same_public_comparison_once(monkeypatch, first, reason):
+    delays, sent = [], []
+    monkeypatch.setattr("relocant_media.ai.batch_preselection.sleep", delays.append)
+
+    class Flaky:
+        def generate_json(self, **kwargs):
+            sent.append(copy.deepcopy(kwargs))
+            if len(sent) == 1:
+                if isinstance(first, Exception):
+                    raise first
+                return first
+            return '{"ranking":[3,1,2]}'
+
+    rows = candidates(3)
+    selected, audit = choose(rows, Flaky(), limit=2, queue_check=True)
+    assert delays == [1] and len(sent) == 2 and sent[0] == sent[1]
+    assert selected == [rows[2], rows[0]] and audit["deferred_ids"] == [2]
+    assert audit["status"] == "ranked" and audit["retry_reason"] == reason
+    assert "error_phase" not in audit and "error_stage" not in audit
+    assert "PRIVATE" not in json.dumps([audit, sent])
+
+
+@pytest.mark.parametrize("problem", [
+    "ordinary", "slow", "server_delay", "quota", "429", "timeout", "other", "oversize",
+])
+def test_no_retry_for_other_passes_or_ineligible_failures(monkeypatch, problem):
+    ticks = iter([0, 10 if problem == "slow" else 1])
+    monkeypatch.setattr("relocant_media.ai.batch_preselection.monotonic", lambda: next(ticks))
+    monkeypatch.setattr("relocant_media.ai.batch_preselection.sleep",
+                        lambda _: pytest.fail("Повтор запрещён"))
+    error = _worker_failure(transient=problem != "server_delay")
+    if problem == "quota":
+        error.quota = {"retry_seconds": 90}
+    if problem == "429":
+        error.phase = "http_error_429"
+    provider = Provider(error=error)
+    if problem in ("timeout", "other"):
+        provider.error = TimeoutError() if problem == "timeout" else ValueError()
+    if problem == "oversize":
+        provider = Provider(response="x" * 100001)
+    _, audit = choose(candidates(10), provider, queue_check=problem != "ordinary")
+    assert audit["status"] == "fallback" and len(provider.calls) == 1
+    assert "retry_reason" not in audit
+
+
 def test_one_batch_orders_thirty_and_sends_five_unchanged_objects_to_full_review():
     rows = candidates()
     for row in rows:

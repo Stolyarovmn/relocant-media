@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from time import monotonic, sleep
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +23,7 @@ from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 
 MAX_CANDIDATES = 30
 POLICY_VERSION = "batch-preselection-v11"
+CHECK_RETRY_REASONS = ("http_error_5xx", "invalid_json", "invalid_schema", "invalid_permutation")
 # В проходах с 429 после сбора и поиска кандидатов до конца обработчика
 # оставалось 28–55 секунд работы. Запас касается только замены, не допуска GPT.
 MEDIA_PRESSURE_MIN_REMAINING = RESERVE_MIN_REMAINING + timedelta(minutes=1)
@@ -125,6 +127,53 @@ def _local_first_party(candidate: dict[str, Any], locality_names: tuple[str, ...
     )
 
 
+def _compare(
+    provider: StructuredAIProvider, prompt: str, schema: dict[str, Any],
+    ordered_ids: list[int], audit: dict[str, Any], *, queue_check: bool,
+) -> list[int]:
+    """В пробном проходе один быстрый сбой сравнения допускает второй запрос."""
+    started = monotonic()
+    for attempt in range(2):
+        stage = "provider"
+        detail = None
+        try:
+            output = provider.generate_json(
+                task="batch_preselect", system_instruction=_SYSTEM,
+                prompt=prompt, response_schema=schema,
+            )
+            stage = "response"
+            detail = "invalid_size"
+            if not isinstance(output, str) or len(output.encode()) > 100_000:
+                raise ValueError("invalid batch response size")
+            detail = "invalid_json"
+            parsed = json.loads(output, object_pairs_hook=_unique_object)
+            detail = "invalid_schema"
+            response = _Response.model_validate_json(json.dumps(parsed))
+            detail = "invalid_permutation"
+            if (len(response.ranking) != len(ordered_ids)
+                    or set(response.ranking) != set(range(1, len(ordered_ids) + 1))):
+                raise ValueError("batch numbers do not match input")
+        except Exception as error:
+            # Признак от дочернего процесса исключает Retry-After и неизвестные 5xx.
+            reason = detail if stage == "response" and isinstance(error, ValueError) else None
+            if (stage == "provider" and type(error) is GeminiWorkerError
+                    and error.phase == "http_error_5xx" and error.transient_http is True
+                    and not error.quota and not error.invalid_response):
+                reason = error.phase
+            if (queue_check is True and attempt == 0 and reason in CHECK_RETRY_REASONS
+                    and monotonic() - started < 10):
+                audit["retry_reason"] = reason
+                sleep(1)
+                continue
+            _failure(audit, error, stage)
+            if detail:
+                audit["error_detail"] = detail
+            break
+        audit["status"] = "ranked"
+        return [ordered_ids[number - 1] for number in response.ranking]
+    return ordered_ids
+
+
 def preselect_candidates(
     candidates: list[dict[str, Any]],
     provider: StructuredAIProvider,
@@ -134,6 +183,7 @@ def preselect_candidates(
     now: datetime,
     recent_publications: list[dict[str, str]] | None = None,
     local_place_aliases: tuple[str, ...] = (),
+    queue_check: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Вернуть до десяти исходных объектов. Невыбранные не получают отказ и не меняются.
 
@@ -229,33 +279,8 @@ def preselect_candidates(
         ranking_schema = schema["properties"]["ranking"]
         ranking_schema.update(minItems=len(eligible), maxItems=len(eligible))
         ranking_schema["items"].update(minimum=1, maximum=len(eligible))
-        prompt = json.dumps(payload, ensure_ascii=False)
-        try:
-            output = provider.generate_json(
-                task="batch_preselect", system_instruction=_SYSTEM,
-                prompt=prompt,
-                response_schema=schema,
-            )
-        except Exception as error:
-            _failure(audit, error, "provider")
-        else:
-            try:
-                error_detail = "invalid_size"
-                if not isinstance(output, str) or len(output.encode()) > 100_000:
-                    raise ValueError("invalid batch response size")
-                error_detail = "invalid_json"
-                parsed = json.loads(output, object_pairs_hook=_unique_object)
-                error_detail = "invalid_schema"
-                response = _Response.model_validate_json(json.dumps(parsed))
-                error_detail = "invalid_permutation"
-                if (len(response.ranking) != len(ordered_ids)
-                        or set(response.ranking) != set(range(1, len(ordered_ids) + 1))):
-                    raise ValueError("batch numbers do not match input")
-                ordered_ids = [ordered_ids[number - 1] for number in response.ranking]
-                audit["status"] = "ranked"
-            except Exception as error:
-                _failure(audit, error, "response")
-                audit["error_detail"] = error_detail
+        ordered_ids = _compare(provider, json.dumps(payload, ensure_ascii=False), schema,
+                               ordered_ids, audit, queue_check=queue_check)
     if road_notice_id is not None:
         ordered_ids.remove(road_notice_id)
         ordered_ids.insert(0, road_notice_id)

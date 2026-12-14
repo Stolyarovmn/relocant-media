@@ -30,7 +30,7 @@ from google.auth.transport.requests import Request
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from relocant_media.ai.batch_preselection import provider_handoff
+from relocant_media.ai.batch_preselection import CHECK_RETRY_REASONS, provider_handoff
 from relocant_media.ai.package import EditorialPackage, canonical_json
 from relocant_media.ai.quota_diagnostics import safe_quota
 from relocant_media.ops import queue_cadence
@@ -1191,6 +1191,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         count = batch.get("submitted_count") if isinstance(batch, dict) else None
         if type(count) is int and 0 <= count <= 30:
             diagnostics["compared"] = count
+        if (queue_only and previous.get("kind") == "recheck" and isinstance(batch, dict)
+                and batch.get("retry_reason") in CHECK_RETRY_REASONS):
+            diagnostics["comparison_retry"] = batch["retry_reason"]
     done = 0
     if queue_only:
         # Серия проверена при выборе запуска. Старые одиночные проходы и
