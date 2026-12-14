@@ -1029,6 +1029,7 @@ async def collect_sources(
                          for section in UTILITY_SECTIONS}
         pages.extend(("city_beograd_news", url) for url in sorted(utility_pages))
         hosts = _SourceHosts()
+        notice_slots = asyncio.Semaphore(2)
 
         async def collect_pages() -> None:
             for source_id, url in pages:
@@ -1068,11 +1069,24 @@ async def collect_sources(
 
         async def collect_notices(source_id: str, group: str, timeout: int) -> _SourceResult:
             collector: Collector = collectors[source_id]
-            async with hosts.hold(sources[source_id]):
+            async with hosts.hold(sources[source_id]), notice_slots:
                 try:
                     async with asyncio.timeout(timeout):
                         with measure_collection(collection_seconds, group):
                             return await collector.collect()
+                except Exception as error:
+                    return error
+
+        async def collect_transport_map(source: SourceConfig) -> _SourceResult:
+            async with hosts.hold(source), notice_slots:
+                try:
+                    async with asyncio.timeout(40), httpx.AsyncClient(
+                        timeout=12, trust_env=False, verify=source_ssl_context(),
+                    ) as transport_client:
+                        with measure_collection(collection_seconds, "transport_map"):
+                            return await BgprevozChangesCollector(
+                                source, transport_client,
+                            ).collect(limit=TRANSPORT_MAP_LIMIT)
                 except Exception as error:
                     return error
 
@@ -1088,7 +1102,9 @@ async def collect_sources(
         venue_results: list[_SourceResult] = []
         media_results: list[_SourceResult] = []
         sports_results: list[_SourceResult] = []
+        transport_source = None
         if not submissions_only:
+            transport_source = load_source_file(SOURCES / f"{TRANSPORT_MAP_SOURCE}.yaml")
             # Только страницы города меняют articles во время загрузки. Остальные
             # результаты применяем ниже в прежнем порядке независимо от скорости сайтов.
             with measure_collection(collection_seconds, "parallel_sources"):
@@ -1100,6 +1116,7 @@ async def collect_sources(
                     traffic_task = tasks.create_task(
                         collect_notices(TRAFFIC_SECRETARIAT_SOURCE, "traffic_secretariat", 35),
                     )
+                    map_task = tasks.create_task(collect_transport_map(transport_source))
                     # Один общий предел в три сборщика для всех лент.
                     venue_results = await collect_feeds("venues", venues_to_collect)
                     sports_results = await collect_feeds("sports", sports)
@@ -1367,18 +1384,12 @@ async def collect_sources(
                 await resolve_link(url)
         with measure_collection(collection_seconds, "utility_maps"):
             result["utility_map_requests"] = await _enrich_utility_maps(engine, client, articles)
-    transport_source = None
     transport_notices = []
-    if not submissions_only:
-        transport_source = load_source_file(SOURCES / f"{TRANSPORT_MAP_SOURCE}.yaml")
+    if transport_source is not None:
         try:
-            async with asyncio.timeout(40), httpx.AsyncClient(
-                timeout=12, trust_env=False, verify=source_ssl_context(),
-            ) as transport_client:
-                with measure_collection(collection_seconds, "transport_map"):
-                    fetched_notices = await BgprevozChangesCollector(
-                        transport_source, transport_client,
-                    ).collect(limit=TRANSPORT_MAP_LIMIT)
+            fetched_notices = map_task.result()
+            if isinstance(fetched_notices, Exception):
+                raise fetched_notices
             for notice in fetched_notices:
                 official = EvidenceDocument.model_validate(notice, from_attributes=True)
                 if extract_transport_map(official, notice.source_html or ""):

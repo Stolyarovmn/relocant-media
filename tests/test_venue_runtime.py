@@ -121,17 +121,27 @@ async def test_expired_or_undated_venue_is_filtered_before_ai(runtime, body):
 async def test_official_and_feed_requests_overlap_and_isolate_failures(runtime, monkeypatch):
     engine, _, _, _, _ = runtime
     waiting = asyncio.Barrier(4)
+    map_started = asyncio.Event()
+    water_done = asyncio.Event()
+    map_before_slot = []
     hosts = {"www.beograd.rs", "www.bvk.rs", "www.bgsaobracaj.rs", "museum.example"}
     entered = set()
     handle = httpx.MockTransport.handle_async_request
 
     async def delayed(transport, request):
         host = request.url.host
+        if host == "www.bgprevoz.rs":
+            if not water_done.is_set():
+                map_before_slot.append(host)
+            map_started.set()
+            raise ValueError("ошибка карты")
         if host in hosts and host not in entered:
             entered.add(host)
             await waiting.wait()
             if host == "www.bvk.rs":
+                water_done.set()
                 raise TimeoutError
+            await map_started.wait()
             if host == "www.bgsaobracaj.rs":
                 raise httpx.ReadTimeout("тайм-аут")
         return await handle(transport, request)
@@ -140,12 +150,14 @@ async def test_official_and_feed_requests_overlap_and_isolate_failures(runtime, 
     async with asyncio.timeout(10):
         stats = await server_cycle.collect_sources(engine)
     assert entered == hosts
+    assert map_started.is_set() and not map_before_slot
     assert stats["bvk_outage_source_error"] == "TimeoutError"
     assert stats["traffic_secretariat_error"] == "ReadTimeout"
+    assert stats["transport_map_source_error"] == "ValueError"
     assert stats["venue_items"] == stats["raw_items_written"] == 1
     seconds = stats["collection_seconds"]
     assert seconds["parallel_sources"] >= max(seconds[key] for key in (
-        "city_pages", "water_utility", "traffic_secretariat", "venues",
+        "city_pages", "water_utility", "traffic_secretariat", "transport_map", "venues",
     ))
 
 
