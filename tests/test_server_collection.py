@@ -127,6 +127,7 @@ async def test_sports_sources_are_polled_only_during_editorial_collection(
     )
     result = await server_cycle.collect_sources(engine, submissions_only=submissions_only)
     assert collected == ([] if submissions_only else [local.id])
+    assert ("parallel_sources" in result["collection_seconds"]) is not submissions_only
     assert result["sports_items"] == (0 if submissions_only else 1)
     assert ((local.id, url, result_item.body) in rows(engine)) is not submissions_only
 

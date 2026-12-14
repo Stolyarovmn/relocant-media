@@ -118,6 +118,93 @@ async def test_expired_or_undated_venue_is_filtered_before_ai(runtime, body):
 
 
 @pytest.mark.asyncio
+async def test_official_and_feed_requests_overlap_and_isolate_failures(runtime, monkeypatch):
+    engine, _, _, _, _ = runtime
+    waiting = asyncio.Barrier(4)
+    hosts = {"www.beograd.rs", "www.bvk.rs", "www.bgsaobracaj.rs", "museum.example"}
+    entered = set()
+    handle = httpx.MockTransport.handle_async_request
+
+    async def delayed(transport, request):
+        host = request.url.host
+        if host in hosts and host not in entered:
+            entered.add(host)
+            await waiting.wait()
+            if host == "www.bvk.rs":
+                raise TimeoutError
+            if host == "www.bgsaobracaj.rs":
+                raise httpx.ReadTimeout("тайм-аут")
+        return await handle(transport, request)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", delayed)
+    async with asyncio.timeout(10):
+        stats = await server_cycle.collect_sources(engine)
+    assert entered == hosts
+    assert stats["bvk_outage_source_error"] == "TimeoutError"
+    assert stats["traffic_secretariat_error"] == "ReadTimeout"
+    assert stats["venue_items"] == stats["raw_items_written"] == 1
+    seconds = stats["collection_seconds"]
+    assert seconds["parallel_sources"] >= max(seconds[key] for key in (
+        "city_pages", "water_utility", "traffic_secretariat", "venues",
+    ))
+
+
+@pytest.mark.asyncio
+async def test_official_and_feed_share_redirect_lock(runtime, monkeypatch):
+    engine, venue, venues, _, _ = runtime
+    venues[venue.id] = venue.model_copy(update={
+        "extraction": venue.extraction.model_copy(update={"approved_hosts": ("bvk.rs",)}),
+    })
+    handle = httpx.MockTransport.handle_async_request
+    active, entered = set(), set()
+    overlap = []
+
+    async def delayed(transport, request):
+        host = request.url.host
+        if host in {"www.bvk.rs", "museum.example"}:
+            if active:
+                overlap.append(host)
+            active.add(host)
+            entered.add(host)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            active.remove(host)
+        return await handle(transport, request)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", delayed)
+    stats = await server_cycle.collect_sources(engine)
+    assert entered == {"www.bvk.rs", "museum.example"} and not overlap
+    assert stats["venue_items"] == 1
+
+
+@pytest.mark.asyncio
+async def test_collection_cancellation_drains_requests_before_client_close(runtime, monkeypatch):
+    engine, _, _, _, _ = runtime
+    active = set()
+    ready = asyncio.Event()
+    pending = asyncio.Event()
+
+    async def blocked(transport, request):
+        active.add(request.url.host)
+        if {"www.beograd.rs", "www.bvk.rs", "www.bgsaobracaj.rs", "museum.example"} <= active:
+            ready.set()
+        try:
+            await pending.wait()
+        finally:
+            active.remove(request.url.host)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", blocked)
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(server_cycle.collect_sources(engine))
+        await ready.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not active
+    assert stored(engine) == []
+
+
+@pytest.mark.asyncio
 async def test_media_collection_keeps_registry_order_and_isolates_errors(runtime, monkeypatch):
     engine, venue, _, _, _ = runtime
     media = {key: venue.model_copy(update={

@@ -393,7 +393,7 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
                 "PRIVATE source": 3,
             }, "collection_seconds": {
                 "city_pages": 10.12345, "reader_links": None, "channel_previews": True,
-                "persist_articles": 0.4321,
+                "persist_articles": 0.4321, "parallel_sources": 11.4567,
                 "sports": 0.72346, "cited_tickets": 1.5,
                 "transport_map": -1, "news_feeds": float("inf"), "media": "6",
                 "https://example.org/private": 14,
@@ -435,5 +435,6 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
     assert "PRIVATE" not in json.dumps(report)
     assert report["stage_seconds"] == {"collection": 12.7, "material_review": 0}
     assert report["collection_seconds"] == {
+        "parallel_sources": 11.457,
         "city_pages": 10.123, "sports": 0.723, "cited_tickets": 1.5, "persist_articles": 0.432,
     }
