@@ -1853,6 +1853,59 @@ def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
         target[key] = original
 
 
+def test_confirm_blocked_citation_inside_a_mixed_reserve_packet(tmp_path):
+    # №22831. Сравнение, пять карточек и один аудит получили HTTP 5xx.
+    report = _busy_report(169)
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx"} for i in range(1, 6)]
+    calls = [{"provider": "gemini", "status": "failed", "error_phase": "http_error_5xx",
+              "task": task} for task in (
+                  "batch_preselect", "rank", "rank", "rank", "audit_rejection", "rank", "rank")]
+    calls.insert(4, {"provider": "gemini", "task": "audit_rejection", "status": "completed"})
+    approval = "separate_publication_approval_required"
+    skipped = ("skipped", "ranking_rejected", "blocked", approval, ["rank"])
+    evidence = "selection_ungrounded_evidence"
+    rows = []
+    offset = 0
+    for key, (status, reason, state, why, tasks) in enumerate([
+        skipped,
+        ("blocked", "ungrounded_citation", "blocked", approval, ["rank", "claims", "claims"]),
+        skipped,
+        ("human_review", "policy_requires_human_review", "waiting",
+         "waiting_for_owner_review_preparation", ["rank", "rank", "claims", "verify", "draft"]),
+        ("skipped", "ranking_rejected", "blocked", "fallback_editorial_rejection", ["rank"]),
+        ("human_review", evidence, "waiting", evidence, ["rank"] * 3),
+    ], 1):
+        rows.append({"raw_item_id": key, "status": status, "reason": reason,
+                     "lifecycle_state": state, "lifecycle_reason": why,
+                     "call_offset": offset, "call_count": len(tasks)})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+        offset += len(tasks)
+    assert offset == 14
+    reserve = {"status": "processed", "model_calls": offset, "packet_sizes": [5, 1],
+               "materials": rows}
+    report.update(processing_errors=errors, processed_raw_item_ids=[6, 7],
+                  lifecycle_fallback_ids=[6], deferred_audit_ids=[6], hosted_gpt_fallback=reserve,
+                  batch_preselection={"status": "fallback", "error_stage": "provider",
+                                      "error_type": "GeminiWorkerError",
+                                      "error_phase": "http_error_5xx", "submitted_count": 27})
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert "settled_reserve" not in ready["queue_series"]
+    gate = runtime.queue_cadence.can_recheck
+    for target, key, wrong in (
+        (rows[1], "reason", "other"), (rows[1], "lifecycle_state", "waiting"),
+        (rows[1], "call_offset", 2), (calls[10], "task", "verify"),
+        (calls[11], "status", "failed"), (reserve, "packet_sizes", [5]),
+    ):
+        original = target[key]
+        target[key] = wrong
+        assert not gate(report, calls, None)
+        target[key] = original
+
+
 @pytest.mark.parametrize("cycle", [22763, 22786, 22808])
 def test_recheck_keeps_closed_and_held_items_out_of_first_attempts(tmp_path, cycle):
     report = _busy_report(152)

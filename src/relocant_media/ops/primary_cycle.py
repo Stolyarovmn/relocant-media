@@ -160,6 +160,25 @@ def _reserve_candidates(
     return [available[key] for key in sorted(remaining, key=deadlines.__getitem__)[:slots]]
 
 
+def _error_tail_order(batch: dict[str, Any], pool: list[dict[str, Any]]) -> bool:
+    """После 5xx сравнения доступен только исходный проверенный список."""
+    if batch.get("status") == "ranked":
+        return True
+    if (batch.get("status") != "fallback" or batch.get("error_stage") != "provider"
+            or batch.get("error_type") != "GeminiWorkerError" or "retry_reason" in batch
+            or batch.get("error_phase") != "http_error_5xx"
+            or type(batch.get("submitted_count")) is not int):
+        return False
+    groups = (batch.get("selected_ids"), batch.get("deferred_ids"),
+              batch.get("media_extension_ids", []))
+    if not all(isinstance(ids, list) for ids in groups):
+        return False
+    keys = [i for group in groups if isinstance(group, list) for i in group]
+    return (all(type(i) is int and i > 0 for i in keys)
+            and 1 <= len(keys) == len(set(keys)) == batch["submitted_count"] <= 30
+            and set(keys) <= {row["raw_item_id"] for row in pool})
+
+
 def _offer_quota_tail(
     remaining: list[dict[str, Any]], deadlines: dict[int, datetime], *,
     slots: int, review_end: datetime, clock: Callable[[], datetime],
@@ -947,7 +966,8 @@ def run_cycle(
             # задания и ошибки текущего прохода сохраняют свои места перед остатком.
             if (heartbeat.get("extension_stop") == "errors" and offer_error_media
                     and deadlines and prioritize_expiring and not quota_deferred
-                    and heartbeat.get("batch_preselection", {}).get("status") == "ranked"
+                    and preselect is not None
+                    and _error_tail_order(heartbeat["batch_preselection"], pool)
                     and len(processing_errors) == SMALL_PASS
                     and all(e.get("scope") == "gemini_5xx" for e in processing_errors)):
                 occupied_ids = set(fallback_ids).union(e["raw_item_id"] for e in processing_errors)
