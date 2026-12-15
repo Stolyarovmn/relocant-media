@@ -190,10 +190,11 @@ def _older_media(pool: list[dict[str, Any]], deadlines: dict[int, datetime],
 
 
 def _comparison_media(
-    pool: list[dict[str, Any]], batch: dict[str, Any], deadlines: dict[int, datetime],
+    pool: list[dict[str, Any]], protected: list[dict[str, Any]],
+    batch: dict[str, Any], deadlines: dict[int, datetime],
     offer: Callable[[int], bool], now: datetime,
 ) -> list[int]:
-    """После одного 5xx без повтора брать только фактически сравнивавшиеся темы."""
+    """При одном 5xx сохранить защищённые позиции и проверенный состав сравнения."""
     selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
     if (batch.get("retry_block") not in ("server_delay", "unconfirmed_5xx", "slow_response")
             or "retry_reason" in batch or batch.get("status") != "fallback"
@@ -207,7 +208,8 @@ def _comparison_media(
             or not all(type(i) is int and i > 0 for i in ids) or len(set(ids)) != len(ids)
             or not set(ids) <= {row["raw_item_id"] for row in pool}):
         return []
-    waiting = [row for row in pool if row["raw_item_id"] in ids]
+    # Срочные позиции уже отобраны до сравнения и в его запрос не входили.
+    waiting = protected + [row for row in pool if row["raw_item_id"] in ids]
     return _offer_quota_tail(waiting, deadlines, slots=MAX_PRIMARY_ITEMS,
                              review_end=now + timedelta(seconds=30),
                              clock=lambda: datetime.now(UTC), offer=offer)
@@ -688,8 +690,8 @@ def run_cycle(
                 heartbeat["queue_recovery_paused"] = True
                 if offer_comparison_media and deadlines:
                     comparison_ids = _comparison_media(
-                        pool, heartbeat["batch_preselection"], deadlines, offer_comparison_media,
-                        datetime.now(UTC))
+                        pool, protected, heartbeat["batch_preselection"], deadlines,
+                        offer_comparison_media, datetime.now(UTC))
                     if comparison_ids:
                         heartbeat["lifecycle_fallback_ids"] = comparison_ids
                         heartbeat["comparison_fallback_count"] = len(comparison_ids)

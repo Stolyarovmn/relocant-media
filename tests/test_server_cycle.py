@@ -845,7 +845,12 @@ def test_queue_comparison_retry_before_any_claim(
         assert diagnostics["comparison_retry_block"] == (
             "server_delay" if second == "delay" else "unconfirmed_5xx")
         assert diagnostics["comparison_reserve_offered"] == 10
-        assert set(report["lifecycle_fallback_ids"]) <= set(ids)
+        offered = set(report["lifecycle_fallback_ids"])
+        assert len(offered) == 10 and offered <= set(ids)
+        if minutes == 23:
+            # Семь срочных мест защищены до вызова модели, в сравнении только пять.
+            assert len(json.loads(prompts[0])["candidates"]) == 5
+            assert set(ids[:7]) <= offered
         hosted = report["hosted_gpt_fallback"]
         assert hosted["status"] == "provider_quota_exceeded" and hosted["packet_sizes"] == [5, 5]
         assert reserve == report["lifecycle_fallback_ids"][:1]
