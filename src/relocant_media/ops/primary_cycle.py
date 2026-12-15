@@ -179,6 +179,24 @@ def _error_tail_order(batch: dict[str, Any], pool: list[dict[str, Any]]) -> bool
             and set(keys) <= {row["raw_item_id"] for row in pool})
 
 
+def _outage_media(
+    pool: list[dict[str, Any]], batch: dict[str, Any], deadlines: dict[int, datetime],
+    excluded: set[int], now: datetime,
+) -> list[int]:
+    """Сохранить порядок первых попыток без захвата и изменения срока."""
+    deferred = batch.get("deferred_ids")
+    if not isinstance(deferred, list) or not all(type(key) is int for key in deferred):
+        return []
+    eligible = set(deferred).difference(excluded, batch["full_review_ids"])
+    # До следующего запуска пройдёт как минимум четыре минуты после резерва.
+    cutoff = now + RESERVE_MIN_REMAINING + timedelta(minutes=4)
+    waiting = {key for row in pool if (key := row["raw_item_id"]) in eligible
+               and key in deadlines and deadlines[key] >= cutoff and _public_media(row)
+               and row["source"].get("auto_publish") is True
+               and row["source"].get("high_risk") is False}
+    return sorted(waiting, key=lambda key: (deadlines[key], key))[:MAX_PRIMARY_ITEMS]
+
+
 def _offer_quota_tail(
     remaining: list[dict[str, Any]], deadlines: dict[int, datetime], *,
     slots: int, review_end: datetime, clock: Callable[[], datetime],
@@ -351,7 +369,7 @@ def run_cycle(
                         tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
     defer_failed_batch: bool = False,
     lifecycle_due: Callable[[], tuple[list[int], set[int]]] | None = None,
-    lifecycle_fallback_items: Callable[[], set[int]] | None = None,
+    lifecycle_fallback_items: Callable[[], set[int] | list[int]] | None = None,
     first_attempt_deadlines: Callable[[], dict[int, datetime]] | None = None,
     offer_waiting_media: Callable[[int], bool] | None = None,
     offer_comparison_media: Callable[[int], bool] | None = None,
@@ -960,8 +978,9 @@ def run_cycle(
                 if (failed_id in lifecycle_excluded or failed_id in gpt_deferred
                         or failed_id in due_tail):
                     processing_errors[0]["excluded_from_queue"] = True
-            fallback_ids = sorted(lifecycle_fallback_items())[:limit + len(extra_ids)] if (
-                lifecycle_fallback_items) else []
+            pending_ids = lifecycle_fallback_items() if lifecycle_fallback_items else set()
+            ordered = pending_ids if isinstance(pending_ids, list) else sorted(pending_ids)
+            fallback_ids = ordered[:limit + len(extra_ids)]
             # После пяти отказов Gemini прекращаем первичные вызовы. Уже открытые
             # задания и ошибки текущего прохода сохраняют свои места перед остатком.
             if (heartbeat.get("extension_stop") == "errors" and offer_error_media
@@ -983,6 +1002,14 @@ def run_cycle(
                     fallback_ids.extend(tail)
                     heartbeat["error_media_tail_ids"] = tail
                     heartbeat["error_media_tail_count"] = len(tail)
+                if not queue_only and not submissions_only and close_window:
+                    fresh = _outage_media(
+                        pool, heartbeat["batch_preselection"], deadlines,
+                        set(fallback_ids).union(gpt_deferred, processed, occupied_ids),
+                        now + timedelta(seconds=monotonic() - cycle_started),
+                    )
+                    if fresh:
+                        heartbeat["outage_media_ids"] = fresh
             if quota_deferred:
                 heartbeat["quota_deferred_count"] = len(quota_deferred)
             if quota_fallback:

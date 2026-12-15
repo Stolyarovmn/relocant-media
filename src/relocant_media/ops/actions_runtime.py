@@ -1288,12 +1288,19 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     if (isolated and reason != "recovered_rank_5xx"
             and report["processing_errors"][0].get("excluded_from_queue") is not True):
         available -= 1
-    if not queue_only and (target := queue_cadence.reserve_target(report, calls)):
+    outage = None
+    if (not queue_only and not pending and quota is None
+            and gate in ("reserve_status", "reserve_result", "reserve_unconfirmed",
+                         "audit_unconfirmed")):
+        outage = queue_cadence.verified_outage_target(report, calls)
+    if not queue_only and (target := outage or queue_cadence.reserve_target(report, calls)):
         full = ready["last_editorial_at"]
         ready["queue_series"] = {"kind": "reserve", "full": full, "last": full,
                                  "done": 0, "target": target}
         if diagnostics is not None:
             diagnostics["reserve_pending_count"] = len(target) - 1
+        if outage:
+            return True, "reserve_fresh_after_outage"
         if report.get("processed_raw_item_ids"):
             return True, "reserve_after_rank_quota"
         if report["hosted_gpt_fallback"]["status"] == "processed":
