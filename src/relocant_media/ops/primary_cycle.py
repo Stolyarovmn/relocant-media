@@ -139,8 +139,9 @@ def _reserve_candidates(
     available = {row["raw_item_id"]: row for row in pool
                  if _public_media(row) and row["raw_item_id"] in deadlines}
     occupied = {row["raw_item_id"] for row in selected}
-    return [available[key] for key in dict.fromkeys(deferred)
-            if key in available and key not in occupied][:slots]
+    remaining = [key for key in dict.fromkeys(deferred)
+                 if key in available and key not in occupied]
+    return [available[key] for key in sorted(remaining, key=deadlines.__getitem__)[:slots]]
 
 
 def _offer_quota_tail(

@@ -108,7 +108,7 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
 
 def valid_reserve_target(target: object) -> bool:
     """Номер исходного цикла и только те номера, до которых резерв не дошёл."""
-    return (isinstance(target, list) and 2 <= len(target) <= MAX_PRIMARY_ITEMS
+    return (isinstance(target, list) and 2 <= len(target) <= MAX_PRIMARY_ITEMS + 1
             and all(type(i) is int and 0 < i < 2**63 for i in target)
             and len(set(target[1:])) == len(target) - 1)
 
@@ -147,7 +147,7 @@ def _quota_group(report: dict[str, Any], primary: list[Any], offered: list[int],
 
 
 def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
-    """Один отдельный проход без Gemini при подтверждённом исчерпании вызовов GPT."""
+    """Один проход без Gemini для не начатой части текущей или более ранней группы."""
     hosted = report.get("hosted_gpt_fallback")
     offered = report.get("quota_fallback_ids")
     if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
@@ -157,24 +157,40 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
             or not all(type(i) is int and i > 0 for i in offered)
             or len(set(offered)) != len(offered)
             or report.get("quota_fallback_count") != len(offered)
-            or not isinstance(hosted, dict) or hosted.get("stop_reason") != "call_budget"
-            or hosted.get("status") != "budget_or_provider_unavailable"
+            or not isinstance(hosted, dict)
             or not 1 < len(calls) <= MAX_CALLS + 2):
         return None
     rows = hosted.get("materials")
-    if (not isinstance(rows, list) or not 0 < len(rows) < MAX_PRIMARY_ITEMS
+    if (not isinstance(rows, list) or not 0 < len(rows) <= MAX_PRIMARY_ITEMS
             or any(not isinstance(row, dict) for row in rows)):
         return None
     tasks = _reserve_tasks(hosted, calls)
-    if not tasks or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS:
+    if not tasks:
         return None
     group = _quota_group(report, calls[:-hosted["model_calls"]], offered, set(tasks))
-    if (not group or len(group) > MAX_PRIMARY_ITEMS or not tasks.keys() < group):
+    if not group or len(group) > MAX_PRIMARY_ITEMS or not tasks.keys() <= group:
         return None
+    finished = hosted["status"] == "processed"
     for row in rows:
         ready = row.get("status") == "ready" and row.get("lifecycle_state") == "ready"
-        if not ready and not _assigned_decision(row, tasks):
+        # Решение о ручной проверке сохраняется. К этой теме больше не обращаемся.
+        held = (finished and row.get("status") == "human_review"
+                and row.get("reason") == "selection_ungrounded_evidence"
+                and row.get("lifecycle_reason") == row["reason"]
+                and row.get("lifecycle_state") == "waiting"
+                and tasks[row["raw_item_id"]][:1] == ["rank"])
+        if not ready and not held and not _assigned_decision(row, tasks):
             return None
+    if finished:
+        prior = report.get("prior_quota_media_ids")
+        if (group != tasks.keys() or hosted.get("stop_reason") or hosted.get("omitted")
+                or hosted.get("not_started_count") or not isinstance(prior, list)):
+            return None
+        target = [report.get("run_id", 0), *prior]
+        return target if valid_reserve_target(target) and group.isdisjoint(prior) else None
+    if (hosted.get("stop_reason") != "call_budget"
+            or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS):
+        return None
     pending = [i for i in offered if i not in tasks]
     target = [report.get("run_id", 0), *pending]
     if (not valid_reserve_target(target)

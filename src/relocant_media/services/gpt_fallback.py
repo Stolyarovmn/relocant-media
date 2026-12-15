@@ -34,7 +34,7 @@ from relocant_media.domain.audience import local_utility_notice
 from relocant_media.domain.city_profile import CityEditorialProfile, load_city_profile
 from relocant_media.domain.dedup import event_key, find_repeated_publication
 from relocant_media.domain.editorial_products import EditorialPresentation
-from relocant_media.domain.freshness import evidence_freshness
+from relocant_media.domain.freshness import RESERVE_MIN_REMAINING, evidence_freshness
 from relocant_media.domain.policy import SOURCE_REPLACED_REASON
 from relocant_media.domain.source_locations import is_public_https_url
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
@@ -432,11 +432,57 @@ def _unstarted_media(session: Session, run: SchedulerRun, raw_id: int) -> bool:
     return source is not None and unstarted_quota_media(data, raw_id, source)
 
 
+def prior_quota_media(session: Session, *, now: datetime, before: int,
+                      ) -> tuple[int, list[int]] | None:
+    """Самая ранняя ещё открытая группа. Отобрать без захвата и смены сроков."""
+    runs = _recent_runs(session, now)
+    current = next((run for run in runs if run.id == before), None)
+    if current is None or current.status != "partial" or current.details.get("queue_only"):
+        return None
+    pending = pending_gpt_ids(session, now=now) - set(_failed_ids(current, now))
+    if not pending:
+        return None
+    for run in reversed(runs):
+        if run.id >= before:
+            continue
+        offers = run.details.get("quota_fallback_ids")
+        if (not isinstance(offers, list) or not 1 <= len(offers) <= MAX_PRIMARY_ITEMS
+                or any(type(i) is not int or i <= 0 for i in offers)
+                or len(set(offers)) != len(offers)):
+            continue
+        valid = pending.intersection(_failed_ids(run, now), offers)
+        deadlines = []
+        for raw_id in valid:
+            if not _unstarted_media(session, run, raw_id):
+                continue
+            end = response_deadline(session, raw_id)
+            if end is not None and end >= now + RESERVE_MIN_REMAINING:
+                deadlines.append((end, raw_id))
+        if deadlines:
+            return run.id, [key for _, key in sorted(deadlines)]
+    return None
+
+
 def build_hosted_requests(
     session: Session, *, now: datetime, cycle_id: int, selection: HostedSelection,
     minimum_response_time: timedelta, current_only: bool,
 ) -> list[dict[str, Any]]:
     """Два независимо проверяемых пакета одного цикла с общим бюджетом провайдера."""
+    if selection.resume_ids:
+        current = session.get(SchedulerRun, cycle_id)
+        if current is None:
+            return []
+        offered = current.details.get("quota_fallback_ids")
+        if not isinstance(offered, list):
+            return []
+        if not selection.resume_ids.issubset(offered):
+            # Идентификатор в расписании привязан к последнему полному проходу.
+            # Для старых тем восстанавливаем строго их исходный пакет.
+            prior = prior_quota_media(session, now=now, before=cycle_id)
+            if prior is None or not selection.resume_ids.issuperset(prior[1]):
+                return []
+            cycle_id = prior[0]
+            selection.resume_ids = frozenset(prior[1])
     requests = _build_requests(session, now=now, scheduler_run_id=cycle_id,
                                minimum_response_time=minimum_response_time,
                                include_linked_flights=False, hosted=selection)

@@ -1765,6 +1765,33 @@ def test_separate_reserve_once_after_intake(context, tmp_path, monkeypatch, caps
     assert '"reserve_only_count": 6' in capsys.readouterr().out
 
 
+def test_completed_quota_group_can_drain_one_older_group(tmp_path):
+    # №22513. Весь новый пакет обработан. Работать можно только со старыми темами.
+    report, calls = _reserve_stop()
+    report.update(quota_fallback_ids=[1, 2, 3, 4], quota_fallback_count=4,
+                  quota_deferred_count=4, prior_quota_media_ids=[13, 11, 12])
+    hosted = report["hosted_gpt_fallback"]
+    hosted.update(status="processed", packet_sizes=[4])
+    for key in ("stop_reason", "omitted", "not_started_count"):
+        del hosted[key]
+    held = hosted["materials"][0]
+    held.update(reason="selection_ungrounded_evidence", lifecycle_state="waiting",
+                lifecycle_reason="selection_ungrounded_evidence")
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "reserve_prior_media")
+    assert ready["queue_series"]["target"] == [213, 13, 11, 12]
+    target = runtime.queue_cadence.reserve_target
+    for prior in ([], [1], [True], [11, 11], [13, 4], list(range(20, 31))):
+        assert target({**report, "prior_quota_media_ids": prior}, calls) is None
+    for change in ({"stop_reason": "time_budget"}, {"omitted": {"1": "not_claimed"}},
+                   {"status": "provider_quota_exceeded"}, {"not_started_count": 1}):
+        assert target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls) is None
+    held["status"] = "failed"
+    assert target(report, calls) is None
+
+
 def test_stop_after_first_rank_requires_decision_on_failed_material(tmp_path):
     # №22499. Оценка первой темы после успешного сравнения, пять других решений.
     report, _ = _reserve_stop()
