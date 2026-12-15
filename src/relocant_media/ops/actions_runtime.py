@@ -1308,6 +1308,10 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         if outage:
             return True, "reserve_fresh_after_outage"
         if report.get("processed_raw_item_ids"):
+            # reserve_target уже сверил отбор, назначенные решения и весь журнал GPT.
+            # Остаток переносим только после одного 429, без иных ошибок и пропусков.
+            if settled := queue_cadence.ranked_reserve_balance(report, original, target):
+                ready["queue_series"]["settled_reserve"] = settled
             return True, "reserve_after_rank_quota"
         if report["hosted_gpt_fallback"]["status"] == "processed":
             return True, "reserve_prior_media"
@@ -1656,6 +1660,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                 command.append("--queue-first")
             if queue_check:
                 command.append("--queue-check")
+            if queue_check or reserve_target:
                 if prior_calls := queue_cadence.previous_reserve_calls(state):
                     command.extend(["--queue-prior-calls", str(prior_calls)])
             if reserve_target:

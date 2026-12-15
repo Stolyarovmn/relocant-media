@@ -849,3 +849,164 @@ def test_cooldown_never_spends_primary_attempt_or_exports_unregistered_material(
         state = lifecycle_state(session, 1, now=NOW)
         assert state["attempts"] == 0 and state["fallback_attempts"] == 1
         assert session.get(EditorialRun, 1).delivery_status == "pending"
+
+
+def test_ranked_quota_balance_bound_to_full_cycle_and_complete_records(tmp_path):
+    # №22985. Один 429, 13 вызовов на семь решений. В запасе 11 из 24.
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import previous_reserve_calls, ranked_reserve_balance
+
+    calls = [{"provider": "gemini", "task": task, "status": "completed"}
+             for task in ("batch_preselect", "rank")]
+    calls.append({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": "http_error_429"})
+    rows = []
+    for key in range(2, 9):
+        tasks = ["rank"] if key < 7 else ["rank", "claims", "verify", "draft"]
+        rows.append({"raw_item_id": key, "call_offset": len(calls)-3, "call_count": len(tasks),
+                     "status": "skipped" if key < 7 else "human_review",
+                     "reason": "ranking_rejected" if key < 7 else "policy_requires_human_review",
+                     "lifecycle_state": "blocked" if key < 7 else "waiting",
+                     "lifecycle_reason": "fallback_editorial_rejection" if key < 7
+                     else "waiting_for_owner_review_preparation"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in tasks)
+    hosted = {"status": "processed", "materials": rows, "model_calls": 13,
+              "packet_sizes": [5, 2]}
+    report = {"run_id": 85, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 80,
+              "gpt_deferred_count": 0, "processed_raw_item_ids": [1],
+              "quota_fallback_ids": list(range(3, 9)), "quota_deferred_count": 6,
+              "quota_fallback_count": 6, "hosted_gpt_fallback": hosted,
+              "processing_errors": [{"raw_item_id": 2, "error_type": "GeminiWorkerError",
+                                     "error_phase": "http_error_429"}],
+              "batch_preselection": {"status": "ranked", "submitted_count": 25,
+                  "selected_ids": list(range(1, 9)), "full_review_ids": list(range(1, 9)),
+                  "deferred_ids": list(range(9, 26))}}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": NOW.isoformat(),
+             "last_cycle": {"run_id": 85, "hosted_gpt_fallback": hosted}}
+    assert _schedule_queue(state, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    series = state["queue_series"]
+    target = [85, *range(9, 19)]
+    assert series["target"] == target and series["settled_reserve"] == [85, 13]
+    assert previous_reserve_calls(state) == 13
+    for change in ({"target": [86, *target[1:]]}, {"done": 1}, {"target": target[:6]},
+                   {"target": [85, *([9]*10)]}, {"last": "mismatch"}, {"settled_reserve": [85, 6]}):
+        assert previous_reserve_calls({**state, "queue_series": {**series, **change}}) is None
+    for change in ({"model_calls": 12}, {"status": "failed"}, {"not_started_count": 1},
+                   {"materials": rows[:-1]}, {"stop_reason": "call_budget"}):
+        damaged = {**report, "hosted_gpt_fallback": {**hosted, **change}}
+        assert ranked_reserve_balance(damaged, calls, target) is None
+    assert ranked_reserve_balance(report, calls[:-1], target) is None
+    assert ranked_reserve_balance(report, calls, target[:-1]) is None
+
+
+def test_ranked_extra_only_after_five_decisions_with_same_unstarted_group():
+    # №22991. После 19 вызовов в первом пакете осталось пять вызовов и пять тем.
+    ids = tuple(range(9, 19))
+    report = {"queue_only": True, "processed_raw_item_ids": [], "processing_errors": [],
+              "lifecycle_fallback_ids": list(ids)}
+    rows = []
+    offset = 0
+    for key, size in zip(ids[:5], (6, 4, 1, 4, 4), strict=True):
+        rows.append({"raw_item_id": key, "status": "human_review" if size > 1 else "skipped",
+                     "lifecycle_state": "blocked", "call_count": size, "call_offset": offset})
+        offset += size
+    tail = list(ids[5:])
+    check = hosted_gpt_fallback._confirmed_tail
+    assert check(report, rows, tail, 19, ids)
+    assert not check(report, rows, tail, 19)
+    for change in ({"queue_only": False}, {"queue_first": True}, {"processing_errors": [{}]},
+                   {"lifecycle_fallback_ids": list(ids[:-1])}, {"processed_raw_item_ids": [1]}):
+        assert not check({**report, **change}, rows, tail, 19, ids)
+    for damaged in (tail[:-1], [*tail[1:], 9], [*tail[1:], 44], [*tail[1:], tail[1]]):
+        assert not check(report, rows, damaged, 19, ids)
+    for change in ({"call_offset": 1}, {"status": "failed"}, {"lifecycle_state": "processing"}):
+        assert not check(report, [{**rows[0], **change}, *rows[1:]], tail, 19, ids)
+    assert not check(report, rows, tail, 18, ids)
+
+
+@pytest.mark.parametrize(("previous", "expected"), [(0, 5), (13, 8)])
+def test_ranked_media_uses_only_balance_before_claiming_second_batch(
+    database, tmp_path, monkeypatch, previous, expected,
+):
+    now = datetime.now(NOW.tzinfo) - timedelta(minutes=8)
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for key in range(11, 21):
+            session.add(RawItem(id=key, source_id=media.id, external_id=f"article-{key}",
+                title=f"Vest broj {key}", url=f"https://nova.rs/vesti/{key}/",
+                body=f"Detalji sektora {key}", published_at=now, published_at_precision="instant",
+                ingested_at=now))
+            session.flush()
+            lifecycle_state(session, key, now=now)
+        origin = SchedulerRun(task_key="editorial-primary:belgrade", task_type="editorial_primary",
+            city="belgrade", status="partial", scheduled_for=now, started_at=now, finished_at=now,
+            details={})
+        session.add(origin)
+        session.flush()
+        run_id = origin.id
+        origin.details = {
+            "run_id": run_id, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 80,
+            "window": {"since": (now-timedelta(hours=24)).isoformat(), "until": now.isoformat()},
+            "gpt_deferred_count": 0, "processed_raw_item_ids": [1],
+            "processing_errors": [{"raw_item_id": 2, "error_type": "GeminiWorkerError",
+                                   "error_phase": "http_error_429"}],
+            "batch_preselection": {"status": "ranked", "submitted_count": 12,
+                "selected_ids": [1, 2], "full_review_ids": [1, 2],
+                "deferred_ids": list(range(11, 21))},
+        }
+        session.commit()
+
+    clients = []
+    started = []
+
+    def reject(engine, key, *args, **kwargs):
+        costs = (6, 4, 1, 4, 4, 5, 5, 5, 5, 5)
+        clients[0].calls += costs[len(started)]
+        started.append(key)
+        outcome = {"status": "skipped", "reason": "ranking_rejected",
+                   "ranking": {"category": "politics"}}
+        with Session(engine) as session:
+            session.add(EditorialRun(raw_item_id=key, outcome=outcome,
+                                     evidence={}, delivery_status="pending"))
+            session.commit()
+        return {"raw_item_id": key, **outcome}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Запрещены сбор, вызовы внешних моделей и доставка")
+
+    output = tmp_path / "reserve"
+    monkeypatch.setenv("DATABASE_URL", str(database.url))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    monkeypatch.setenv("EDITORIAL_SEND_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_MODEL", "fake-model")
+    monkeypatch.setattr(server_cycle, "collect_sources", forbidden)
+    monkeypatch.setattr(server_cycle.IsolatedGeminiProvider, "generate_json", forbidden)
+    monkeypatch.setattr(server_cycle, "publish_pending", forbidden)
+    monkeypatch.setattr(OpenAIResponsesProvider, "generate_json", forbidden)
+    monkeypatch.setattr(OpenAIResponsesProvider, "check_access", lambda s: clients.append(s))
+    monkeypatch.setattr(server_cycle, "prepare_reviewed", reject)
+    monkeypatch.setattr(sys, "argv", ["server-cycle", "--queue-only", "--output", str(output),
+        "--queue-prior-calls", str(previous), "--queue-reserve", str(run_id),
+        *map(str, range(11, 21))])
+    server_cycle.main()
+    result = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
+    assert result["reserve_from_ranked"] and not result["sent_message_ids"]
+    hosted = result["hosted_gpt_fallback"]
+    assert hosted["packet_sizes"] == [5, 5]
+    assert hosted["stop_reason"] == "call_budget"
+    assert len(set(started)) == len(started) == expected
+    assert hosted["not_started_count"] == 10 - expected
+    assert hosted.get("call_limit", 24) == (35 if previous else 24)
+    assert hosted["model_calls"] == (34 if previous else 19)
+    assert previous + hosted["model_calls"] <= 48
+    with Session(database) as session:
+        for key in set(range(11, 21)) - set(started):
+            state = lifecycle_state(session, key, now=datetime.now(NOW.tzinfo))
+            assert state["attempts"] == state["fallback_attempts"] == 0
+            assert state["deadline_at"] == (now + MATERIAL_TTL).isoformat()

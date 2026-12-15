@@ -130,13 +130,33 @@ def settled_reserve(report: dict[str, Any], calls: list[Any]) -> list[int] | Non
     return [run_id, hosted["model_calls"]]
 
 
+def ranked_reserve_balance(
+    report: dict[str, Any], calls: list[Any], target: list[int],
+) -> list[int] | None:
+    """Один 429 при ранжировании, полностью завершённый резерв и второй пакет."""
+    hosted = report.get("hosted_gpt_fallback")
+    if (len(target) <= 6 or target != ranked_quota_target(report)
+            or len(report["processing_errors"]) != 1 or report.get("deferred_audit_ids")
+            or not isinstance(hosted, dict) or hosted.get("status") != "processed"
+            or not _ranked_quota_verified(report, calls, hosted)
+            or hosted["model_calls"] >= MAX_CALLS):
+        return None
+    return [target[0], hosted["model_calls"]]
+
+
 def previous_reserve_calls(state: dict[str, Any]) -> int | None:
     series = state.get("queue_series")
     last = state.get("last_cycle")
-    if (not isinstance(series, dict) or series.get("kind") != "recheck"
+    if (not isinstance(series, dict) or series.get("kind") not in ("recheck", "reserve")
             or series.get("done") != 0 or series.get("full") != state.get("last_editorial_at")
             or not isinstance(last, dict) or type(last.get("run_id")) is not int):
         return None
+    if series["kind"] == "reserve":
+        target = series.get("target")
+        if (not valid_reserve_target(target) or not isinstance(target, list)
+                or target[0] != last["run_id"] or len(target) <= 6
+                or series.get("last") != series.get("full") or last.get("queue_only")):
+            return None
     recorded = series.get("settled_reserve")
     hosted = last.get("hosted_gpt_fallback")
     if (not isinstance(recorded, list) or len(recorded) != 2

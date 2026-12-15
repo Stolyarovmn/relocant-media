@@ -1,5 +1,6 @@
 """Подхват открытого резерва в том же каноническом цикле Actions."""
 
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -56,22 +57,35 @@ def _budget_stop(
 
 
 def _confirmed_tail(report: dict[str, Any], rows: list[dict[str, Any]],
-                    remaining: list[int], calls: int) -> bool:
+                    remaining: list[int], calls: int, ranked_ids: tuple[int, ...] = ()) -> bool:
     """Расширение доступно только нетронутому второму пакету после пяти решений."""
     errors = report.get("processing_errors")
-    tail = report.get("error_media_tail_ids")
-    if (report.get("queue_first") is not True or report.get("queue_only") is not True
-            or report.get("extension_stop") != "errors" or len(rows) != 5
-            or not isinstance(errors, list) or len(errors) != 5
-            or not isinstance(tail, list) or not 1 <= len(tail) <= 5
-            or not all(isinstance(e, dict) and e.get("scope") == "gemini_5xx" for e in errors)):
+    if report.get("queue_only") is not True or len(rows) != 5 or not 1 <= len(remaining) <= 5:
         return False
-    failed = [e.get("raw_item_id") for e in errors]
     done = [row.get("raw_item_id") for row in rows]
-    if (not all(type(i) is int and i > 0 for i in failed + done + tail + remaining)
-            or len(set(failed + tail)) != 5 + len(tail) or set(failed) != set(done)
-            or not remaining or sorted(tail) != sorted(remaining)):
+    actual = [*done, *remaining]
+    if (not all(type(i) is int and i > 0 for i in actual)
+            or len(set(actual)) != len(actual)):
         return False
+    if ranked_ids:
+        # После 429 весь проход посвящён нетронутым темам исходного сравнения.
+        # Закрываем перенос, даже если при повторной проверке отпала одна тема.
+        offered = report.get("lifecycle_fallback_ids")
+        if (report.get("queue_first") or report.get("extension_stop") or errors != []
+                or report.get("processed_raw_item_ids") != [] or not isinstance(offered, list)
+                or not all(type(i) is int for i in (*ranked_ids, *offered))
+                or Counter(ranked_ids) != Counter(actual) or Counter(offered) != Counter(actual)):
+            return False
+    else:
+        tail = report.get("error_media_tail_ids")
+        if (report.get("queue_first") is not True or report.get("extension_stop") != "errors"
+                or not isinstance(errors, list) or len(errors) != 5 or not isinstance(tail, list)
+                or not all(isinstance(e, dict) and e.get("scope") == "gemini_5xx" for e in errors)):
+            return False
+        failed = [e.get("raw_item_id") for e in errors]
+        if (not all(type(i) is int for i in failed + tail)
+                or Counter(failed) != Counter(done) or Counter(tail) != Counter(remaining)):
+            return False
     offset = 0
     for row in rows:
         size = row.get("call_count")
@@ -96,6 +110,7 @@ def run_hosted_fallback(
     selection: HostedSelection | None = None,
     model_calls: Callable[[], int] | None = None,
     share_calls: Callable[[int], None] | None = None,
+    ranked_ids: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     """Использовать существующий лимит GPT и журнал, затем общую очередь доставки."""
     selection = selection or HostedSelection()
@@ -135,7 +150,7 @@ def run_hosted_fallback(
                 cycle = session.get(SchedulerRun, cycle_id)
                 remaining = [row["raw_item_id"] for row in candidates[index:]]
                 if (cycle and cycle.status == "partial" and _confirmed_tail(
-                        cycle.details, materials, remaining, model_calls())):
+                        cycle.details, materials, remaining, model_calls(), ranked_ids)):
                     share_calls(len(remaining))
         now = clock()
         if not can_start():
