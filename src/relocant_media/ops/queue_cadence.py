@@ -10,6 +10,7 @@ from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
 LARGE_QUEUE = 10
 MAX_EXTRA_PASSES = 3
 SERIES_WINDOW = timedelta(minutes=22)
+URGENT_RECOVERY_WINDOW = timedelta(minutes=25)
 PASS_DELAY = timedelta(minutes=4)
 
 
@@ -40,10 +41,12 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
         return False
     done = series.get("done")
     kind = series.get("kind")
+    urgent = kind == "urgent_after_recheck"
     if (type(done) is not int or not 0 <= done < MAX_EXTRA_PASSES
-            or kind not in ("backlog", "recheck", "reserve", "after_recheck")
+            or kind not in ("backlog", "recheck", "reserve", "after_recheck",
+                            "urgent_after_recheck")
             or (kind in ("recheck", "reserve") and done)
-            or (kind == "after_recheck" and done != 1)
+            or ((urgent or kind == "after_recheck") and done != 1)
             or (kind == "reserve" and not valid_reserve_target(series.get("target")))):
         return False
     try:
@@ -51,8 +54,10 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
     except (KeyError, ValueError, TypeError):
         return False
     delay = timedelta(minutes=10) if kind == "recheck" else PASS_DELAY
+    window = URGENT_RECOVERY_WINDOW if urgent else SERIES_WINDOW
     return (last.tzinfo is not None and full <= last < intake <= now
-            and now - last >= delay and now - full < SERIES_WINDOW)
+            and (not urgent or timedelta(minutes=10) <= last - full < SERIES_WINDOW - PASS_DELAY)
+            and now - last >= delay and now - full < window)
 
 
 def isolated_format(report: dict[str, Any]) -> bool:
@@ -691,6 +696,21 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                             and _closed_after_last_attempt(error, row, tasks)))
                         for row in materials)
                     for error in errors))
+
+
+def confirmed_owner_handoff(report: dict[str, Any], calls: list[Any], key: int) -> bool:
+    """Одна тема из проверочного прохода осталась на подготовке к согласованию."""
+    hosted = report.get("hosted_gpt_fallback")
+    if (report.get("queue_only") is not True or report.get("queue_first") is not True
+            or report.get("scope_limited") is not True or not isinstance(hosted, dict)):
+        return False
+    rows = hosted.get("materials")
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("raw_item_id") != key or rows[0].get("lifecycle_state") != "waiting"):
+        return False
+    tasks = _reserve_tasks(hosted, calls)
+    return (_complete_reserve(hosted, tasks) and _assigned_decision(rows[0], tasks)
+            and tasks[key] == ["rank", "claims", "verify", "draft"])
 
 
 def completed_recheck(report: dict[str, Any], calls: list[Any], reason: str) -> bool:

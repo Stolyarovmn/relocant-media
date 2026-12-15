@@ -1768,6 +1768,85 @@ def test_one_mixed_pass_after_productive_recheck(tmp_path, isolated):
         assert not schedule(state(), report, calls)[0]
 
 
+def _owner_handoff_after_recheck():
+    # №22900. После одного 5xx та же модель продолжила оценку других новостей.
+    report, calls = _recovered_http_report()
+    report.update(queue_only=True, queue_first=True, scope_limited=True,
+                  processed_raw_item_ids=list(range(8, 17)), first_attempts={"started": 10},
+                  remaining_eligible_count=148, remaining_media_30m_count=6,
+                  batch_preselection={"status": "ranked", "submitted_count": 10})
+    hosted = report["hosted_gpt_fallback"]
+    hosted.update(packet_sizes=[1], model_calls=4)
+    hosted["materials"][0].update(call_offset=0, call_count=4, lifecycle_state="waiting",
+                                 lifecycle_reason="waiting_for_owner_review_preparation")
+    failed, success, reserve = calls
+    trace = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"},
+             failed, *[dict(success) for _ in range(10)]]
+    trace.extend({**reserve, "task": task} for task in ("rank", "claims", "verify", "draft"))
+    return report, trace
+
+
+def test_urgent_first_attempts_after_owner_handoff(context, tmp_path, monkeypatch):
+    store, _ = context
+    full = datetime.now(UTC) - timedelta(minutes=24)
+    finish = full + timedelta(minutes=13, seconds=25)
+    report, calls = _owner_handoff_after_recheck()
+    state = {"last_editorial_at": full.isoformat(), "finished_at": finish.isoformat(),
+             "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._schedule_queue(state, tmp_path, queue_only=True, calls=calls, quota=None) == (
+        True, "urgent_after_recovery")
+    series = state["queue_series"]
+    assert series["kind"] == "urgent_after_recheck" and series["done"] == 1
+    due = runtime.queue_cadence.series_due
+    intake = full + timedelta(minutes=19)
+    assert not due(series, full, finish, full + timedelta(minutes=24))
+    assert not due(series, full, finish + timedelta(minutes=1), finish + timedelta(minutes=3))
+    assert due(series, full, intake, full + timedelta(minutes=24, seconds=59))
+    assert not due(series, full, intake, full + timedelta(minutes=25))
+    for change in ({"done": 0}, {"done": 2}, {"last": full.isoformat()},
+                   {"last": (full + timedelta(minutes=18)).isoformat()}):
+        assert not due({**series, **change}, full, intake, full + timedelta(minutes=24))
+    store.state.update(**state, queue_pass_pending=True, last_intake_ok_at=intake.isoformat())
+    commands = _queue_worker(monkeypatch, _busy_report(), [
+        {"provider": "gemini", "status": "completed", "task": "rank"}])
+    assert execute(context, tmp_path / "extra", monkeypatch, mode="auto") == 0
+    cmd = commands[-1]
+    assert cmd[cmd.index("--queue-only"):] == ["--queue-only", "--queue-first"]
+    assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+    assert store.state["last_editorial_at"] == full.isoformat()
+
+
+def test_recheck_owner_handoff_needs_one_complete_decision(tmp_path):
+    full = datetime.now(UTC)
+    report, calls = _owner_handoff_after_recheck()
+
+    def check(body, trace, quota=None):
+        state = {"last_editorial_at": full.isoformat(),
+                 "finished_at": (full + timedelta(minutes=14)).isoformat(),
+                 "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+        (tmp_path / "server-report.json").write_text(json.dumps(body))
+        return runtime._schedule_queue(state, tmp_path, queue_only=True, calls=trace, quota=quota)
+
+    for count in (4, True, 149, None):
+        assert check({**report, "remaining_media_30m_count": count}, calls) == (
+            True, "queue_after_recovery")
+    assert not check(report, calls, {"reports": []})[0]
+    assert not check(report, calls[:-1])[0]
+    assert not check(report, [*calls[:-1], {**calls[-1], "task": "verify"}])[0]
+    assert not check(report, [*calls[:3], calls[1], *calls[3:]])[0]
+    assert not check(report, [*calls[:2], *calls[-4:]])[0]
+    assert not runtime._queue_eligibility(report, calls=calls, series=True)[0]
+    hosted = report["hosted_gpt_fallback"]
+    for change in ({"packet_sizes": [2]}, {"omitted": {"8": "not_pending"}},
+                   {"model_calls": 3}, {"stop_reason": "call_budget"}):
+        assert not check({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)[0]
+    for change in ({"raw_item_id": 8}, {"call_count": 1}, {"call_offset": 1},
+                   {"reason": "unverified"}, {"lifecycle_state": "processing"}):
+        bad = {**hosted, "materials": [{**hosted["materials"][0], **change}]}
+        assert not check({**report, "hosted_gpt_fallback": bad}, calls)[0]
+
+
 def test_recheck_shares_only_confirmed_reserve_for_same_full_pass(tmp_path):
     report = _busy_report(109)
     errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
