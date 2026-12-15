@@ -203,6 +203,7 @@ class EventCandidate:
     _canonical_cache: str | None = field(default=None, init=False, repr=False, compare=False)
     _content_cache: str | None = field(default=None, init=False, repr=False, compare=False)
     _revision_url_cache: bool | None = field(default=None, init=False, repr=False, compare=False)
+    _transport_possible: bool | None = field(default=None, init=False, repr=False, compare=False)
     _title_tokens_cache: frozenset[str] | None = field(
         default=None,
         init=False,
@@ -251,6 +252,23 @@ class EventCandidate:
         assert self._revision_url_cache is not None
         return self._revision_url_cache
 
+    @property
+    def _can_be_transport_reprint(self) -> bool:
+        # Необходимые условия трёх правил для одного источника. Точные повторы
+        # по адресу и содержанию проверяются отдельно, без этого ограничения.
+        if self._transport_possible is None:
+            short = len(self.body) <= _SAME_SOURCE_MAX_BODY_CHARS
+            possible = (
+                (short and self.source_id == "city_beograd_news"
+                 and "osim stajališta" in self.body.casefold())
+                or (short and len(transport_routes(self.body)) >= 2)
+                # В этом правиле длина ограничивается только после нормализации.
+                or len(_transport_routes(self.body)) >= 2
+            )
+            object.__setattr__(self, "_transport_possible", possible)
+        assert self._transport_possible is not None
+        return self._transport_possible
+
     def _facts(self, *, include_title: bool) -> _EventFacts:
         cache_name = "_document_facts_cache" if include_title else "_body_facts_cache"
         cached = self._document_facts_cache if include_title else self._body_facts_cache
@@ -291,6 +309,8 @@ def _same_source_transport_reprint(
     if abs(left.published_at - right.published_at) > event_window:
         return False
 
+    if not left._can_be_transport_reprint or not right._can_be_transport_reprint:
+        return False
     left_host = urlsplit(left.resolved_canonical_url).hostname
     right_host = urlsplit(right.resolved_canonical_url).hostname
     if left_host is None or left_host != right_host:
@@ -575,11 +595,13 @@ def cluster_events(candidates: list[EventCandidate]) -> list[list[EventCandidate
             lower = candidate.published_at - DEFAULT_EVENT_WINDOW
             while active and active[0][0] < lower:
                 _, expired, expired_cluster = active.popleft()
-                _update_active_cluster(by_source, expired.source_id, expired_cluster, -1)
+                if expired._can_be_transport_reprint:
+                    _update_active_cluster(by_source, expired.source_id, expired_cluster, -1)
                 for token in expired._title_tokens:
                     _update_active_cluster(by_title_token, token, expired_cluster, -1)
             # Same-source transport reprints can have different titles.
-            possible.update(by_source.get(candidate.source_id, ()))
+            if candidate._can_be_transport_reprint:
+                possible.update(by_source.get(candidate.source_id, ()))
             tokens = candidate._title_tokens
             if tokens:
                 # Jaccard similarity cannot exceed intersection size / left title size.
@@ -605,7 +627,8 @@ def cluster_events(candidates: list[EventCandidate]) -> list[list[EventCandidate
         by_content[fingerprint].add(cluster_index)
         if candidate.published_at is not None:
             active.append((candidate.published_at, candidate, cluster_index))
-            _update_active_cluster(by_source, candidate.source_id, cluster_index, 1)
+            if candidate._can_be_transport_reprint:
+                _update_active_cluster(by_source, candidate.source_id, cluster_index, 1)
             for token in candidate._title_tokens:
                 _update_active_cluster(by_title_token, token, cluster_index, 1)
     return clusters
