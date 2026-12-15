@@ -1768,6 +1768,53 @@ def test_one_mixed_pass_after_productive_recheck(tmp_path, isolated):
         assert not schedule(state(), report, calls)[0]
 
 
+def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
+    # №22682. Пять сбоев, из них один повтор. Одиннадцать успешных вызовов GPT.
+    report = _busy_report(94)
+    before = {"attempts": 2, "fallback_attempts": 0, "state": "waiting_fallback",
+              "reason": "primary_attempt_budget_exhausted"}
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx"} for i in (2, 3, 4, 1, 5)]
+    errors[3]["lifecycle_at_error"] = before
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "status": "failed", "error_phase": "http_error_5xx",
+                  "task": task} for task in ("claims", "rank", "rank", "rank", "rank"))
+    rows = [{"raw_item_id": 1, "status": "human_review", "reason": "selection_ungrounded_evidence",
+             "lifecycle_state": "blocked", "lifecycle_reason": "attempt_budget_exhausted",
+             "call_offset": 0, "call_count": 2}]
+    rows.extend({"raw_item_id": key, "status": "skipped", "reason": "ranking_rejected",
+                 "lifecycle_state": "blocked", "lifecycle_reason": "fallback_editorial_rejection",
+                 "call_offset": key, "call_count": 1} for key in (2, 3, 4))
+    rows.append({"raw_item_id": 5, "status": "human_review",
+                 "reason": "policy_requires_human_review", "lifecycle_state": "waiting",
+                 "lifecycle_reason": "waiting_for_owner_review_preparation",
+                 "call_offset": 5, "call_count": 6})
+    calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in
+                 [*(["rank"] * 6), "claims", "claims", "verify", "draft", "draft"])
+    report.update(processing_errors=errors, processed_raw_item_ids=[6, 7],
+                  first_attempts={"started": 5}, extension_stop="errors",
+                  batch_preselection={"status": "ranked", "submitted_count": 26},
+                  hosted_gpt_fallback={"status": "processed", "model_calls": 11,
+                                       "packet_sizes": [5], "materials": rows})
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert ready["queue_series"]["kind"] == "recheck"
+    gate = runtime.queue_cadence.can_recheck
+    assert not gate(report, calls[:-1], None)
+    for target, key, wrong in (
+        (before, "state", "waiting"), (before, "attempts", 1), (before, "fallback_attempts", 1),
+        (rows[0], "lifecycle_state", "waiting"), (rows[0], "status", "failed"),
+        (rows[0], "reason", "unknown"), (rows[0], "raw_item_id", 9),
+        (rows[0], "call_offset", 1), (calls[6], "task", "verify"), (calls[6], "status", "failed"),
+    ):
+        original = target[key]
+        target[key] = wrong
+        assert not gate(report, calls, None)
+        target[key] = original
+
+
 @pytest.mark.parametrize("failed_order", [True, False])
 def test_recheck_for_other_topics_after_call_budget(tmp_path, failed_order):
     # №22580 и №22600. По пять первичных ошибок и 19 либо 21 успешный вызов GPT.
