@@ -475,6 +475,76 @@ def test_rank_quota_with_completed_reserve_and_pending_fresh_topics():
     assert not reserve_target(report, calls)
 
 
+def test_rank_quota_keeps_venue_and_audit_on_hold_while_reviewing_other_media(tmp_path):
+    # №22921. Три ошибки ранжирования, отдельный отказ перепроверки и 429.
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    calls = []
+    for task in ("batch_preselect", "-rank", "-rank", "rank", "-audit_rejection",
+                 "audit_rejection", "rank", "rank", "rank", "-rank", "rank", "rank", "-rank"):
+        calls.append({"provider": "gemini", "task": task.lstrip("-"), "status": "completed"})
+        if task.startswith("-"):
+            calls[-1].update(status="failed", error_phase="http_error_5xx")
+    calls[-1]["error_phase"] = "http_error_429"
+    primary_count = len(calls)
+    rows = []
+    for key, extra in enumerate((
+        ["claims", "verify", "draft", "draft"], ["claims", "verify", "draft"],
+        ["rank"], ["claims", "verify", "draft", "independent_facts", "independent_utility",
+                   "repair_draft", "independent_facts", "independent_facts", "independent_utility"],
+    ), 1):
+        rows.append({"raw_item_id": key, "call_count": len(extra) + 1,
+                     "call_offset": len(calls) - primary_count,
+                     "status": "human_review", "reason": "policy_requires_human_review",
+                     "lifecycle_state": "waiting",
+                     "lifecycle_reason": "waiting_for_owner_review_preparation"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in ["rank", *extra])
+    rows[2].update(status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+                   lifecycle_reason="separate_publication_approval_required")
+    rows[3].update(reason="event_place_requires_verification",
+                   lifecycle_reason="event_place_requires_verification")
+    hosted = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "materials": rows, "model_calls": 21, "packet_sizes": [5, 1],
+              "not_started_count": 2, "omitted": {"5": "reserve_stopped", "10": "reserve_stopped"}}
+    report = {"run_id": 300, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 157,
+              "gpt_deferred_count": 0, "processed_raw_item_ids": list(range(5, 10)),
+              "quota_fallback_ids": [10], "quota_deferred_count": 1, "quota_fallback_count": 1,
+              "lifecycle_fallback_ids": [5], "deferred_audit_ids": [5],
+              "processing_errors": [
+                  {"raw_item_id": key, "error_type": "GeminiWorkerError",
+                   "error_phase": "http_error_429" if key == 4 else "http_error_5xx"}
+                  for key in range(1, 5)],
+              "batch_preselection": {"status": "ranked", "submitted_count": 27,
+                  "selected_ids": [1, 2, 3, 4, 7, 8], "media_extension_ids": [9, 10],
+                  "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 30))},
+              "hosted_gpt_fallback": hosted}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": NOW.isoformat()}
+    assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    assert ready["queue_series"]["target"] == [300, *range(11, 21)]
+    assert rows[3]["lifecycle_state"] == "waiting"
+    for change in ({"deferred_audit_ids": []}, {"deferred_audit_ids": [6]},
+                   {"deferred_audit_ids": [5, 5]}, {"lifecycle_fallback_ids": [6]},
+                   {"processed_raw_item_ids": [6, 7, 8, 9]}):
+        assert not reserve_target({**report, **change}, calls)
+    for change in ({"stop_reason": "time_budget"}, {"not_started_count": 1},
+                   {"omitted": {"6": "reserve_stopped", "10": "reserve_stopped"}}):
+        assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    for index, change in ((4, {"error_phase": "http_error_429"}), (4, {"task": "rank"}),
+                          (1, {"error_phase": "other"}), (-1, {"status": "failed"}),
+                          (-1, {"task": "independent_facts"}), (-1, {"task": "repair_draft"}),
+                          (-3, {"task": "claims"})):
+        modified = calls.copy()
+        modified[index] = {**modified[index], **change}
+        assert not reserve_target(report, modified)
+    assert not reserve_target(report, calls[:4] + calls[5:])
+    rows[3]["lifecycle_reason"] = "processing_error"
+    assert not reserve_target(report, calls)
+
+
 def _rank_quota_calls(report):
     calls = [{"provider": "gemini", "task": task, "status": "completed"}
              for task in ("batch_preselect", "rank")]
