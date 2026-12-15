@@ -1765,6 +1765,51 @@ def test_separate_reserve_once_after_intake(context, tmp_path, monkeypatch, caps
     assert '"reserve_only_count": 6' in capsys.readouterr().out
 
 
+def test_stop_after_first_rank_requires_decision_on_failed_material(tmp_path):
+    # №22499. Оценка первой темы после успешного сравнения, пять других решений.
+    report, _ = _reserve_stop()
+    error = {"raw_item_id": 1, "error_type": "GeminiWorkerError",
+             "error_phase": "http_error_429", "lifecycle_at_error": {
+                 "attempts": 1, "fallback_attempts": 0, "audit_attempts": 0,
+                 "state": "waiting", "reason": "processing_error"}}
+    report.update(processing_errors=[error], quota_fallback_ids=list(range(2, 11)),
+                  quota_deferred_count=9, quota_fallback_count=9, first_attempts={"started": 1},
+                  batch_preselection={"status": "ranked", "submitted_count": 14})
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"},
+             {"provider": "gemini", "task": "rank", "status": "failed",
+              "error_phase": "http_error_429"}]
+    rows = []
+    for i, size in enumerate((4, 4, 1, 5, 4, 1), 1):
+        row = {"raw_item_id": i, "call_count": size, "call_offset": len(calls) - 2,
+               "status": "human_review", "reason": "policy_requires_human_review",
+               "lifecycle_state": "waiting",
+               "lifecycle_reason": "waiting_for_owner_review_preparation"}
+        if i == 1:
+            row.update(lifecycle_state="blocked",
+                       lifecycle_reason="separate_publication_approval_required")
+        if size == 1:
+            row.update(status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+                       lifecycle_reason="fallback_editorial_rejection")
+        rows.append(row)
+        tasks = ["rank"] if size == 1 else ["rank", *(["claims"] * (size - 3)), "verify", "draft"]
+        calls.extend({"provider": "openai", "task": t, "status": "completed"} for t in tasks)
+    report["hosted_gpt_fallback"].update(materials=rows, not_started_count=4,
+        omitted={str(i): "reserve_stopped" for i in range(7, 11)})
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota={"retry_seconds": 55}) == (True, "reserve_call_budget")
+    assert ready["queue_series"]["target"] == [213, 7, 8, 9, 10]
+    target = runtime.queue_cadence.reserve_target
+    for change in ({"raw_item_id": 11}, {"raw_item_id": 2}, {"error_phase": "http_error_5xx"},
+                   {"lifecycle_at_error": {**error["lifecycle_at_error"], "attempts": 2}}):
+        assert target({**report, "processing_errors": [{**error, **change}]}, calls) is None
+    assert target(report, [calls[0], {**calls[1], "task": "claims"}, *calls[2:]]) is None
+    assert target(report, [calls[0], *calls]) is None
+    rows[0]["status"] = "waiting"
+    assert target(report, calls) is None
+
+
 def test_reserve_requires_complete_call_and_outcome_evidence():
     report, calls = _reserve_stop()
     target = runtime.queue_cadence.reserve_target
