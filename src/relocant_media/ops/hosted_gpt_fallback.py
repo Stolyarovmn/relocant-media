@@ -23,6 +23,7 @@ from relocant_media.ops.gpt_fallback_worker import (
     _owns_fallback_lease,
 )
 from relocant_media.ops.material_errors import material_failure
+from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.gpt_fallback import (
     FallbackValidationError,
     HostedSelection,
@@ -54,6 +55,38 @@ def _budget_stop(
             **({"first_respond_by": min(deadlines).isoformat()} if deadlines else {})}
 
 
+def _confirmed_tail(report: dict[str, Any], rows: list[dict[str, Any]],
+                    remaining: list[int], calls: int) -> bool:
+    """Расширение доступно только нетронутому второму пакету после пяти решений."""
+    errors = report.get("processing_errors")
+    tail = report.get("error_media_tail_ids")
+    if (report.get("queue_first") is not True or report.get("queue_only") is not True
+            or report.get("extension_stop") != "errors" or len(rows) != 5
+            or not isinstance(errors, list) or len(errors) != 5
+            or not isinstance(tail, list) or not 1 <= len(tail) <= 5
+            or not all(isinstance(e, dict) and e.get("scope") == "gemini_5xx" for e in errors)):
+        return False
+    failed = [e.get("raw_item_id") for e in errors]
+    done = [row.get("raw_item_id") for row in rows]
+    if (not all(type(i) is int and i > 0 for i in failed + done + tail + remaining)
+            or len(set(failed + tail)) != 5 + len(tail) or set(failed) != set(done)
+            or not remaining or sorted(tail) != sorted(remaining)):
+        return False
+    offset = 0
+    for row in rows:
+        size = row.get("call_count")
+        decision, state = row.get("status"), row.get("lifecycle_state")
+        closed = decision in ("skipped", "human_review", "blocked") and state == "blocked"
+        review = (decision == "human_review" and state == "waiting"
+                  and row.get("lifecycle_reason") == "waiting_for_owner_review_preparation")
+        if (not (closed or review or decision == state == "ready")
+                or type(row.get("call_offset")) is not int or row["call_offset"] != offset
+                or type(size) is not int or size < 1):
+            return False
+        offset += size
+    return offset == calls
+
+
 def run_hosted_fallback(
     engine: Engine, cycle_id: int, *,
     prepare: Callable[[int], dict[str, Any]], check_access: Callable[[], None],
@@ -62,6 +95,7 @@ def run_hosted_fallback(
     current_only: bool = False,
     selection: HostedSelection | None = None,
     model_calls: Callable[[], int] | None = None,
+    share_calls: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
     """Использовать существующий лимит GPT и журнал, затем общую очередь доставки."""
     selection = selection or HostedSelection()
@@ -95,6 +129,14 @@ def run_hosted_fallback(
 
     materials: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates):
+        if (index == 5 and share_calls and model_calls and current_only
+                and selection.resume_ids is None and skip_raw_id is None):
+            with Session(engine) as session:
+                cycle = session.get(SchedulerRun, cycle_id)
+                remaining = [row["raw_item_id"] for row in candidates[index:]]
+                if (cycle and cycle.status == "partial" and _confirmed_tail(
+                        cycle.details, materials, remaining, model_calls())):
+                    share_calls(len(remaining))
         now = clock()
         if not can_start():
             return _budget_stop(materials, candidates[index:])

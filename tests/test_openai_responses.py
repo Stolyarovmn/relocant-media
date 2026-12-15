@@ -10,6 +10,31 @@ from relocant_media.ai.openai_responses import MODEL, OpenAIReserveError, OpenAI
 from relocant_media.ai.package import PackageDraft
 
 
+@pytest.mark.parametrize("used,remaining,limit", [
+    (7, 3, 41), (7, 1, 30), (23, 3, 25), (24, 3, 24), (True, 3, 24),
+    (0, 3, 24), (-1, 5, 24), (7, 6, 24), (1, 5, 47),
+])
+def test_share_only_unused_calls_without_restarting_clock(monkeypatch, used, remaining, limit):
+    now = 0
+    monkeypatch.setattr(openai_responses, "time", SimpleNamespace(monotonic=lambda: now))
+    transport = httpx.MockTransport(lambda _: pytest.fail("Лишний запрос"))
+    with httpx.Client(transport=transport) as client:
+        reserve = OpenAIResponsesProvider(client, "test-key")
+        reserve.calls = 20
+        now = 240
+        reserve.share_unused_calls(used, remaining)
+        reserve.share_unused_calls(used, remaining)
+        assert reserve.call_limit == limit
+        assert reserve.can_start() == (limit >= 26)
+        assert reserve.calls == 20
+        reserve.calls = limit - 6
+        now = 380
+        assert not reserve.can_start() and reserve.stop_reason == "time_budget"
+        reserve.calls = limit
+        with pytest.raises(openai_responses.OpenAICycleBudgetExceeded, match="call_budget"):
+            reserve.generate_json(task="rank", system_instruction="", prompt="", response_schema={})
+
+
 def test_gpt_reserve_uses_fixed_api_endpoint_and_does_not_store_requests():
     def handle(request):
         assert request.url.host == "api.openai.com"

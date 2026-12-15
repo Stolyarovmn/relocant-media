@@ -128,6 +128,27 @@ def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
     assert all(sweep.first_attempt_deadlines[i] == deadlines[i] for i in offered)
 
 
+def test_reserve_requires_complete_first_packet_and_exact_unstarted_tail():
+    # №22723. После пяти проверенных ответов осталось три карточки без попытки.
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx"} for i in range(1, 6)]
+    report = {"queue_only": True, "queue_first": True, "extension_stop": "errors",
+              "error_media_tail_ids": [8, 9, 10], "processing_errors": errors}
+    rows = [{"raw_item_id": i, "status": "human_review", "lifecycle_state": "waiting",
+             "lifecycle_reason": "waiting_for_owner_review_preparation",
+             "call_count": 4, "call_offset": 4 * (i - 1)} for i in range(1, 6)]
+    check = hosted_gpt_fallback._confirmed_tail
+    assert check(report, rows, [8, 9, 10], 20)
+    for remaining in ([], [8, 9], [8, 9, 5], [8, 8, 10], [8, 9, 11]):
+        assert not check(report, rows, remaining, 20)
+    for change in ({"queue_first": False}, {"queue_only": False}, {"extension_stop": "quota"},
+                   {"error_media_tail_ids": [8, 9]}, {"processing_errors": errors[:4]}):
+        assert not check({**report, **change}, rows, [8, 9, 10], 20)
+    for change in ({"call_offset": 6}, {"status": "failed"}, {"lifecycle_state": "processing"},
+                   {"raw_item_id": 4}, {"call_count": 0}):
+        assert not check(report, [{**rows[0], **change}, *rows[1:]], [8, 9, 10], 20)
+    assert not check(report, rows, [8, 9, 10], 21)
+
+
 def test_large_queue_fills_only_free_slots_with_older_media():
     source = {"ownership": "media", "type": "news_media",
               "auto_publish": True, "high_risk": False}

@@ -1850,8 +1850,9 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
 def _process_hosted_gpt(
     engine: Engine, cycle_id: int, output: Path, key: str, *, skip_raw_id: int | None = None,
     current_only: bool = False, resume_ids: frozenset[int] | None = None,
+    prior_calls: int = 0,
 ) -> dict[str, Any]:
-    from relocant_media.ai.openai_responses import MODEL, OpenAIResponsesProvider
+    from relocant_media.ai.openai_responses import MAX_CALLS, MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
     from relocant_media.services.gpt_fallback import HostedSelection
 
@@ -1868,7 +1869,11 @@ def _process_hosted_gpt(
             check_access=reserve.check_access, can_start=reserve.can_start,
             skip_raw_id=skip_raw_id, current_only=current_only,
             selection=selection, model_calls=lambda: reserve.calls,
+            share_calls=(lambda size: reserve.share_unused_calls(prior_calls, size))
+            if prior_calls else None,
         )
+        if prior_calls and reserve.call_limit > MAX_CALLS:
+            result["call_limit"] = reserve.call_limit
         if selection.sizes:
             result["packet_sizes"] = selection.sizes
         omitted = {str(key): reason for key, reason in selection.decisions.items()
@@ -2215,6 +2220,7 @@ def main() -> None:
     scope_args.add_argument("--queue-only", action="store_true")
     parser.add_argument("--queue-first", action="store_true")
     parser.add_argument("--queue-check", action="store_true")
+    parser.add_argument("--queue-prior-calls", type=int, default=0)
     parser.add_argument("--queue-reserve", type=int, nargs="+")
     args = parser.parse_args()
     resume = args.queue_reserve
@@ -2410,6 +2416,7 @@ def main() -> None:
                         args.output, hosted_key,
                         skip_raw_id=result.get("queue_isolated_raw_item_id"),
                         current_only=args.queue_first or bool(resume),
+                        prior_calls=args.queue_prior_calls if args.queue_check else 0,
                         resume_ids=frozenset(resume_origin[1:]) if resume_origin else None,
                     )
                 except Exception as error:

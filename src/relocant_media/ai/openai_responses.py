@@ -46,6 +46,7 @@ class OpenAIResponsesProvider:
         self._headers = {"Authorization": f"Bearer {key}"}
         self._deadline = time.monotonic() + MAX_SECONDS
         self.calls = 0
+        self.call_limit = MAX_CALLS
         self.unavailable = False
         self.stop_reason: str | None = None
 
@@ -86,11 +87,19 @@ class OpenAIResponsesProvider:
         """Проверить авторизацию до получения попытки материала."""
         self._request("GET", "models/" + MODEL)
 
+    def share_unused_calls(self, previous: int, remaining: int) -> None:
+        """Только для остатка дополнительного прохода. Таймер не перезапускается."""
+        if (type(previous) is int and 0 < previous < MAX_CALLS
+                and type(remaining) is int and 1 <= remaining <= 5
+                and self.call_limit == MAX_CALLS and 5 <= self.calls <= MAX_CALLS
+                and not self.unavailable and self.stop_reason is None):
+            self.call_limit += min(MAX_CALLS - previous, MIN_CALLS_TO_START * remaining)
+
     def can_start(self) -> bool:
         """Запомнить причину отказа в момент проверки, до следующего обращения к часам."""
         if self.unavailable:
             self.stop_reason = "provider_unavailable"
-        elif self.calls + MIN_CALLS_TO_START > MAX_CALLS:
+        elif self.calls + MIN_CALLS_TO_START > self.call_limit:
             self.stop_reason = "call_budget"
         elif time.monotonic() + 40 >= self._deadline:
             self.stop_reason = "time_budget"
@@ -102,7 +111,7 @@ class OpenAIResponsesProvider:
                       response_schema: dict[str, Any]) -> str:
         if self.unavailable:
             raise OpenAIReserveError("Срок или доступность резерва исчерпаны")
-        if self.calls >= MAX_CALLS:
+        if self.calls >= self.call_limit:
             self.stop_reason = "call_budget"
             raise OpenAICycleBudgetExceeded(self.stop_reason)
         if task == "rank":

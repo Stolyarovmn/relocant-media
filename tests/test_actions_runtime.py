@@ -1768,6 +1768,44 @@ def test_one_mixed_pass_after_productive_recheck(tmp_path, isolated):
         assert not schedule(state(), report, calls)[0]
 
 
+def test_recheck_shares_only_confirmed_reserve_for_same_full_pass(tmp_path):
+    report = _busy_report(109)
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx"} for i in [6, 7]]
+    rows = [{"raw_item_id": 6, "status": "human_review", "reason": "policy_requires_human_review",
+             "lifecycle_state": "waiting",
+             "lifecycle_reason": "waiting_for_owner_review_preparation",
+             "call_offset": 0, "call_count": 6},
+            {"raw_item_id": 7, "status": "skipped", "reason": "ranking_rejected",
+             "lifecycle_state": "blocked", "lifecycle_reason": "fallback_editorial_rejection",
+             "call_offset": 6, "call_count": 1}]
+    hosted = {"status": "processed", "model_calls": 7, "materials": rows}
+    report.update(processing_errors=errors, hosted_gpt_fallback=hosted,
+                  batch_preselection={"status": "ranked", "submitted_count": 28})
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "status": "failed", "error_phase": "http_error_5xx",
+                  "task": "rank"} for _ in errors)
+    calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in
+                 ("rank", "claims", "claims", "verify", "draft", "draft", "rank"))
+    last = {"run_id": 213, "hosted_gpt_fallback": {"status": "processed", "model_calls": 7}}
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat(), "last_cycle": last}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    previous = runtime.queue_cadence.previous_reserve_calls
+    assert previous(ready) == 7
+    series = ready["queue_series"]
+    for change in ({"done": 1}, {"full": "other"}, {"kind": "backlog"},
+                   {"settled_reserve": [212, 7]}, {"settled_reserve": [213, 6]},
+                   {"settled_reserve": [213, True]}, {"settled_reserve": [213, 0]}):
+        assert previous({**ready, "queue_series": {**series, **change}}) is None
+    settled = runtime.queue_cadence.settled_reserve
+    assert not settled(report, calls[:-1])
+    assert not settled({**report, "queue_only": True}, calls)
+    rows[1]["call_offset"] = 5
+    assert not settled(report, calls)
+
+
 def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
     # №22682. Пять сбоев, из них один повтор. Одиннадцать успешных вызовов GPT.
     report = _busy_report(94)

@@ -873,7 +873,7 @@ def _report_hosted_gpt(run_dir: Path) -> None:
                 entry[field] = token
         rows.append(entry)
     counts = {status: sum(row["status"] == status for row in rows) for status in statuses}
-    summary = {"status": result["status"], **_counters(result, ("model_calls",)),
+    summary = {"status": result["status"], **_counters(result, ("model_calls", "call_limit")),
                "decisions": {status: count for status, count in counts.items() if count},
                "materials": rows}
     sizes = result.get("packet_sizes")
@@ -1315,6 +1315,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     ready["queue_series"] = {"kind": kind, "full": full, "done": done,
                              "last": ready["finished_at"] if queue_only else full,
                              "isolated": used or isolated}
+    if kind == "recheck" and not quota:
+        if settled := queue_cadence.settled_reserve(report, calls):
+            ready["queue_series"]["settled_reserve"] = settled
     if isolated:
         if reason == "isolated_format_error":
             return True, "queue_pressure_after_format_error"
@@ -1639,6 +1642,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                 command.append("--queue-first")
             if queue_check:
                 command.append("--queue-check")
+                if prior_calls := queue_cadence.previous_reserve_calls(state):
+                    command.extend(["--queue-prior-calls", str(prior_calls)])
             if reserve_target:
                 command.extend(["--queue-reserve", *map(str, reserve_target)])
         if mode == "discovery":
