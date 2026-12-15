@@ -108,6 +108,41 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
     return result if offset == count and len(result) <= MAX_PRIMARY_ITEMS else {}
 
 
+def settled_reserve(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
+    """Только полный журнал GPT и подтверждённые решения текущего сбора."""
+    run_id = report.get("run_id")
+    hosted = report.get("hosted_gpt_fallback")
+    if (type(run_id) is not int or run_id <= 0 or report.get("queue_only")
+            or not isinstance(hosted, dict) or hosted.get("status") != "processed"
+            or hosted.get("omitted") or hosted.get("stop_reason")
+            or not isinstance(hosted.get("materials"), list)
+            or not all(isinstance(row, dict) for row in hosted["materials"])):
+        return None
+    tasks = _reserve_tasks(hosted, calls)
+    if (not tasks or hosted["model_calls"] >= MAX_CALLS
+            or not all(_assigned_decision(row, tasks) for row in hosted["materials"])):
+        return None
+    return [run_id, hosted["model_calls"]]
+
+
+def previous_reserve_calls(state: dict[str, Any]) -> int | None:
+    series = state.get("queue_series")
+    last = state.get("last_cycle")
+    if (not isinstance(series, dict) or series.get("kind") != "recheck"
+            or series.get("done") != 0 or series.get("full") != state.get("last_editorial_at")
+            or not isinstance(last, dict) or type(last.get("run_id")) is not int):
+        return None
+    recorded = series.get("settled_reserve")
+    hosted = last.get("hosted_gpt_fallback")
+    if (not isinstance(recorded, list) or len(recorded) != 2
+            or not all(type(i) is int and i > 0 for i in recorded)
+            or recorded[0] != last["run_id"] or recorded[1] >= MAX_CALLS
+            or not isinstance(hosted, dict) or hosted.get("status") != "processed"
+            or type(hosted.get("model_calls")) is not int or hosted["model_calls"] != recorded[1]):
+        return None
+    return int(recorded[1])
+
+
 def valid_reserve_target(target: object) -> bool:
     """Номер исходного цикла и только те номера, до которых резерв не дошёл."""
     return (isinstance(target, list) and 2 <= len(target) <= MAX_PRIMARY_ITEMS + 1
