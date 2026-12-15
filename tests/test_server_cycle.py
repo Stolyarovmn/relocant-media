@@ -93,6 +93,24 @@ def seeded(tmp_path):
     engine.dispose()
 
 
+def test_telegram_discovery_requires_exact_article_and_public_link(seeded):
+    from dataclasses import replace
+
+    engine, key, _ = seeded
+    with Session(engine) as session:
+        raw = session.get(RawItem, key)
+        item = CollectedItem(source_id=raw.source_id, external_id=raw.external_id, url=raw.url,
+                             title=raw.title, body=raw.body, published_at=raw.published_at)
+        public = {item.url}
+        match = server_cycle._telegram_linked_items
+        assert match(session, [item, item], public) == {
+            key: (item.source_id, item.external_id, item.url)}
+        assert not match(session, [item], {"https://example.test/another"})
+        assert not match(session, [replace(item, external_id="other")], public)
+        assert not match(session, [replace(item, source_id="other")], public)
+        assert not match(session, [], public)
+
+
 @pytest.mark.asyncio
 async def test_publisher_fixed_target_and_prefix():
     calls = []

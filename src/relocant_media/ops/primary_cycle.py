@@ -381,7 +381,8 @@ def run_cycle(
         if not close_window:
             heartbeat["scope_limited"] = True
         try:
-            collection = ingest()
+            collection = dict(ingest())
+            telegram_ids = set(collection.pop("telegram_new_ids", []))
             (output / "ingest.json").write_text(json.dumps(collection), encoding="utf-8")
             isolated: set[int] = set()
             queue_only = collection.get("queue_only") is True
@@ -842,6 +843,7 @@ def run_cycle(
                     media_ids = {row["raw_item_id"] for row in manifest["candidates"]
                                  if row.get("urgent_media") is True}
                     started = 0
+                    telegram_started = 0
                     early_media_started = 0
                     advanced_media_started = 0
                     pressure_media_started = 0
@@ -854,6 +856,7 @@ def run_cycle(
                         attempts = record.details.get("attempts") if record else None
                         if type(attempts) is int and attempts > 0:
                             started += 1
+                            telegram_started += int(first_id in telegram_ids)
                             if first_id in extra_ids:
                                 extra_started.add(first_id)
                             pressure_media_started += int(first_id == pressure_media_id)
@@ -863,6 +866,12 @@ def run_cycle(
                             if first_id in media_ids:
                                 media_started += 1
                                 media_30m_started += int(deadlines[first_id] <= before_collection)
+                    telegram = collection.get("telegram_discovery")
+                    if not queue_only and not submissions_only and isinstance(telegram, dict):
+                        heartbeat["telegram_discovery"] = {
+                            **telegram, "eligible": len(telegram_ids.intersection(deadlines)),
+                            "primary_started": telegram_started,
+                        }
                     heartbeat["first_attempts"] = {
                         "selected": len(first_ids), "started": started,
                         "urgent_local": manifest["local_deadline_count"],

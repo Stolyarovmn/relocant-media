@@ -768,6 +768,19 @@ async def _enrich_utility_maps(
     return len(attempted)
 
 
+def _telegram_linked_items(
+    session: Session, articles: list[CollectedRawItem], urls: set[str],
+) -> dict[int, tuple[str, str, str]]:
+    """Связь только по точному адресу и ключу статьи, без поиска по тексту."""
+    keys = {(item.source_id, item.external_id, item.url) for item in articles if item.url in urls}
+    if not keys:
+        return {}
+    rows = session.execute(select(RawItem.id, RawItem.source_id, RawItem.external_id,
+                                  RawItem.url).where(RawItem.url.in_(urls)))
+    return {key: (source, external, url) for key, source, external, url in rows
+            if (source, external, url) in keys}
+
+
 async def collect_sources(
     engine: Engine, *, output: Path | None = None, submissions_only: bool = False,
 ) -> dict[str, Any]:
@@ -818,6 +831,8 @@ async def collect_sources(
         session.commit()
     attention_leads = []
     topics: list[dict[str, Any]] = []
+    preview_links: list[set[str]] = []
+    loaded_from_previews: set[tuple[str, str, str]] = set()
     news_topics: list[dict[str, Any]] = []
     channel_errors: list[dict[str, str]] = []
     channel_coverage: list[dict[str, Any]] = []
@@ -1310,6 +1325,7 @@ async def collect_sources(
         for _, channel, lead, observation in sorted(channel_leads, key=lambda entry: not entry[0]):
             try:
                 result["channel_leads"] += 1
+                before_count = len(articles)
                 with measure_collection(collection_seconds, "channel_evidence"):
                     resolution = await resolve_public_discovery(
                         lead,
@@ -1321,6 +1337,13 @@ async def collect_sources(
                         register_official=register_official,
                         search_budget=search_budget,
                     )
+                # Отдельные обращения по пересылкам без публичного превью не учитываем.
+                if observation:
+                    links = set(resolution.primary_urls)
+                    preview_links.append(links)
+                    loaded_from_previews.update(
+                        (item.source_id, item.external_id, item.url)
+                        for item in articles[before_count:] if item.url in links)
                 if interested := forwarded_tips.get((channel.lower(), lead.message_id)):
                     cited = set(lead.outbound_urls) & set(resolution.primary_urls)
                     verified = {
@@ -1411,9 +1434,26 @@ async def collect_sources(
             assert transport_source is not None
             sync_source(session, "belgrade", transport_source)
         with measure_collection(collection_seconds, "persist_articles"):
+            preview_urls = {url for links in preview_links for url in links}
+            before_ids = set(session.scalars(select(RawItem.id).where(
+                RawItem.external_id.in_({article.external_id for article in articles
+                                         if article.url in preview_urls}),
+            ))) if preview_urls else set()
             written, changes = capture_collected_batch(
                 session, [*articles, *review_holds, *metadata_holds,
                           *transport_notices, *traffic_map_notices])
+        if not submissions_only and runtime_channels:
+            preview_items = _telegram_linked_items(session, articles, preview_urls)
+            matched_urls = {value[2] for value in preview_items.values()}
+            added = preview_items.keys() - before_ids
+            via = sorted(key for key in added if preview_items[key] in loaded_from_previews)
+            result["telegram_discovery"] = {
+                "checked": len(preview_links),
+                "matched": sum(not links.isdisjoint(matched_urls) for links in preview_links),
+                "linked_items": len(preview_items), "new_linked_items": len(added),
+                "new_from_previews": len(via),
+            }
+            result["telegram_new_ids"] = via
         for original_id, live in watched_changes:
             parent = session.get(RawItem, original_id)
             if parent is not None and (new_id := queue_watched_change(session, parent, live)):
