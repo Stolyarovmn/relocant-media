@@ -6,7 +6,7 @@ to publish. Unmarked historical dates are deliberately not event deadlines.
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -21,6 +21,7 @@ RESERVE_MIN_REMAINING = timedelta(minutes=5)
 class FreshnessDecision:
     action: Literal["keep", "discard", "hold"]
     reason: str
+    event_expires_at: datetime | None = None
 
 
 _MONTHS = {
@@ -334,11 +335,19 @@ def freshness_decision(
             timed_ends.extend(end for _, end in windows)
         else:
             other_clauses.append(clause)
-    if any(end > now for end in timed_ends):
-        return FreshnessDecision("keep", "dated_event_still_relevant")
     deadline_text = "\n".join(other_clauses) if timed_ends else text
     deadlines = _event_deadlines(deadline_text, local_published) + _relative_deadlines(
         deadline_text, published_at, timezone_name)
+    # Приоритет до первой попытки должен учитывать ту же границу, что и проверка
+    # актуальности. Последний из нескольких сроков может приходиться на другой день.
+    event_end = max((end.astimezone(UTC) for end in timed_ends), default=None)
+    if deadlines and (last_day := max(deadlines)) < date.max:
+        midnight = datetime.combine(
+            last_day + timedelta(days=1), time.min, tzinfo=ZoneInfo(timezone_name),
+        ).astimezone(UTC)
+        event_end = max(midnight, event_end) if event_end is not None else midnight
+    if any(end > now for end in timed_ends):
+        return FreshnessDecision("keep", "dated_event_still_relevant", event_end)
     local_date = now.astimezone(ZoneInfo(timezone_name)).date()
     if (deadlines or timed_ends) and all(deadline < local_date for deadline in deadlines):
         return FreshnessDecision("discard", "event_expired")
@@ -348,9 +357,9 @@ def freshness_decision(
         return FreshnessDecision("hold", "publication_day_straddles_news_window")
     if age > timedelta(hours=horizon_hours):
         if deadlines and any(deadline >= local_date for deadline in deadlines):
-            return FreshnessDecision("keep", "dated_event_still_relevant")
+            return FreshnessDecision("keep", "dated_event_still_relevant", event_end)
         return FreshnessDecision("discard", "publication_outside_news_window")
-    return FreshnessDecision("keep", "within_news_window")
+    return FreshnessDecision("keep", "within_news_window", event_end)
 
 
 GUIDE_SOURCE_TYPE = "official_guide"

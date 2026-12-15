@@ -100,6 +100,7 @@ class _SweepCache:
     owner_reviews: list[Submission]
     reviewed_targets: list[tuple[RawItem, Source, EditorialRun, Post | None]]
     reviewed_inputs: ReviewedEventInputs
+    media_event_ends: dict[int, datetime] = field(default_factory=dict)
 
 
 def _now(now: datetime) -> datetime:
@@ -890,6 +891,11 @@ def _refresh(session: Session, raw_id: int, now: datetime) -> SchedulerRun:
             and now >= _stamp(record.details["fallback_deadline_at"])):
         _block(session, record, run, post, now=now, reason="fallback_deadline_exceeded")
         return record
+    if (fresh.action == "keep" and fresh.event_expires_at is not None
+            and source.ownership == "media" and source.source_type == "news_media"):
+        sweep_cache = cast(_SweepCache | None, session.info.get("material_lifecycle_cache"))
+        if sweep_cache is not None:
+            sweep_cache.media_event_ends[raw_id] = fresh.event_expires_at
     owner_approved = _owner_approved(session, raw_id, run)
     ranking = (run.outcome if run else {}).get("ranking")
     category = str(ranking.get("category", "")).strip().lower() if isinstance(ranking, dict) else ""
@@ -1949,12 +1955,15 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
             elif data["next_action"] in {"prepare", "retry_prepare", "repair"}:
                 (recovery_due if data["reason"] == _REVIEW_FORMAT_RECOVERY else due).append(raw_id)
                 # _refresh уже вернул состояние корневой записи, включая замены.
-                if (data["next_action"] == "prepare" and data["attempts"] == 0
-                        and data["fallback_attempts"] == data["audit_attempts"] == 0):
-                    first_deadlines[raw_id] = _stamp(data["deadline_at"])
-                elif run is None and unstarted_quota_media(data, raw_id, source):
-                    first_deadlines[raw_id] = _stamp(data["deadline_at"])
+                first = (data["next_action"] == "prepare" and data["attempts"] == 0
+                         and data["fallback_attempts"] == data["audit_attempts"] == 0)
+                if not first and run is None and unstarted_quota_media(data, raw_id, source):
                     resumed_media.add(raw_id)
+                if first or raw_id in resumed_media:
+                    # Меняется только очерёдность, включая возврат после исчерпания квоты.
+                    deadline = _stamp(data["deadline_at"])
+                    event_end = cache.media_event_ends.get(raw_id, deadline)
+                    first_deadlines[raw_id] = min(deadline, event_end)
             else:
                 excluded.add(raw_id)
     finally:
