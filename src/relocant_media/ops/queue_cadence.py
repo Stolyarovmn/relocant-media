@@ -226,6 +226,106 @@ def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
     return target if valid_reserve_target(target) else None
 
 
+def outage_media_target(report: dict[str, Any]) -> list[int] | None:
+    """Только отдельная группа, не вошедшая в разбор остановленного прохода."""
+    ids = report.get("outage_media_ids")
+    errors = report.get("processing_errors")
+    attempts = report.get("first_attempts")
+    batch = report.get("batch_preselection")
+    if (not isinstance(ids, list) or not valid_reserve_target([report.get("run_id"), *ids])
+            or report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
+            or report.get("scope_limited") or report.get("submissions_only")
+            or (available_events(report) or 0) < LARGE_QUEUE or report.get("quota_deferred_count")
+            or report.get("quota_fallback_ids") or report.get("extension_stop") != "errors"
+            or not isinstance(errors, list) or len(errors) != 5
+            or not isinstance(attempts, dict) or type(attempts.get("started")) is not int
+            or not 0 < attempts["started"] <= MAX_PRIMARY_ITEMS or not isinstance(batch, dict)
+            or ranking_result(report) not in ("ranked", "http_error_5xx")):
+        return None
+    failed = []
+    for error in errors:
+        if (not isinstance(error, dict) or error.get("error_type") != "GeminiWorkerError"
+                or error.get("scope") != "gemini_5xx"
+                or error.get("error_phase") != "http_error_5xx"):
+            return None
+        failed.append(error.get("raw_item_id"))
+    full, deferred = batch.get("full_review_ids"), batch.get("deferred_ids")
+    selected, extra = batch.get("selected_ids"), batch.get("media_extension_ids", [])
+    processed = report.get("processed_raw_item_ids")
+    other = [report.get(name, []) for name in (
+        "lifecycle_fallback_ids", "flight_review_ids", "error_media_tail_ids",
+        "deferred_audit_ids")]
+    if not all(isinstance(group, list) and all(type(i) is int and i > 0 for i in group)
+               and len(group) == len(set(group))
+               for group in (full, deferred, selected, extra, processed, failed, *other)):
+        return None
+    compared = deferred + selected + extra
+    if (type(batch.get("submitted_count")) is not int
+            or not len(compared) == len(set(compared)) == batch["submitted_count"] <= 30
+            or len(full) > MAX_PRIMARY_ITEMS or not set(failed + processed) <= set(full)
+            or not set(failed).isdisjoint(processed) or not set(ids) <= set(deferred)
+            or not set(ids).isdisjoint(full) or any(set(ids).intersection(g) for g in other)):
+        return None
+    return [report["run_id"], *ids]
+
+
+def verified_outage_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
+    """Не возобновлять старые задания. Проверить доступность резерва и журнал."""
+    target = outage_media_target(report)
+    hosted = report.get("hosted_gpt_fallback")
+    if not target or not isinstance(hosted, dict) or not 1 < len(calls) < 200:
+        return None
+    rows, omitted = hosted.get("materials"), hosted.get("omitted", {})
+    if (not isinstance(rows, list) or not isinstance(omitted, dict)
+            or any(not isinstance(row, dict) or row.get("status") not in (
+                "ready", "human_review", "blocked", "skipped")
+                or row.get("lifecycle_state") not in ("ready", "waiting", "blocked")
+                for row in rows)):
+        return None
+    tasks = _reserve_tasks(hosted, calls)
+    if (not tasks or not set(target[1:]).isdisjoint(tasks)
+            or any(str(i) in omitted for i in target[1:])
+            or any(v not in ("not_pending", "reserve_stopped") for v in omitted.values())):
+        return None
+    # При сопоставлении не требуется повторно трактовать решение по старой теме.
+    expected = {e["raw_item_id"] for e in report["processing_errors"]}
+    expected.update(report.get("lifecycle_fallback_ids", []))
+    expected.update(report.get("flight_review_ids", []))
+    decided = {str(i) for i in tasks}
+    if not decided.isdisjoint(omitted) or not {str(i) for i in expected} <= decided.union(omitted):
+        return None
+    stopped = sum(reason == "reserve_stopped" for reason in omitted.values())
+    count = len(tasks) + stopped
+    if (count > MAX_PRIMARY_ITEMS or type(hosted.get("not_started_count", 0)) is not int
+            or hosted.get("packet_sizes") != [
+            min(5, count - i) for i in range(0, count, 5)]
+            or hosted.get("not_started_count", 0) != stopped):
+        return None
+    if stopped:
+        if (hosted["status"] != "budget_or_provider_unavailable"
+                or hosted.get("stop_reason") != "call_budget"
+                or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS):
+            return None
+    elif hosted["status"] != "processed" or hosted.get("stop_reason"):
+        return None
+    primary = calls[:-hosted["model_calls"]]
+    if (not primary or any(not isinstance(c, dict) or c.get("provider") != "gemini"
+                           or not c.get("task") for c in primary)
+            or primary[0]["task"] != "batch_preselect"
+            or sum(c["task"] == "batch_preselect" for c in primary) != 1
+            or (primary[0].get("status") == "failed") != (
+                ranking_result(report) == "http_error_5xx")):
+        return None
+    failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
+    if (any(c.get("status") != "failed" or c.get("error_phase") != "http_error_5xx"
+            for c in failed)
+            or sum(c["task"] not in ("batch_preselect", "audit_rejection") for c in failed) != 5
+            or sum(c["task"] == "audit_rejection" for c in failed)
+            != len(report.get("deferred_audit_ids", []))):
+        return None
+    return target
+
+
 def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                            hosted: dict[str, Any]) -> bool:
     """Gemini остановился на оценке. Резерв ответил, незавершённых захватов нет."""

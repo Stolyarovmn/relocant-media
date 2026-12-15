@@ -120,6 +120,10 @@ def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
     assert report["error_media_tail_count"] == len(offered) == 3
     assert offered == sorted(set(report["batch_preselection"]["full_review_ids"]) - set(calls))
     assert offered == report["lifecycle_fallback_ids"]
+    fresh = report["outage_media_ids"]
+    assert len(fresh) == 2
+    assert fresh == sorted(report["batch_preselection"]["deferred_ids"], key=deadlines.get)
+    assert set(fresh).isdisjoint(calls + offered)
     with Session(database) as session:
         packets = build_hosted_requests(
             session, now=NOW, cycle_id=report["run_id"], current_only=True,
@@ -471,7 +475,91 @@ def test_rank_quota_with_completed_reserve_and_pending_fresh_topics():
     assert not reserve_target(report, calls)
 
 
-def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatch):
+def _rank_quota_calls(report):
+    calls = [{"provider": "gemini", "task": task, "status": "completed"}
+             for task in ("batch_preselect", "rank")]
+    calls.extend({"provider": "gemini", "status": "failed", "error_phase": e["error_phase"],
+                  "task": task} for task, e in zip(("rank", "claims", "verify", "rank", "rank"),
+                                                  report["processing_errors"], strict=True))
+    rows = []
+    for key, size in enumerate([8, 5, 3, 5], 1):
+        rows.append({"raw_item_id": key, "call_count": size, "call_offset": len(calls) - 7,
+                     "status": "human_review", "reason": "policy_requires_human_review",
+                     "lifecycle_state": "blocked",
+                     "lifecycle_reason": "separate_publication_approval_required"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in ["rank", "claims", "verify"] + ["draft"] * (size - 3))
+    hosted = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "materials": rows, "model_calls": 21, "omitted": {"5": "reserve_stopped"},
+              "not_started_count": 1, "packet_sizes": [5]}
+    return calls, hosted
+
+
+def _outage_example(report):
+    # №22868. Пять сбоев, одна исчерпанная карточка и три неначатые темы.
+    report.update(extension_stop="errors", extension_deferred_count=2,
+                  processed_raw_item_ids=[6, 7, 8], lifecycle_fallback_ids=[9, 10],
+                  error_media_tail_ids=[9, 10], error_media_tail_count=2,
+                  outage_media_ids=list(range(20, 10, -1)), first_attempts={"started": 6})
+    for error in report["processing_errors"]:
+        error.update(error_phase="http_error_5xx", scope="gemini_5xx")
+    report["processing_errors"][1]["lifecycle_at_error"] = {
+        "attempts": 2, "fallback_attempts": 1, "state": "blocked",
+        "reason": "attempt_budget_exhausted"}
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "task": "rank", "status": "completed"} for _ in range(3))
+    calls.extend({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": "http_error_5xx"} for _ in range(5))
+    rows = []
+    for key, size in ((3, 8), (1, 6), (4, 6)):
+        rows.append({"raw_item_id": key, "call_count": size, "call_offset": len(calls) - 9,
+                     "status": "human_review", "lifecycle_state": "blocked" if key == 3
+                     else "waiting", "lifecycle_reason": "draft_coverage_ungrounded" if key == 3
+                     else "waiting_for_owner_review_preparation"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in ["rank", "claims", "verify"] + ["draft"] * (size - 3))
+    hosted = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "materials": rows, "model_calls": 20, "omitted": {"2": "not_pending",
+              "5": "reserve_stopped", "9": "reserve_stopped", "10": "reserve_stopped"},
+              "not_started_count": 3, "packet_sizes": [5, 1]}
+    return calls, hosted
+
+
+def _check_outage_plan(tmp_path, report, calls):
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import verified_outage_target
+
+    hosted, batch = report["hosted_gpt_fallback"], report["batch_preselection"]
+    assert not _schedule_queue({}, tmp_path, queue_only=False, calls=calls,
+                               quota={"reports": []})[0]
+    assert not _schedule_queue({}, tmp_path, queue_only=True, calls=calls, quota=None)[0]
+    for change in ({"queue_only": True}, {"scope_limited": True}, {"submissions_only": True},
+                   {"quota_deferred_count": 1}, {"remaining_eligible_count": 9},
+                   {"lifecycle_fallback_ids": [13]}, {"outage_media_ids": [9]},
+                   {"outage_media_ids": [11, 11]}, {"outage_media_ids": [23]},
+                   {"batch_preselection": {**batch, "submitted_count": 21}}):
+        assert not verified_outage_target({**report, **change}, calls)
+    busy = [{**hosted["materials"][0], "lifecycle_state": "processing"}, *hosted["materials"][1:]]
+    for change in ({"stop_reason": "time_budget"}, {"status": "provider_unavailable"},
+                   {"not_started_count": 2}, {"packet_sizes": [5]}, {"materials": busy},
+                   {"omitted": {**hosted["omitted"], "14": "not_pending"}}):
+        assert not verified_outage_target({**report, "hosted_gpt_fallback": {**hosted, **change}},
+                                          calls)
+    assert not verified_outage_target(report, calls[:-1])
+    for index in (0, 4, -1):
+        broken = list(calls)
+        broken[index] = {**calls[index], "status": "failed", "error_phase": "http_error_429"}
+        assert not verified_outage_target(report, broken)
+    failed_batch = {**batch, "status": "fallback", "error_stage": "provider",
+                    "error_type": "GeminiWorkerError", "error_phase": "http_error_5xx"}
+    failed_call = {**calls[0], "status": "failed", "error_phase": "http_error_5xx"}
+    alternate = {**report, "batch_preselection": failed_batch}
+    assert not verified_outage_target(alternate, calls)
+    assert verified_outage_target(alternate, [failed_call, *calls[1:]])
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatch, outage):
     # Как в №22635. Четыре 5xx, затем 429 при оценке и лимит после 21 вызова GPT.
     from relocant_media.ops.actions_runtime import _schedule_queue
     from relocant_media.ops.queue_cadence import reserve_target
@@ -508,43 +596,36 @@ def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatc
                   "batch_preselection": {"status": "ranked", "submitted_count": 20,
                       "selected_ids": list(range(1, 7)), "media_extension_ids": [9, 10],
                       "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 23))}}
+        calls, hosted = _outage_example(report) if outage else _rank_quota_calls(report)
         origin.details = report
         session.commit()
-    calls = [{"provider": "gemini", "task": task, "status": "completed"}
-             for task in ("batch_preselect", "rank")]
-    calls.extend({"provider": "gemini", "status": "failed", "error_phase": e["error_phase"],
-                  "task": task} for task, e in zip(("rank", "claims", "verify", "rank", "rank"),
-                                                  report["processing_errors"], strict=True))
-    rows = []
-    for key, size in enumerate([8, 5, 3, 5], 1):
-        rows.append({"raw_item_id": key, "call_count": size, "call_offset": len(calls) - 7,
-                     "status": "human_review", "reason": "policy_requires_human_review",
-                     "lifecycle_state": "blocked",
-                     "lifecycle_reason": "separate_publication_approval_required"})
-        calls.extend({"provider": "openai", "task": task, "status": "completed"}
-                     for task in ["rank", "claims", "verify"] + ["draft"] * (size - 3))
-    hosted = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
-              "materials": rows, "model_calls": 21, "omitted": {"5": "reserve_stopped"},
-              "not_started_count": 1, "packet_sizes": [5]}
     report = {**report, "hosted_gpt_fallback": hosted}
     (tmp_path / "server-report.json").write_text(json.dumps(report))
     ready = {"last_editorial_at": now.isoformat()}
-    assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
-                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
-    target = ready["queue_series"]["target"]
-    assert target == [run_id, *range(11, 21)]
-    for change in ({"stop_reason": "time_budget"}, {"omitted": {}}, {"model_calls": 20}):
-        assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
-    assert not reserve_target(report, calls[:-1])
-    assert not reserve_target({**report, "queue_only": True}, calls)
-    assert not reserve_target(report, [*calls[:6], {**calls[6], "task": "draft"}, *calls[7:]])
-    batch = report["batch_preselection"]
-    for change in ({"deferred_ids": [1, *range(12, 23)]}, {"submitted_count": 21},
-                   {"deferred_ids": [True, *range(12, 23)]}, {"status": "fallback"}):
-        assert not reserve_target({**report, "batch_preselection": {**batch, **change}}, calls)
+    if outage:
+        assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls, quota=None) == (
+            True, "reserve_fresh_after_outage")
+        target = ready["queue_series"]["target"]
+        assert target == [run_id, *range(20, 10, -1)]
+        _check_outage_plan(tmp_path, report, calls)
+    else:
+        assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                               quota={"reports": []}) == (True, "reserve_after_rank_quota")
+        target = ready["queue_series"]["target"]
+        assert target == [run_id, *range(11, 21)]
+        for change in ({"stop_reason": "time_budget"}, {"omitted": {}}, {"model_calls": 20}):
+            changed = {**report, "hosted_gpt_fallback": {**hosted, **change}}
+            assert not reserve_target(changed, calls)
+        assert not reserve_target(report, calls[:-1])
+        assert not reserve_target({**report, "queue_only": True}, calls)
+        assert not reserve_target(report, [*calls[:6], {**calls[6], "task": "draft"}, *calls[7:]])
+        batch = report["batch_preselection"]
+        for change in ({"deferred_ids": [1, *range(12, 23)]}, {"submitted_count": 21},
+                       {"deferred_ids": [True, *range(12, 23)]}, {"status": "fallback"}):
+            assert not reserve_target({**report, "batch_preselection": {**batch, **change}}, calls)
     with pytest.raises(ValueError, match="Состав группы"):
         server_cycle._reserve_window(database, tmp_path / "other", run_id, target=target[:-1],
-                                     offer=lambda key: True)
+                                     offer=lambda key: True, offer_outage=lambda key: True)
 
     def forbidden(*args, **kwargs):
         pytest.fail("Запрещены сбор, Gemini и доставка")
@@ -567,10 +648,12 @@ def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatc
                                      "--queue-reserve", *map(str, target)])
     server_cycle.main()
     result = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
-    assert result["reserve_from_ranked"] and result["processed_raw_item_ids"] == []
+    assert result["reserve_from_outage" if outage else "reserve_from_ranked"]
+    assert result["processed_raw_item_ids"] == []
     assert result["window"]["since"] == report["window"]["since"]
     assert result["sent_message_ids"] == [] and not result["window_complete"]
-    assert result["lifecycle_fallback_ids"] == list(range(13, 21))
+    expected = list(range(13, 21))
+    assert result["lifecycle_fallback_ids"] == (expected[::-1] if outage else expected)
     assert result["hosted_gpt_fallback"]["packet_sizes"] == [5, 3]
     assert result["hosted_gpt_fallback"]["status"] == "provider_quota_exceeded"
     with Session(database) as session:

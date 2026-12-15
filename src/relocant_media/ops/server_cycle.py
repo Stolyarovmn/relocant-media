@@ -125,7 +125,11 @@ from relocant_media.ops.cycle_audit import audit_cycle
 from relocant_media.ops.newsroom_status import summarize
 from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.ops.primary_cycle import run_cycle
-from relocant_media.ops.queue_cadence import ranked_quota_target, valid_reserve_target
+from relocant_media.ops.queue_cadence import (
+    outage_media_target,
+    ranked_quota_target,
+    valid_reserve_target,
+)
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, primary_limit
 from relocant_media.scheduler.models import SchedulerRun
@@ -1815,7 +1819,8 @@ def _fallback_required(result: dict[str, Any]) -> bool:
 
 def _reserve_window(engine: Engine, output: Path, origin: int, *,
                     target: list[int] | None = None,
-                    offer: Callable[[int], bool] | None = None) -> dict[str, Any]:
+                    offer: Callable[[int], bool] | None = None,
+                    offer_outage: Callable[[int], bool] | None = None) -> dict[str, Any]:
     """Отдельный журнал без первичного отбора, сверок отказов и закрытия окна."""
     with Session(engine) as session:
         latest = session.scalar(select(SchedulerRun.id).where(
@@ -1824,11 +1829,18 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
         if latest != origin:
             raise ValueError("Исходный проход резерва сменился")
         saved = session.get(SchedulerRun, origin)
-        ranked = ranked_quota_target(saved.details) if saved and saved.status == "partial" else None
+        details = saved.details if saved and saved.status == "partial" else {}
+        ranked = ranked_quota_target(details)
+        outage = outage_media_target(details)
+        if "outage_media_ids" in details and (
+                not outage or outage != target or offer_outage is None):
+            raise ValueError("Состав группы после 5xx изменился")
         if ranked and (ranked != target or offer is None):
             raise ValueError("Состав группы после 429 изменился")
 
-    def fresh_media() -> set[int]:
+    def fresh_media() -> set[int] | list[int]:
+        if outage and offer_outage:
+            return [key for key in outage[1:] if offer_outage(key)]
         if not ranked or not offer:
             return set()
         return {key for key in ranked[1:] if offer(key)}
@@ -1840,9 +1852,11 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
         engine, city="belgrade", output=output, now=datetime.now(UTC),
         ingest=lambda: {"queue_only": True, "failures": 0, "reserve_origin": origin},
         process=forbidden, allowed_items=set, close_window=False, refresh_until=True,
-        lifecycle_fallback_items=fresh_media if ranked else None, limit=MAX_PRIMARY_ITEMS,
+        lifecycle_fallback_items=fresh_media if ranked or outage else None, limit=MAX_PRIMARY_ITEMS,
     )
-    if ranked:
+    if outage:
+        result["reserve_from_outage"] = True
+    elif ranked:
         result["reserve_from_ranked"] = True
     return result
 
@@ -2349,6 +2363,7 @@ def main() -> None:
         result = _reserve_window(
             engine, args.output, resume[0], target=resume,
             offer=lambda key: lifecycle.offer_waiting_media(key, ranked_quota=True),
+            offer_outage=lambda key: lifecycle.offer_waiting_media(key, primary_failed=True),
         ) if resume else run_cycle(
             engine, city="belgrade", output=args.output, now=datetime.now(UTC),
             ingest=ingest,
@@ -2410,7 +2425,9 @@ def main() -> None:
             if hosted_key:
                 try:
                     # Новые темы отобраны и записаны уже в текущем проходе.
-                    resume_origin = resume if not result.get("reserve_from_ranked") else None
+                    new_group = (result.get("reserve_from_ranked")
+                                 or result.get("reserve_from_outage"))
+                    resume_origin = None if new_group else resume
                     hosted_report = _process_hosted_gpt(
                         engine, resume_origin[0] if resume_origin else result["run_id"],
                         args.output, hosted_key,
