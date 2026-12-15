@@ -57,6 +57,50 @@ def test_committed_receipt_reads_only_the_matching_local_snapshot(
         }
 
 
+def test_media_first_attempts_keep_only_known_reasons_and_recent_windows():
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE scheduler_run(id, task_key, status, details, started_at, city, task_type);
+            CREATE TABLE source(id, city, ownership, source_type);
+            CREATE TABLE raw_item(id, source_id);
+            INSERT INTO source VALUES ('a', 'belgrade', 'media', 'news_media'),
+                                      ('b', 'belgrade', 'official', 'news_media');
+            INSERT INTO scheduler_run VALUES
+                (100, 'editorial-primary:belgrade', 'partial', '{}', '2026-12-15T08:00:00Z',
+                 'belgrade', 'editorial_primary'),
+                (101, 'editorial-primary:belgrade', 'partial', '{}', '2026-12-15T09:00:00Z',
+                 'belgrade', 'editorial_primary');
+        """)
+        start, end = "2026-12-15T07:00:00Z", "2026-12-15T10:00:00Z"
+        for ident, change in enumerate((
+            {}, {"updated_at": "2026-12-15T08:15:00Z", "reason": "event_duplicate_confirmed"},
+            {"reason": "PRIVATE"}, {"fallback_attempts": 1}, {"attempts": 1},
+            {"first_seen_at": end}, {"lifecycle_root_raw_id": 1}, {"replacement_raw_item_id": 2},
+            {"status": "waiting", "reason": "primary_quota_cooldown"},
+            {"status": "waiting", "deadline_at": "2026-12-15T11:31:00Z"},
+            {"source": "b"}, {"updated_at": "2026-12-15T11:45:00Z"}, {"audit_attempts": 1},
+        ), 1):
+            db.execute("INSERT INTO raw_item VALUES (?, ?)", (ident, change.pop("source", "a")))
+            status = change.pop("status", "blocked")
+            data = {"raw_item_id": ident, "first_seen_at": start, "updated_at": end,
+                    "attempts": 0, "fallback_attempts": 0, "audit_attempts": 0,
+                    "delivery_attempts": 0, "reason": "source_or_evidence_changed",
+                    "deadline_at": "2026-12-15T11:29:00Z", **change}
+            db.execute("""INSERT INTO scheduler_run VALUES
+                (?, 'lifecycle', ?, ?, ?, 'belgrade', 'material_lifecycle')""",
+                       (ident, status, json.dumps(data), start))
+        report = observation._media_first_attempts(db, (start, end))
+    assert report == {
+        "waiting": 2, "quota_waiting": 1, "within_90m": 1,
+        "closed_today": {"event_duplicate_confirmed": 1, "source_or_evidence_changed": 1,
+                         "other": 1},
+        "closed_by_window": [
+            {"since_run_id": 101, "counts": {"source_or_evidence_changed": 1, "other": 1}},
+            {"since_run_id": 100, "counts": {"event_duplicate_confirmed": 1}},
+        ],
+    }
+
+
 def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tmp_path):
     snapshot = tmp_path / "snapshot.sqlite3"
     with sqlite3.connect(snapshot) as db:
@@ -224,6 +268,8 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                 "raw_item_id": raw, "reason": reason, "replacement_raw_item_id": replacement,
                 "morning_hold": {"at": date, "private": "PRIVATE"},
             }), date, city))
+        db.execute("ALTER TABLE source ADD COLUMN ownership")
+        db.execute("ALTER TABLE source ADD COLUMN source_type")
         db.execute("ALTER TABLE raw_item ADD COLUMN ingested_at")
         db.execute("ALTER TABLE editorial_run ADD COLUMN staging_message_id")
         # Разрешена только более поздняя служебная отметка без проверок или доставки.
@@ -264,6 +310,10 @@ def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tm
                 (?, ?, 'blocked', ?, ?, 'belgrade', 'material_lifecycle')
             """, (ident, f"material-lifecycle:belgrade:{ident}", json.dumps(data), closed))
     report = observe_day(snapshot, datetime(2026, 11, 17, 21, tzinfo=UTC))
+    assert report["media_first_attempts"] == {
+        "waiting": 0, "quota_waiting": 0, "within_90m": 0,
+        "closed_today": {}, "closed_by_window": [],
+    }
     assert report["daily_queue_flow"] == {
         "raw_ingested": 2, "primary_processed": 6, "primary_processed_distinct": 5,
         "deadline_before_first_attempt": 1, "stale_before_first_attempt": 2,
