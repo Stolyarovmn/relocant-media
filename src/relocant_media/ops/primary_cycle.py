@@ -189,6 +189,30 @@ def _older_media(pool: list[dict[str, Any]], deadlines: dict[int, datetime],
                   key=lambda key: (deadlines[key], key))
 
 
+def _comparison_media(
+    pool: list[dict[str, Any]], batch: dict[str, Any], deadlines: dict[int, datetime],
+    offer: Callable[[int], bool], now: datetime,
+) -> list[int]:
+    """После одного 5xx без повтора брать только фактически сравнивавшиеся темы."""
+    selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
+    if (batch.get("retry_block") not in ("server_delay", "unconfirmed_5xx", "slow_response")
+            or "retry_reason" in batch or batch.get("status") != "fallback"
+            or batch.get("error_type") != "GeminiWorkerError"
+            or batch.get("error_stage") != "provider"
+            or batch.get("error_phase") != "http_error_5xx"
+            or not isinstance(selected, list) or not isinstance(deferred, list)):
+        return []
+    ids = [*selected, *deferred]
+    if (not 1 <= len(ids) <= 30 or batch.get("submitted_count") != len(ids)
+            or not all(type(i) is int and i > 0 for i in ids) or len(set(ids)) != len(ids)
+            or not set(ids) <= {row["raw_item_id"] for row in pool}):
+        return []
+    waiting = [row for row in pool if row["raw_item_id"] in ids]
+    return _offer_quota_tail(waiting, deadlines, slots=MAX_PRIMARY_ITEMS,
+                             review_end=now + timedelta(seconds=30),
+                             clock=lambda: datetime.now(UTC), offer=offer)
+
+
 def _recovery_pool(pool: list[dict[str, Any]], older: list[int] | None = None,
                    ) -> list[dict[str, Any]]:
     """Сокращаем только обычную часть сравнения, сохраняя исходный порядок."""
@@ -307,6 +331,7 @@ def run_cycle(
     lifecycle_fallback_items: Callable[[], set[int]] | None = None,
     first_attempt_deadlines: Callable[[], dict[int, datetime]] | None = None,
     offer_waiting_media: Callable[[int], bool] | None = None,
+    offer_comparison_media: Callable[[int], bool] | None = None,
     outside_headline_phrases: tuple[str, ...] = (),
     lifecycle_retry_slots: int = 2,
     extend_media: bool = False,
@@ -658,9 +683,17 @@ def run_cycle(
                 manifest["candidate_count"] = len(manifest["candidates"])
                 heartbeat["lifecycle_due_count"] = len(due)
             if queue_check and heartbeat["batch_preselection"].get("status") != "ranked":
-                # Без подтверждённого ответа Gemini даже защищённые позиции
-                # остаются до следующего полного цикла. Не расходуем попытки.
+                # Первичный разбор и доставка остаются на паузе. Для отдельной
+                # проверки GPT берём только открытые первые попытки публичных СМИ.
                 heartbeat["queue_recovery_paused"] = True
+                if offer_comparison_media and deadlines:
+                    comparison_ids = _comparison_media(
+                        pool, heartbeat["batch_preselection"], deadlines, offer_comparison_media,
+                        datetime.now(UTC))
+                    if comparison_ids:
+                        heartbeat["lifecycle_fallback_ids"] = comparison_ids
+                        heartbeat["comparison_fallback_count"] = len(comparison_ids)
+                        heartbeat["fallback_required"] = True
                 manifest["candidates"] = []
                 manifest["candidate_count"] = 0
             if early_ids:

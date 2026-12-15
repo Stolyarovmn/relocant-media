@@ -1206,6 +1206,13 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         if (queue_only and previous.get("kind") == "recheck" and isinstance(batch, dict)
                 and batch.get("retry_reason") in CHECK_RETRY_REASONS):
             diagnostics["comparison_retry"] = batch["retry_reason"]
+        if (queue_only and previous.get("kind") == "recheck" and isinstance(batch, dict)
+                and batch.get("retry_block") in (
+                    "server_delay", "unconfirmed_5xx", "slow_response")):
+            diagnostics["comparison_retry_block"] = batch["retry_block"]
+            offered = report.get("comparison_fallback_count")
+            if type(offered) is int and 0 < offered <= MAX_PRIMARY_ITEMS:
+                diagnostics["comparison_reserve_offered"] = offered
     done = 0
     if queue_only:
         # Новую пробу не назначаем. Если восстановление доказано, допустим
@@ -1776,6 +1783,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             flush=True)
         _report_hosted_gpt(run_dir)
     if (mode in {"editorial", "drain"} and code == 0 and not reserve_target
+            and not queue_diagnostics.get("comparison_reserve_offered")
             and environment.get("GITHUB_ACTIONS") == "true"
             and environment.get("EDITORIAL_STORAGE_BACKEND") == "ssh"
             and isinstance(drive, SSHStateClient)):

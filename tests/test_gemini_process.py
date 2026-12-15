@@ -28,6 +28,19 @@ def test_transient_response_flag_excludes_server_delays(status, headers, eligibl
     with pytest.raises(GeminiHTTPRejected) as error:
         _trace_response(httpx.Response(status, headers=headers))
     assert error.value.transient_http is eligible
+    assert error.value.server_delay is bool(headers)
+
+
+def test_server_delay_disables_retry_even_if_worker_report_is_inconsistent(monkeypatch):
+    def delayed(*args, **kwargs):
+        return subprocess.CompletedProcess(args, 1, json.dumps({
+            "error_type": "GeminiHTTPRejected", "server_delay": True, "transient_http": True,
+        }), '{"phase":"http_error_5xx"}')
+
+    monkeypatch.setattr(subprocess, "run", delayed)
+    with pytest.raises(GeminiWorkerError) as error:
+        IsolatedGeminiProvider("test-key", model="test-model").generate_json(**ARGS)
+    assert error.value.server_delay and not error.value.transient_http
 
 
 def test_hung_sdk_worker_is_killed_within_total_deadline(monkeypatch):

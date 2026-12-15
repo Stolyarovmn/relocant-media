@@ -238,13 +238,13 @@ class MaterialLifecycleRuntime:
         return {"raw_item_id": raw_id, "status": "quota_deferred",
                 "reason": "primary_quota_cooldown", "offer_fallback": offer}
 
-    def offer_waiting_media(self, raw_id: int) -> bool:
+    def offer_waiting_media(self, raw_id: int, *, comparison_failed: bool = False) -> bool:
         """Только предложение резерву. Не захватывать тему и не вызывать модель."""
         if not self.fallback_enabled or self.cooldown_remaining is None:
             return False
         with Session(self.engine) as session:
             state = self._state(session, raw_id)
-            _, source, _, _ = core._objects(session, raw_id)
+            raw, source, _, _ = core._objects(session, raw_id)
             resumed = core.unstarted_quota_media(state, raw_id, source)
             if (state.get("raw_item_id") != raw_id
                     or (state.get("next_action") != "prepare" and not resumed)
@@ -255,6 +255,18 @@ class MaterialLifecycleRuntime:
                 return False
             if source.source_type != "news_media" or source.ownership != "media":
                 return False
+            if comparison_failed:
+                now = self._time()
+                if (state.get("state") != "waiting" or not source.auto_publish or source.high_risk
+                        or not _registered_public(raw, source, _registry().get(source.id))
+                        or not core._stamp(state["next_attempt_at"]) <= now < core._stamp(
+                            state["deadline_at"])):
+                    return False
+                # Если GPT не ответит, сохранить доступ к первой попытке.
+                core._set(self._record(session, state), now=now, state="waiting",
+                          action="retry_prepare", reason="comparison_unavailable", next_at=now)
+                session.commit()
+                return True
             # Проверяются домен, действующая пауза именно для rank и срок.
             # При отказе выход без commit оставляет следующий отбор без изменений.
             result = self._defer_quota(session, raw_id, state)

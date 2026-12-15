@@ -165,6 +165,12 @@ def _compare(
                 audit["retry_reason"] = reason
                 sleep(1)
                 continue
+            if (queue_check and attempt == 0 and stage == "provider"
+                    and type(error) is GeminiWorkerError and error.phase == "http_error_5xx"
+                    and not error.quota and not error.invalid_response):
+                audit["retry_block"] = ("server_delay" if error.server_delay else
+                                        "slow_response" if error.transient_http else
+                                        "unconfirmed_5xx")
             _failure(audit, error, stage)
             if detail:
                 audit["error_detail"] = detail

@@ -733,7 +733,7 @@ async def test_live_check_works_inside_a_running_event_loop(monkeypatch):
     assert [d.title for d in documents] == ["Guide"]
 
 
-@pytest.mark.parametrize("second", ["ranked", "failed", "invalid", "quota"])
+@pytest.mark.parametrize("second", ["ranked", "failed", "invalid", "quota", "delay", "unknown"])
 @pytest.mark.parametrize("minutes,size", [(240, 12), (23, 12), (240, 23)])
 def test_queue_comparison_retry_before_any_claim(
         seeded, tmp_path, monkeypatch, second, minutes, size):
@@ -778,7 +778,8 @@ def test_queue_comparison_retry_before_any_claim(
             if len(prompts) == 1 or second in ("failed", "quota"):
                 error = GeminiWorkerError("PRIVATE")
                 error.phase = "http_error_429" if second == "quota" else "http_error_5xx"
-                error.transient_http = second != "quota"
+                error.transient_http = second not in ("quota", "delay", "unknown")
+                error.server_delay = second == "delay"
                 raise error
             if second == "invalid":
                 return '{"ranking":[1,1]}'
@@ -798,15 +799,31 @@ def test_queue_comparison_retry_before_any_claim(
     monkeypatch.setattr(server_cycle, "run_cycle", run)
     if second != "ranked":
         monkeypatch.setenv("OPENAI_API_KEY", "fake")
-        monkeypatch.setattr(server_cycle, "_process_hosted_gpt",
-                            lambda *a, **kw: pytest.fail("Нельзя запускать резерв"))
+        if second in ("delay", "unknown"):
+            from relocant_media.ai.openai_responses import (
+                OpenAIQuotaUnavailable,
+                OpenAIResponsesProvider,
+            )
+
+            reserve = []
+
+            def unavailable(_engine, key, *args, **kwargs):
+                reserve.append(key)
+                raise OpenAIQuotaUnavailable()
+
+            monkeypatch.setattr(OpenAIResponsesProvider, "check_access", lambda self: None)
+            monkeypatch.setattr(server_cycle, "prepare_reviewed", unavailable)
+        else:
+            monkeypatch.setattr(server_cycle, "_process_hosted_gpt",
+                                lambda *a, **kw: pytest.fail("Нельзя запускать резерв"))
         monkeypatch.setattr(server_cycle, "publish_pending",
                             lambda *a, **kw: pytest.fail("Нельзя запускать отправку"))
     server_cycle.main()
     report = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
     calls = [json.loads(line) for line in (output / "ai-calls.jsonl").read_text().splitlines()]
-    assert len(calls) == len(prompts) == (1 if second == "quota" else 2)
-    assert len(set(prompts)) == 1 and delays == ([] if second == "quota" else [1])
+    single = second in ("quota", "delay", "unknown")
+    assert len(calls) == len(prompts) == (1 if single else 2)
+    assert len(set(prompts)) == 1 and delays == ([] if single else [1])
     assert calls[0]["status"] == "failed" and "PRIVATE" not in json.dumps([report, calls])
     assert all(c["model"] == "fake-model" and c["task"] == "batch_preselect" for c in calls)
     assert calls[-1]["status"] == ("completed" if second in ("ranked", "invalid") else "failed")
@@ -821,7 +838,24 @@ def test_queue_comparison_retry_before_any_claim(
                                       diagnostics=diagnostics)
     assert not pending
     assert reason == ("queue_pass_complete" if second == "ranked" else "gemini_recheck_paused")
-    assert diagnostics.get("comparison_retry") == (None if second == "quota" else "http_error_5xx")
+    assert diagnostics.get("comparison_retry") == (None if single else "http_error_5xx")
+    if second in ("delay", "unknown"):
+        from relocant_media.services.material_lifecycle import lifecycle_state
+
+        assert diagnostics["comparison_retry_block"] == (
+            "server_delay" if second == "delay" else "unconfirmed_5xx")
+        assert diagnostics["comparison_reserve_offered"] == 10
+        assert set(report["lifecycle_fallback_ids"]) <= set(ids)
+        hosted = report["hosted_gpt_fallback"]
+        assert hosted["status"] == "provider_quota_exceeded" and hosted["packet_sizes"] == [5, 5]
+        assert reserve == report["lifecycle_fallback_ids"][:1]
+        with Session(engine) as session:
+            for key in report["lifecycle_fallback_ids"]:
+                state = lifecycle_state(session, key, now=datetime.now(UTC))
+                assert state["attempts"] == state["fallback_attempts"] == 0
+                assert state["reason"] == "comparison_unavailable"
+    elif second != "ranked":
+        assert "comparison_reserve_offered" not in diagnostics
 
 
 @pytest.mark.parametrize("check", [False, True])
