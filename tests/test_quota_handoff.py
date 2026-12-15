@@ -50,6 +50,7 @@ def database(tmp_path):
 
 @pytest.mark.parametrize("problem", [
     "none", "mixed", "order", "busy", "disabled", "unconfirmed",
+    "comparison", "bad_ids", "quota",
 ])
 def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
         database, tmp_path, monkeypatch, problem):
@@ -88,6 +89,14 @@ def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
         raise error
 
     def choose(pool, n):
+        if problem in ("comparison", "bad_ids", "quota"):
+            return pool[:n], {
+                "status": "fallback", "error_stage": "provider", "error_type": "GeminiWorkerError",
+                "error_phase": "http_error_429" if problem == "quota" else "http_error_5xx",
+                "selected_ids": [item["raw_item_id"] for item in pool[:n]],
+                "deferred_ids": [item["raw_item_id"] for item in pool[n:]],
+                "submitted_count": len(pool) + int(problem == "bad_ids"),
+            }
         return pool[:n], {"status": "fallback" if problem == "order" else "ranked",
                           "deferred_ids": [row["raw_item_id"] for row in pool[n:]]}
 
@@ -103,7 +112,7 @@ def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
     assert report["extension_stop"] == "errors" and report["extension_deferred_count"] == 3
     assert len(calls) == report["first_attempts"]["started"] == 7
     assert "quota_fallback_ids" not in report
-    if problem != "none":
+    if problem not in ("none", "comparison"):
         assert "error_media_tail_count" not in report and "error_media_tail_ids" not in report
         return
     assert report.get("error_media_tail_count") == 3, report

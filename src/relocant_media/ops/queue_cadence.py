@@ -350,9 +350,12 @@ def _evidence_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
 
 def _claim_blocked(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
     sequence = tasks.get(row["raw_item_id"], [])
-    return (row.get("status") == row.get("lifecycle_state") == "blocked"
-            and row.get("reason") == "unsupported_material_claim"
-            and row.get("lifecycle_reason") == "separate_publication_approval_required"
+    if (row.get("status") != "blocked" or row.get("lifecycle_state") != "blocked"
+            or row.get("lifecycle_reason") != "separate_publication_approval_required"):
+        return False
+    if row.get("reason") == "ungrounded_citation":
+        return sequence == ["rank", "claims", "claims"]
+    return (row.get("reason") == "unsupported_material_claim"
             and sequence[:1] == ["rank"] and "claims" in sequence and sequence[-1] == "verify")
 
 
@@ -580,7 +583,7 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                     or _expired_retry(error, hosted, tasks)
                     or any(row["raw_item_id"] == error["raw_item_id"] and (
                         (complete and _evidence_held(row, tasks))
-                        or (released and _claim_blocked(row, tasks))
+                        or ((complete or released) and _claim_blocked(row, tasks))
                         or _assigned_decision(row, tasks)
                         or ((complete or released) and _translation_held(row, tasks))
                         or (hosted.get("status") == "processed"
