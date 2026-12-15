@@ -734,8 +734,9 @@ async def test_live_check_works_inside_a_running_event_loop(monkeypatch):
 
 
 @pytest.mark.parametrize("second", ["ranked", "failed", "invalid", "quota"])
-@pytest.mark.parametrize("minutes", [240, 23])
-def test_queue_comparison_retry_before_any_claim(seeded, tmp_path, monkeypatch, second, minutes):
+@pytest.mark.parametrize("minutes,size", [(240, 12), (23, 12), (240, 23)])
+def test_queue_comparison_retry_before_any_claim(
+        seeded, tmp_path, monkeypatch, second, minutes, size):
     from pathlib import Path
 
     from relocant_media.ai.gemini_process import GeminiWorkerError
@@ -753,7 +754,7 @@ def test_queue_comparison_retry_before_any_claim(seeded, tmp_path, monkeypatch, 
                         url=f"https://nova.rs/check/{i}/", title=f"Vest broj {i}",
                         body=f"Detalji sektora {i}", published_at=now - timedelta(hours=1),
                         ingested_at=now - timedelta(hours=1), published_at_precision="instant")
-                for i in range(12)]
+                for i in range(size)]
         session.add_all(rows)
         session.flush()
         ids = [row.id for row in rows]
@@ -810,8 +811,10 @@ def test_queue_comparison_retry_before_any_claim(seeded, tmp_path, monkeypatch, 
     assert all(c["model"] == "fake-model" and c["task"] == "batch_preselect" for c in calls)
     assert calls[-1]["status"] == ("completed" if second in ("ranked", "invalid") else "failed")
     assert bool(report.get("queue_recovery_paused")) is (second != "ranked")
-    limit = 10 if minutes == 23 else 8
+    limit = 10 if minutes == 23 or size == 23 else 8
     assert len(set(claims)) == len(claims) == (limit if second == "ranked" else 0)
+    if size == 23 and second == "ranked":
+        assert set(ids[:2]) <= set(claims)
     diagnostics = {}
     pending, reason = _schedule_queue({"queue_series": {"kind": "recheck"}}, output,
                                       queue_only=True, calls=calls, quota=None,

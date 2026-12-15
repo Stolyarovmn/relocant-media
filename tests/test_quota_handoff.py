@@ -48,6 +48,35 @@ def database(tmp_path):
     engine.dispose()
 
 
+def test_large_queue_fills_only_free_slots_with_older_media():
+    source = {"ownership": "media", "type": "news_media",
+              "auto_publish": True, "high_risk": False}
+    pool = [{"raw_item_id": i, "source": source} for i in range(1, 21)]
+    deadlines = {i: NOW + timedelta(minutes=200 - i) for i in range(1, 21)}
+    pool[19]["source"] = {**source, "auto_publish": False}
+    pool[18]["source"] = {**source, "high_risk": True}
+    pool[17]["source"] = {**source, "ownership": "official"}
+    pool[16]["urgent_media"] = True
+    deadlines[17] = NOW + timedelta(minutes=25)
+    assert not primary_cycle._older_media(pool[:15], deadlines, NOW)
+    keys = primary_cycle._older_media(pool, deadlines, NOW)
+    assert keys[:2] == [16, 15]
+    selected = primary_cycle._recovery_pool(pool, keys)
+    assert len(selected) == 10
+    assert {16, 15, 17, 18} <= {r["raw_item_id"] for r in selected}
+    args = dict(occupied=set(range(1, 9)), review_at=NOW,
+                review_budget=timedelta(minutes=5), early_count=0, older_media=keys)
+    audit = {"status": "ranked", "deferred_ids": [*range(9, 21)]}
+    extra = primary_cycle._media_extension(pool, audit, deadlines, **args)
+    assert [r["raw_item_id"] for r in extra] == [17, 16]
+    audit["deferred_ids"] = [19, 20, 9, 13, 14]
+    extra = primary_cycle._media_extension(pool, audit, deadlines, **args)
+    assert [r["raw_item_id"] for r in extra] == [14, 13]
+    audit.update(status="fallback", error_stage="provider", error_type="GeminiWorkerError",
+                 error_phase="http_error_429")
+    assert not primary_cycle._media_extension(pool, audit, deadlines, **args)
+
+
 def test_quota_tail_order_and_budget():
     order = []
     media = {"type": "news_media", "ownership": "media"}

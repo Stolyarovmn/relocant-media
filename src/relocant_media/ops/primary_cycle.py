@@ -19,6 +19,7 @@ from relocant_media.ai.diagnostics import gemini_preselection_phase
 from relocant_media.ai.jev import jev_enabled, rank_shadow
 from relocant_media.domain.freshness import RESERVE_MIN_REMAINING
 from relocant_media.ops.candidates_cli import (
+    MEDIA_LOOKAHEAD,
     NEXT_COLLECTION_WINDOW,
     aware_datetime,
     protected_source,
@@ -82,6 +83,7 @@ def _reserve_early_media(
 def _media_extension(
     pool: list[dict[str, Any]], audit: dict[str, Any], deadlines: dict[int, datetime],
     *, occupied: set[int], review_at: datetime, review_budget: timedelta, early_count: int,
+    older_media: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Только дополнительные места после штатного отбора и проверки свежести."""
     if audit.get("status") != "ranked" and not (
@@ -112,7 +114,19 @@ def _media_extension(
     if early is not None:
         viable.remove(early)
         viable.insert(0, early)
-    return viable[:MAX_PRIMARY_ITEMS - MIXED_PASS]
+    slots = MAX_PRIMARY_ITEMS - MIXED_PASS
+    if older_media and audit.get("status") == "ranked" and len(viable) < slots:
+        # Только уже сравнённые дополнительные темы. Приоритеты первых восьми
+        # и обеих групп со сроком до 90 минут остаются без изменений.
+        spare = {row["raw_item_id"]: row for row in pool if row["raw_item_id"] in available
+                 and _public_media(row)
+                 and deadlines.get(row["raw_item_id"], review_at) >= earliest}
+        for key in older_media:
+            if key in spare and spare[key] not in viable:
+                viable.append(spare[key])
+                if len(viable) == slots:
+                    break
+    return viable[:slots]
 
 
 def _public_media(row: dict[str, Any]) -> bool:
@@ -162,15 +176,32 @@ def _offer_quota_tail(
     return offered
 
 
-def _recovery_pool(pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _older_media(pool: list[dict[str, Any]], deadlines: dict[int, datetime],
+                 until: datetime) -> list[int]:
+    """При двух полных восьмёрках заранее открыть места с ближайшими сроками."""
+    fresh = [row for row in pool if row["raw_item_id"] in deadlines and _public_media(row)
+             and row["source"].get("auto_publish") is True
+             and row["source"].get("high_risk") is False]
+    if len(fresh) < 2 * MIXED_PASS:
+        return []
+    return sorted((row["raw_item_id"] for row in fresh
+                   if deadlines[row["raw_item_id"]] > until + MEDIA_LOOKAHEAD),
+                  key=lambda key: (deadlines[key], key))
+
+
+def _recovery_pool(pool: list[dict[str, Any]], older: list[int] | None = None,
+                   ) -> list[dict[str, Any]]:
     """Сокращаем только обычную часть сравнения, сохраняя исходный порядок."""
     required = {row["raw_item_id"] for row in pool
                 if row["source"]["ownership"] != "media" or row.get("local_road_closure")
                 or row.get("local_first_attempt") or row.get("first_attempt_rescue")
                 or row.get("urgent_media") or "early_media_order" in row
                 or "first_attempt_priority" in row or "media_pressure_order" in row}
+    for key in (older or [])[:MAX_PRIMARY_ITEMS - MIXED_PASS]:
+        if len(required) < MAX_PRIMARY_ITEMS:
+            required.add(key)
     for row in pool:
-        if len(required) >= 10:
+        if len(required) >= MAX_PRIMARY_ITEMS:
             break
         required.add(row["raw_item_id"])
     return [row for row in pool if row["raw_item_id"] in required]
@@ -411,6 +442,7 @@ def run_cycle(
             protected_count = 0
             early_ids: set[int] = set()
             advanced_media_id = None
+            older_media: list[int] = []
             pressure_media_id = None
             if preselect is not None:
                 next_stage("batch_preselection")
@@ -502,8 +534,10 @@ def run_cycle(
                     for row in pool:
                         if "media_pressure_order" in row:
                             row["after_gemini_failure"] = True
+                if extend_media and prioritize_expiring and deadlines and limit == MIXED_PASS:
+                    older_media = _older_media(pool, deadlines, aware_datetime(window["until"]))
                 if queue_check:
-                    pool = _recovery_pool(pool)
+                    pool = _recovery_pool(pool, older_media)
                 selected, audit = preselect(pool, batch_slots)
                 if advanced_media_id is None:
                     advanced_media_id = audit.get("advanced_media_id")
@@ -643,6 +677,7 @@ def run_cycle(
                     occupied={row["raw_item_id"] for row in manifest["candidates"]},
                     review_at=now + timedelta(seconds=monotonic() - cycle_started),
                     review_budget=review_budget, early_count=manifest["early_media_count"],
+                    older_media=older_media,
                 )
                 if extra:
                     extra_ids = {row["raw_item_id"] for row in extra}
