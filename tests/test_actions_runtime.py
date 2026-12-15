@@ -1853,6 +1853,69 @@ def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
         target[key] = original
 
 
+def test_failed_comparison_and_only_the_verified_media_tail_unclaimed(tmp_path):
+    # №22848. Одна тема ждёт проверки доказательств, три темы ещё не захватывались.
+    report = _busy_report(170)
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx"} for i in range(1, 6)]
+    calls = [{"provider": "gemini", "task": task, "status": "failed",
+              "error_phase": "http_error_5xx"} for task in ["batch_preselect"] + ["rank"] * 5]
+    calls[4:4] = [{"provider": "gemini", "task": "audit_rejection", "status": "completed"}] * 2
+    review = ["rank", "claims", "verify", "draft"]
+    approval = "separate_publication_approval_required"
+    held = "selection_ungrounded_evidence"
+    policy = "policy_requires_human_review"
+    owner = "waiting_for_owner_review_preparation"
+    reject = "fallback_editorial_rejection"
+    rows = []
+    offset = 0
+    for key, status, reason, state, why, tasks in [
+        (7, "human_review", held, "waiting", held, ["rank", "rank"]),
+        (1, "skipped", "ranking_rejected", "blocked", approval, ["rank"]),
+        (2, "human_review", policy, "blocked", approval, review),
+        (3, "skipped", "ranking_rejected", "blocked", reject, ["rank"]),
+        (4, "skipped", "ranking_rejected", "blocked", reject, ["rank"]),
+        (5, "human_review", policy, "waiting", owner, ["rank", *review]),
+        (6, "human_review", policy, "waiting", owner, [*review, "draft"]),
+    ]:
+        rows.append({"raw_item_id": key, "status": status, "reason": reason,
+                     "lifecycle_state": state, "lifecycle_reason": why,
+                     "call_offset": offset, "call_count": len(tasks)})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+        offset += len(tasks)
+    assert offset == 19
+    reserve = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+               "materials": rows, "model_calls": 19, "not_started_count": 3,
+               "packet_sizes": [5, 5], "omitted": {str(i): "reserve_stopped" for i in (8, 9, 10)}}
+    batch = {"status": "fallback", "error_stage": "provider", "error_type": "GeminiWorkerError",
+             "error_phase": "http_error_5xx", "submitted_count": 27,
+             "full_review_ids": [1, 2, 3, 6, 7, 4, 5, 8, 9, 10]}
+    report.update(processing_errors=errors, processed_raw_item_ids=[6, 7],
+                  first_attempts={"started": 5}, lifecycle_fallback_ids=[6, 7, 8, 9, 10],
+                  error_media_tail_ids=[8, 9, 10], error_media_tail_count=3,
+                  extension_stop="errors", hosted_gpt_fallback=reserve, batch_preselection=batch)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert "settled_reserve" not in ready["queue_series"]
+    gate = runtime.queue_cadence.can_recheck
+    assert not gate(report, calls[1:], None)
+    assert not gate(report, calls, {"reports": []})
+    for target, key, wrong in (
+        (batch, "error_phase", "http_error_429"), (batch, "error_stage", "response"),
+        (batch, "full_review_ids", list(range(1, 10))), (rows[0], "reason", "other"),
+        (rows[0], "lifecycle_state", "processing"), (rows[0], "call_offset", 1),
+        (calls[8], "task", "verify"), (calls[-1], "status", "failed"),
+        (reserve, "stop_reason", "time_budget"), (reserve, "omitted", {}),
+        (report, "error_media_tail_ids", [8, 9, 11]), (report, "queue_only", True),
+    ):
+        original = target[key]
+        target[key] = wrong
+        assert not gate(report, calls, None)
+        target[key] = original
+
+
 def test_confirm_blocked_citation_inside_a_mixed_reserve_packet(tmp_path):
     # №22831. Сравнение, пять карточек и один аудит получили HTTP 5xx.
     report = _busy_report(169)

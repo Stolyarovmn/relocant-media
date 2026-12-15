@@ -464,7 +464,7 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
         full = batch.get("full_review_ids") if isinstance(batch, dict) else None
         processed = report.get("processed_raw_item_ids")
         if (len(failed) != 5 or report.get("extension_stop") != "errors"
-                or ranking_result(report) != "ranked"
+                or ranking_result(report) not in ("ranked", "http_error_5xx")
                 or not isinstance(tail, list) or not all(type(i) is int and i > 0 for i in tail)
                 or len(tail) != len(set(tail))
                 or type(report.get("error_media_tail_count")) is not int
@@ -480,8 +480,8 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
     if (not tasks.keys() <= group or len(stopped) != left
             or hosted.get("omitted") != {str(i): "reserve_stopped" for i in stopped}
             or not all(row["raw_item_id"] == released or _assigned_decision(row, tasks)
-                       or _claim_blocked(row, tasks)
-                       or (released is not None and _translation_held(row, tasks))
+                       or _claim_blocked(row, tasks) or _evidence_held(row, tasks)
+                       or _translation_held(row, tasks)
                        for row in hosted["materials"])):
         return set()
     # Возвращённая попытка тоже остаётся вне дополнительного отбора.
@@ -520,7 +520,7 @@ def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: in
         if (len(matches) != 1 or type(matches[0]["raw_item_id"]) is not int
                 or (matches[0].get("lifecycle_state") != "blocked"
                     and not _assigned_decision(matches[0], tasks)
-                    and not (_complete_reserve(report.get("hosted_gpt_fallback", {}), tasks)
+                    and not ((stopped or _complete_reserve(report["hosted_gpt_fallback"], tasks))
                              and _evidence_held(matches[0], tasks)))):
             return False
     return True
@@ -582,7 +582,7 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                     or resolved_by_reserve(hosted, error["raw_item_id"], calls)
                     or _expired_retry(error, hosted, tasks)
                     or any(row["raw_item_id"] == error["raw_item_id"] and (
-                        (complete and _evidence_held(row, tasks))
+                        ((complete or released) and _evidence_held(row, tasks))
                         or ((complete or released) and _claim_blocked(row, tasks))
                         or _assigned_decision(row, tasks)
                         or ((complete or released) and _translation_held(row, tasks))
@@ -720,7 +720,7 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
         # пробу только при решениях по всем пяти и точном незахваченном остатке.
         all_decided = (bool(stopped) and report.get("processed_raw_item_ids") == []
                        and len(errors) == 5 and report.get("extension_stop") == "errors"
-                       and not phase and all(e["raw_item_id"] in tasks for e in errors)
+                       and all(e["raw_item_id"] in tasks for e in errors)
                        and not any(e["raw_item_id"] in stopped for e in errors)
                        and isinstance(report.get("first_attempts"), dict)
                        and report["first_attempts"].get("started") == 5)
