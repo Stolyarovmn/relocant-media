@@ -1208,10 +1208,25 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
             diagnostics["comparison_retry"] = batch["retry_reason"]
     done = 0
     if queue_only:
-        # Серия проверена при выборе запуска. Старые одиночные проходы и
-        # проверка после сбоя никогда не продлевают сами себя.
-        if previous.get("kind") == "recheck" and report.get("queue_recovery_paused"):
-            return False, "gemini_recheck_paused"
+        # Новую пробу не назначаем. Если восстановление доказано, допустим
+        # один обычный смешанный разбор в оставшееся время прежнего окна.
+        if previous.get("kind") == "recheck":
+            if report.get("queue_recovery_paused"):
+                return False, "gemini_recheck_paused"
+            start = ready.get("last_editorial_at")
+            finished = ready.get("finished_at")
+            if (quota is not None or _failed_calls(calls) or previous.get("done") != 0
+                    or not isinstance(start, str) or previous.get("full") != start
+                    or not isinstance(finished, str)):
+                return False, "queue_pass_complete"
+            eligible, reason = _queue_eligibility(report, calls=calls, series=True)
+            if not eligible or not queue_cadence.completed_recheck(report, calls, reason):
+                return False, "queue_pass_complete"
+            if not queue_cadence.has_time_for_extra(start, finished):
+                return False, "queue_window_closed"
+            ready["queue_series"] = {"kind": "after_recheck", "full": start, "done": 1,
+                                     "last": finished}
+            return True, "queue_after_recovery"
         if previous.get("kind") != "backlog":
             return False, "queue_pass_complete"
         done = previous["done"] + 1
