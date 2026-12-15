@@ -195,6 +195,15 @@ def run_hosted_fallback(
                                           "reason": "cycle_budget_exhausted",
                                           "lifecycle_state": state["state"],
                                           "lifecycle_reason": state["reason"]})
+                        if (str(error) == "call_budget" and model_calls
+                                and state["state"] == "waiting"
+                                and state.get("next_action") == "retry_prepare"
+                                and state.get("reason") == "processing_error"
+                                and state.get("fallback_attempts") == 0
+                                and state.get("fallback_reply_lease") is None
+                                and state.get("attempt_kind") is None):
+                            materials[-1].update(retry_released=True, call_offset=offset,
+                                                 call_count=model_calls() - offset)
                     else:
                         materials.append({"raw_item_id": raw_id, "status": "failed",
                                           "reason": "claim_lost"})
