@@ -311,11 +311,7 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
     for row in rows:
         ready = row.get("status") == "ready" and row.get("lifecycle_state") == "ready"
         # Решение о ручной проверке сохраняется. К этой теме больше не обращаемся.
-        held = (finished and row.get("status") == "human_review"
-                and row.get("reason") == "selection_ungrounded_evidence"
-                and row.get("lifecycle_reason") == row["reason"]
-                and row.get("lifecycle_state") == "waiting"
-                and tasks[row["raw_item_id"]][:1] == ["rank"])
+        held = finished and _evidence_held(row, tasks)
         if not ready and not held and not _assigned_decision(row, tasks):
             return None
     if finished:
@@ -336,6 +332,28 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
             or hosted["not_started_count"] != len(pending)):
         return None
     return target
+
+
+def _complete_reserve(hosted: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+    return (bool(tasks) and hosted.get("status") == "processed" and not hosted.get("stop_reason")
+            and not hosted.get("omitted") and not hosted.get("not_started_count")
+            and hosted.get("packet_sizes") == [
+                min(5, len(tasks) - i) for i in range(0, len(tasks), 5)])
+
+
+def _evidence_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+    return (row.get("status") == "human_review"
+            and row.get("reason") == row.get("lifecycle_reason") == "selection_ungrounded_evidence"
+            and row.get("lifecycle_state") == "waiting"
+            and tasks.get(row["raw_item_id"], [])[:1] == ["rank"])
+
+
+def _claim_blocked(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+    sequence = tasks.get(row["raw_item_id"], [])
+    return (row.get("status") == row.get("lifecycle_state") == "blocked"
+            and row.get("reason") == "unsupported_material_claim"
+            and row.get("lifecycle_reason") == "separate_publication_approval_required"
+            and sequence[:1] == ["rank"] and "claims" in sequence and sequence[-1] == "verify")
 
 
 def _assigned_decision(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
@@ -459,6 +477,7 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
     if (not tasks.keys() <= group or len(stopped) != left
             or hosted.get("omitted") != {str(i): "reserve_stopped" for i in stopped}
             or not all(row["raw_item_id"] == released or _assigned_decision(row, tasks)
+                       or _claim_blocked(row, tasks)
                        or (released is not None and _translation_held(row, tasks))
                        for row in hosted["materials"])):
         return set()
@@ -497,7 +516,9 @@ def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: in
         matches = [row for row in materials if row.get("raw_item_id") == raw_id]
         if (len(matches) != 1 or type(matches[0]["raw_item_id"]) is not int
                 or (matches[0].get("lifecycle_state") != "blocked"
-                    and not _assigned_decision(matches[0], tasks))):
+                    and not _assigned_decision(matches[0], tasks)
+                    and not (_complete_reserve(report.get("hosted_gpt_fallback", {}), tasks)
+                             and _evidence_held(matches[0], tasks)))):
             return False
     return True
 
@@ -519,6 +540,23 @@ def _closed_after_last_attempt(error: dict[str, Any], row: dict[str, Any],
             and tasks.get(key, [])[:1] == ["rank"])
 
 
+def _expired_retry(error: dict[str, Any], hosted: dict[str, Any],
+                   tasks: dict[int, list[str]]) -> bool:
+    """Закрытый повтор не является решением GPT и не возвращается в отбор."""
+    before = error.get("lifecycle_at_error")
+    key = error["raw_item_id"]
+    return (bool(tasks) and key not in tasks and error.get("scope") == "gemini_5xx"
+            and hosted.get("status") == "processed" and not hosted.get("stop_reason")
+            and not hosted.get("not_started_count")
+            and hosted.get("omitted") == {str(key): "not_pending"}
+            and hosted.get("packet_sizes") == [
+                min(5, len(tasks) - i) for i in range(0, len(tasks), 5)]
+            and isinstance(before, dict) and before.get("state") == "blocked"
+            and before.get("reason") == "fallback_deadline_exceeded"
+            and type(before.get("attempts")) is int and before["attempts"] == 2
+            and type(before.get("fallback_attempts")) is int and before["fallback_attempts"] == 0)
+
+
 def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
                      tasks: dict[int, list[str]], stopped: set[int] | None = None) -> bool:
     """При массовом сбое проверяем каждое решение резерва до разрешения пробы."""
@@ -532,20 +570,18 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
     failed = [error["raw_item_id"] for error in errors]
     materials = hosted.get("materials", [])
     reserved = [row.get("raw_item_id") for row in materials]
-    # Перевод остаётся обязательным для своей карточки. В полном пакете
-    # проверяем отсутствие пропусков и точную привязку всех вызовов.
-    complete = (hosted.get("status") == "processed" and not hosted.get("stop_reason")
-                and not hosted.get("omitted") and not hosted.get("not_started_count")
-                and len(tasks) == len(materials) and hosted.get("packet_sizes") == [
-                    min(5, len(tasks) - i) for i in range(0, len(tasks), 5)])
+    complete = _complete_reserve(hosted, tasks)
     released = bool(stopped) and hosted.get("status") == "budget_or_provider_unavailable"
     return (len(set(processed + failed)) == len(processed) + len(failed)
             and all(type(i) is int and i > 0 for i in reserved)
             and len(set(reserved)) == len(reserved)
             and all(error["raw_item_id"] in (stopped or ())
                     or resolved_by_reserve(hosted, error["raw_item_id"], calls)
+                    or _expired_retry(error, hosted, tasks)
                     or any(row["raw_item_id"] == error["raw_item_id"] and (
-                        _assigned_decision(row, tasks)
+                        (complete and _evidence_held(row, tasks))
+                        or (released and _claim_blocked(row, tasks))
+                        or _assigned_decision(row, tasks)
                         or ((complete or released) and _translation_held(row, tasks))
                         or (hosted.get("status") == "processed"
                             and _closed_after_last_attempt(error, row, tasks)))
@@ -677,9 +713,18 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
         comparisons = [call for call in calls
                        if isinstance(call, dict) and call.get("task") == "batch_preselect"]
         failed_order = bool(stopped) and phase == "http_error_5xx"
+        # Пять свежих попыток могли занять начало отбора целиком. Допускаем
+        # пробу только при решениях по всем пяти и точном незахваченном остатке.
+        all_decided = (bool(stopped) and report.get("processed_raw_item_ids") == []
+                       and len(errors) == 5 and report.get("extension_stop") == "errors"
+                       and not phase and all(e["raw_item_id"] in tasks for e in errors)
+                       and not any(e["raw_item_id"] in stopped for e in errors)
+                       and isinstance(report.get("first_attempts"), dict)
+                       and report["first_attempts"].get("started") == 5)
         if (not tasks or not expected or any(kind != "http_error_5xx" for kind in expected)
                 or (not failed_order and ranking_result(report) != "ranked")
-                or not made_progress(report, calls) or not report.get("processed_raw_item_ids")
+                or not made_progress(report, calls)
+                or not (all_decided or report.get("processed_raw_item_ids"))
                 or len(comparisons) != 1 or comparisons[0].get("provider") != "gemini"
                 or comparisons[0].get("status") != ("failed" if failed_order else "completed")):
             return "reserve_unconfirmed"
