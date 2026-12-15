@@ -623,11 +623,19 @@ def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: in
         if raw_id in stopped:
             continue
         matches = [row for row in materials if row.get("raw_item_id") == raw_id]
-        if (len(matches) != 1 or type(matches[0]["raw_item_id"]) is not int
-                or (matches[0].get("lifecycle_state") != "blocked"
-                    and not _assigned_decision(matches[0], tasks)
-                    and not ((stopped or _complete_reserve(report["hosted_gpt_fallback"], tasks))
-                             and _evidence_held(matches[0], tasks)))):
+        if len(matches) != 1 or type(matches[0]["raw_item_id"]) is not int:
+            return False
+        row = matches[0]
+        if row.get("lifecycle_state") == "blocked" or _assigned_decision(row, tasks):
+            continue
+        complete = _complete_reserve(report["hosted_gpt_fallback"], tasks)
+        if (stopped or complete) and _evidence_held(row, tasks):
+            continue
+        # Оценка и её коррекция не дали обоснования. Карточка остаётся
+        # на проверке. Сверяем завершение всего пакета и обе оценки.
+        if not (complete and tasks.get(raw_id) == ["rank", "rank"]
+                and row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting"
+                and row.get("reason") == row.get("lifecycle_reason") == "selection_brief_missing"):
             return False
     return True
 

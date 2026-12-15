@@ -1768,6 +1768,49 @@ def test_one_mixed_pass_after_productive_recheck(tmp_path, isolated):
         assert not schedule(state(), report, calls)[0]
 
 
+def test_audit_held_without_selection_brief_keeps_other_first_attempts(tmp_path):
+    # №22901. Два первичных отказа провайдера и один сбой проверки отказа.
+    report = _busy_report(152)
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx"} for i in (1, 2)]
+    calls = [{"provider": "gemini", "status": "completed", "task": "batch_preselect"}]
+    calls.extend({"provider": "gemini", "status": "failed", "error_phase": "http_error_5xx",
+                  "task": task} for task in ("rank", "audit_rejection", "rank"))
+    calls.extend({"provider": "gemini", "status": "completed", "task": "rank"} for _ in range(7))
+    calls.extend({"provider": "openai", "status": "completed", "task": "rank"} for _ in range(4))
+    rows = [{"raw_item_id": i, "call_offset": i-1, "call_count": 1, "status": "skipped",
+             "reason": "ranking_rejected", "lifecycle_state": "blocked",
+             "lifecycle_reason": "separate_publication_approval_required"} for i in (1, 2)]
+    rows.append({"raw_item_id": 3, "call_offset": 2, "call_count": 2, "status": "human_review",
+                 "reason": "selection_brief_missing", "lifecycle_state": "waiting",
+                 "lifecycle_reason": "selection_brief_missing"})
+    hosted = {"materials": rows, "status": "processed", "model_calls": 4, "packet_sizes": [3]}
+    report.update(processing_errors=errors, first_attempts={"started": 9},
+                  processed_raw_item_ids=list(range(3, 11)), deferred_audit_ids=[3],
+                  lifecycle_fallback_ids=[3], hosted_gpt_fallback=hosted,
+                  batch_preselection={"status": "ranked", "submitted_count": 24})
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert ready["queue_series"]["kind"] == "recheck"
+    gate = runtime.queue_cadence.can_recheck
+    assert not gate(report, calls[:-1], None)
+    assert not gate(report, calls, {"reports": []})
+    assert not gate({**report, "lifecycle_fallback_ids": []}, calls, None)
+    for target, field, wrong in (
+        (hosted, "packet_sizes", [2]), (rows[0], "raw_item_id", 11),
+        (rows[2], "status", "failed"), (rows[2], "call_offset", 1),
+        (rows[2], "lifecycle_state", "processing"), (rows[2], "reason", "other"),
+        (rows[2], "lifecycle_reason", "other"), (calls[-1], "task", "draft"),
+        (calls[-2], "status", "failed"),
+    ):
+        previous = target[field]
+        target[field] = wrong
+        assert not gate(report, calls, None)
+        target[field] = previous
+
+
 def _owner_handoff_after_recheck():
     # №22900. После одного 5xx та же модель продолжила оценку других новостей.
     report, calls = _recovered_http_report()
