@@ -1853,6 +1853,65 @@ def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
         target[key] = original
 
 
+def test_complete_reserve_with_a_translation_hold_can_check_other_topics(tmp_path):
+    # №22746. Пять сбоев на материалах и один на аудите, два пакета, 22 вызова.
+    report = _busy_report(129)
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx"} for i in range(1, 6)]
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "status": "failed", "error_phase": "http_error_5xx",
+                  "task": task} for task in (
+                      "claims", "rank", "rank", "audit_rejection", "rank", "rank"))
+    review = ["rank", "claims", "verify", "draft"]
+    translation = "draft_requires_russian_translation"
+    approval = "separate_publication_approval_required"
+    skipped = ("skipped", "ranking_rejected", "blocked", approval, ["rank"])
+    policy = "policy_requires_human_review"
+    cases = [
+        ("human_review", translation, "waiting", translation, [
+            *review, "draft", "independent_facts", "independent_utility", "repair_draft"]),
+        ("skipped", "ranking_rejected", "blocked", "fallback_editorial_rejection", ["rank"]),
+        skipped,
+        ("human_review", "selection_brief_missing", "blocked", approval, ["rank", "rank"]),
+        ("human_review", policy, "blocked", approval, review),
+        skipped, skipped,
+        ("human_review", policy, "waiting", "waiting_for_owner_review_preparation", review),
+    ]
+    rows = []
+    offset = 0
+    for key, (status, reason, state, why, tasks) in enumerate(cases, 1):
+        rows.append({"raw_item_id": key, "status": status, "reason": reason,
+                     "lifecycle_state": state, "lifecycle_reason": why,
+                     "call_offset": offset, "call_count": len(tasks)})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+        offset += len(tasks)
+    assert offset == 22
+    reserve = {"status": "processed", "materials": rows, "model_calls": 22, "packet_sizes": [5, 3]}
+    report.update(processing_errors=errors, processed_raw_item_ids=[6, 9, 10],
+                  batch_preselection={"status": "ranked", "submitted_count": 26},
+                  lifecycle_fallback_ids=[6, 7, 8], deferred_audit_ids=[6],
+                  extension_stop="errors", hosted_gpt_fallback=reserve)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert "settled_reserve" not in ready["queue_series"]
+    gate = runtime.queue_cadence.can_recheck
+    for target, key, wrong in (
+        (rows[0], "lifecycle_reason", "other"), (rows[0], "reason", "other"),
+        (rows[0], "status", "waiting"), (rows[0], "lifecycle_state", "processing"),
+        (rows[0], "raw_item_id", 9), (rows[1], "call_offset", 7),
+        (calls[12], "task", "rank"), (calls[13], "task", "rank"),
+        (calls[-1], "status", "failed"), (reserve, "packet_sizes", [5, 2]),
+    ):
+        original = target[key]
+        target[key] = wrong
+        assert not gate(report, calls, None)
+        target[key] = original
+    reserve["omitted"] = {"8": "reserve_stopped"}
+    assert not gate(report, calls, None)
+
+
 def test_only_local_budget_stop_with_released_primary_retry_allows_other_topics(tmp_path):
     # №22724. Вызов №25 остановлен до отправки, одна карточка требует перевода.
     report = _busy_report(119)
