@@ -48,7 +48,9 @@ def database(tmp_path):
     engine.dispose()
 
 
-@pytest.mark.parametrize("problem", ["none", "mixed", "order", "busy", "disabled"])
+@pytest.mark.parametrize("problem", [
+    "none", "mixed", "order", "busy", "disabled", "unconfirmed",
+])
 def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
         database, tmp_path, monkeypatch, problem):
     class Clock(datetime):
@@ -79,6 +81,8 @@ def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
         if len(calls) <= 2:
             return {"status": "skipped"}
         error = worker.GeminiWorkerError()
+        if problem != "unconfirmed":
+            error.call_started_at = NOW.isoformat()
         error.phase = "http_error_429" if problem == "mixed" and len(calls) == 7 else (
             "http_error_5xx")
         raise error
@@ -102,6 +106,7 @@ def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
     if problem != "none":
         assert "error_media_tail_count" not in report and "error_media_tail_ids" not in report
         return
+    assert report.get("error_media_tail_count") == 3, report
     offered = report["error_media_tail_ids"]
     assert report["error_media_tail_count"] == len(offered) == 3
     assert offered == sorted(set(report["batch_preselection"]["full_review_ids"]) - set(calls))
