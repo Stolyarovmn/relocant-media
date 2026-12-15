@@ -1856,6 +1856,7 @@ def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
 def test_failed_comparison_and_only_the_verified_media_tail_unclaimed(tmp_path):
     # №22848. Одна тема ждёт проверки доказательств, три темы ещё не захватывались.
     report = _busy_report(170)
+    report["queue_only"] = False
     errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
                "error_phase": "http_error_5xx"} for i in range(1, 6)]
     calls = [{"provider": "gemini", "task": task, "status": "failed",
