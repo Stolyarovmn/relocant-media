@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,9 +14,9 @@ from test_gpt_fallback_service import NOW, package_for_request, seed_fallback
 
 from relocant_media.ai import gemini_process as worker
 from relocant_media.ai.model_roles import RoleRoutedProvider
-from relocant_media.ai.openai_responses import OpenAIQuotaUnavailable
+from relocant_media.ai.openai_responses import OpenAIQuotaUnavailable, OpenAIResponsesProvider
 from relocant_media.ingestion.persistence import sync_source
-from relocant_media.ops import primary_cycle
+from relocant_media.ops import hosted_gpt_fallback, primary_cycle, server_cycle
 from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.gpt_fallback import (
@@ -155,8 +156,57 @@ def test_offer_remaining_media_only_during_real_pause(
             assert [len(p["candidates"]) for p in packets] == [5, 5]
             ids = {row["raw_item_id"] for p in packets for row in p["candidates"]}
             assert ids == set(deadlines)
+            selected = HostedSelection(resume_ids=frozenset(offered[:2]))
+            packets = build_hosted_requests(
+                session, now=NOW, cycle_id=report["run_id"], current_only=True,
+                minimum_response_time=timedelta(minutes=5), selection=selected,
+            )
+            assert [r["raw_item_id"] for p in packets for r in p["candidates"]] == offered[:2]
+            assert not build_hosted_requests(
+                session, now=NOW, cycle_id=report["run_id"] + 1, current_only=False,
+                minimum_response_time=timedelta(minutes=5), selection=selected,
+            )
+    if offered and fresh:
+        _check_reserve_window(database, tmp_path, monkeypatch, report["run_id"], offered)
     runtime.now = NOW + timedelta(seconds=61)
     assert set(offered) <= set(runtime.reconcile().due_ids)
+
+
+def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW + timedelta(minutes=10)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Запрещены сбор, Gemini и доставка")
+
+    def unavailable(self):
+        raise OpenAIQuotaUnavailable()
+
+    output = tmp_path / "reserve"
+    monkeypatch.setenv("DATABASE_URL", str(database.url))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    monkeypatch.setenv("EDITORIAL_SEND_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_MODEL", "fake-model")
+    monkeypatch.setattr(hosted_gpt_fallback, "datetime", Clock)
+    monkeypatch.setattr(server_cycle, "datetime", Clock)
+    monkeypatch.setattr(server_cycle, "collect_sources", forbidden)
+    monkeypatch.setattr(server_cycle, "IsolatedGeminiProvider", forbidden)
+    monkeypatch.setattr(server_cycle, "publish_pending", forbidden)
+    monkeypatch.setattr(OpenAIResponsesProvider, "check_access", unavailable)
+    monkeypatch.setattr(sys, "argv", ["server-cycle", "--queue-only", "--output", str(output),
+                                     "--queue-reserve", str(origin), *map(str, offered[:2])])
+    server_cycle.main()
+    result = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
+    assert result["queue_only"] and not result["window_complete"] and result["run_id"] != origin
+    assert result["processed_raw_item_ids"] == result["sent_message_ids"] == []
+    hosted = result["hosted_gpt_fallback"]
+    assert hosted["status"] == "provider_quota_exceeded" and hosted["packet_sizes"] == [2]
+    with pytest.raises(ValueError, match="сменился"):
+        server_cycle._reserve_window(database, tmp_path / "again", origin)
 
 
 def test_429_is_counted_once_and_next_material_can_use_verified_reserve(

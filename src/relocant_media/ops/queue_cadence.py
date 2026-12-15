@@ -41,7 +41,8 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
     done = series.get("done")
     kind = series.get("kind")
     if (type(done) is not int or not 0 <= done < MAX_EXTRA_PASSES
-            or kind not in ("backlog", "recheck") or (kind == "recheck" and done)):
+            or kind not in ("backlog", "recheck", "reserve") or (kind != "backlog" and done)
+            or (kind == "reserve" and not valid_reserve_target(series.get("target")))):
         return False
     try:
         last = datetime.fromisoformat(series["last"])
@@ -103,6 +104,55 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
         offset += size
         result[key] = [item["task"] for item in reserve[start:offset]]
     return result if offset == count and len(result) <= MAX_PRIMARY_ITEMS else {}
+
+
+def valid_reserve_target(target: object) -> bool:
+    """Номер исходного цикла и только те номера, до которых резерв не дошёл."""
+    return (isinstance(target, list) and 2 <= len(target) <= MAX_PRIMARY_ITEMS
+            and all(type(i) is int and 0 < i < 2**63 for i in target)
+            and len(set(target[1:])) == len(target) - 1)
+
+
+def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
+    """Один отдельный проход без Gemini при подтверждённом исчерпании вызовов GPT."""
+    hosted = report.get("hosted_gpt_fallback")
+    offered = report.get("quota_fallback_ids")
+    if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
+            or report.get("scope_limited") or report.get("submissions_only")
+            or report.get("processing_errors") != [] or report.get("processed_raw_item_ids") != []
+            or gemini_preselection_phase(report) != "http_error_429"
+            or not isinstance(offered, list) or not 1 < len(offered) <= MAX_PRIMARY_ITEMS
+            or not all(type(i) is int and i > 0 for i in offered)
+            or len(set(offered)) != len(offered)
+            or report.get("quota_fallback_count") != len(offered)
+            or not isinstance(hosted, dict) or hosted.get("stop_reason") != "call_budget"
+            or hosted.get("status") != "budget_or_provider_unavailable"
+            or not calls or not isinstance(calls[0], dict)
+            or calls[0].get("provider") != "gemini" or calls[0].get("task") != "batch_preselect"
+            or calls[0].get("status") != "failed"
+            or calls[0].get("error_phase") != "http_error_429"):
+        return None
+    rows = hosted.get("materials")
+    if (not isinstance(rows, list) or not 0 < len(rows) < len(offered)
+            or any(not isinstance(row, dict) for row in rows)):
+        return None
+    tasks = _reserve_tasks(hosted, calls)
+    if (not tasks or len(calls) != hosted["model_calls"] + 1
+            or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS
+            or not tasks.keys() <= set(offered)):
+        return None
+    for row in rows:
+        ready = row.get("status") == "ready" and row.get("lifecycle_state") == "ready"
+        if not ready and not _assigned_decision(row, tasks):
+            return None
+    pending = [i for i in offered if i not in tasks]
+    target = [report.get("run_id", 0), *pending]
+    if (not valid_reserve_target(target)
+            or hosted.get("omitted") != {str(i): "reserve_stopped" for i in pending}
+            or type(hosted.get("not_started_count")) is not int
+            or hosted["not_started_count"] != len(pending)):
+        return None
+    return target
 
 
 def _assigned_decision(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:

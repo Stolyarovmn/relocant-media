@@ -1254,6 +1254,13 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     if (isolated and reason != "recovered_rank_5xx"
             and report["processing_errors"][0].get("excluded_from_queue") is not True):
         available -= 1
+    if not queue_only and (target := queue_cadence.reserve_target(report, calls)):
+        full = ready["last_editorial_at"]
+        ready["queue_series"] = {"kind": "reserve", "full": full, "last": full,
+                                 "done": 0, "target": target}
+        if diagnostics is not None:
+            diagnostics["reserve_pending_count"] = len(target) - 1
+        return True, "reserve_call_budget"
     if gate == "eligible":
         kind = "recheck"
     elif (pending and (reason == "backlog" or isolated)
@@ -1371,6 +1378,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     _runtime_phase("state_read_verified")
     queue_only = False
     queue_first = queue_check = False
+    reserve_target: list[int] = []
     if mode == "auto":
         now = datetime.now(UTC)
         queue_only = queue_pass_due(state, now)
@@ -1379,7 +1387,10 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             if "queue_series" in state:
                 series = state["queue_series"]
                 queue_check = series["kind"] == "recheck"
-                queue_first = series["done"] in (0, 2)
+                if series["kind"] == "reserve":
+                    reserve_target = series["target"]
+                else:
+                    queue_first = series["done"] in (0, 2)
             _runtime_phase("queue_pass_selected")
     slot = (due_digest_slot(datetime.now(UTC)) if mode in {"digest", "editorial", "intake"}
             and environment.get("GITHUB_ACTIONS") == "true"
@@ -1590,6 +1601,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                 command.append("--queue-first")
             if queue_check:
                 command.append("--queue-check")
+            if reserve_target:
+                command.extend(["--queue-reserve", *map(str, reserve_target)])
         if mode == "discovery":
             command.append("--submissions-only")
             env["EDITORIAL_PRIVATE_FEEDBACK_ENABLED"] = "false"
@@ -1699,6 +1712,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     quota_observation = private_quota_observation(run_dir)
     queue_reason = "cycle_unavailable"
     queue_diagnostics: dict[str, Any] = {}
+    if reserve_target:
+        queue_diagnostics["reserve_only_count"] = len(reserve_target) - 1
     calls = last_cycle.get("ai_calls") if isinstance(last_cycle, dict) else None
     model_failure = observation_failed or _failed_calls(calls)
     if mode == "editorial":
@@ -1743,7 +1758,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             "number": state.get("queue_series", {}).get("done", 0) + 1 if queue_only else 0}}),
             flush=True)
         _report_hosted_gpt(run_dir)
-    if (mode in {"editorial", "drain"} and code == 0
+    if (mode in {"editorial", "drain"} and code == 0 and not reserve_target
             and environment.get("GITHUB_ACTIONS") == "true"
             and environment.get("EDITORIAL_STORAGE_BACKEND") == "ssh"
             and isinstance(drive, SSHStateClient)):

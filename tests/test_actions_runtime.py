@@ -1713,6 +1713,77 @@ def test_large_queue_alternates_with_intake_and_preserves_full_clock(
             assert not store.state["queue_pass_pending"]
 
 
+def _reserve_stop():
+    # №22491. Десять предложений, четыре решения, для пятого не хватает вызовов.
+    calls = [{"provider": "gemini", "status": "failed", "error_phase": "http_error_429",
+              "task": "batch_preselect", "quota": {"retry_seconds": 55}}]
+    rows = []
+    for i, size in enumerate((1, 4, 13, 1), 1):
+        rows.append({"raw_item_id": i, "status": "human_review", "lifecycle_state": "blocked",
+                     "lifecycle_reason": "separate_publication_approval_required",
+                     "call_offset": len(calls) - 1, "call_count": size})
+        calls.extend({"provider": "openai", "status": "completed", "task": task}
+                     for task in ["rank", *(["claims"] * (size - 1))])
+    rows[-1].update(status="skipped", reason="ranking_rejected",
+                    lifecycle_reason="fallback_editorial_rejection")
+    report = _busy_report(2)
+    report.update(processed_raw_item_ids=[], quota_deferred_count=10, quota_fallback_count=10,
+                  quota_fallback_ids=list(range(1, 11)), first_attempts={"started": 0},
+                  batch_preselection={"status": "fallback", "error_phase": "http_error_429",
+                                      "error_type": "GeminiWorkerError", "error_stage": "provider"},
+                  hosted_gpt_fallback={
+                      "status": "budget_or_provider_unavailable", "model_calls": 19,
+                      "stop_reason": "call_budget", "materials": rows,
+                      "packet_sizes": [5, 5], "not_started_count": 6,
+                      "omitted": {str(i): "reserve_stopped" for i in range(5, 11)}})
+    return report, calls
+
+
+def test_separate_reserve_once_after_intake(context, tmp_path, monkeypatch, capsys):
+    store, _ = context
+    clock = [datetime.now(UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(runtime, "datetime", Clock)
+    report, calls = _reserve_stop()
+    commands = _queue_worker(monkeypatch, report, calls)
+    assert execute(context, tmp_path / "full", monkeypatch, mode="auto") == 0
+    assert store.state["queue_series"]["kind"] == "reserve"
+    clock[0] += timedelta(minutes=5)
+    assert execute(context, tmp_path / "intake", monkeypatch, mode="auto") == 0
+    assert commands[-1][2].endswith("intake_batch")
+    clock[0] += timedelta(minutes=5)
+    assert execute(context, tmp_path / "reserve", monkeypatch, mode="auto") == 0
+    cmd = commands[-1]
+    assert cmd[cmd.index("--queue-only"):] == [
+        "--queue-only", "--queue-reserve", "213", "5", "6", "7", "8", "9", "10"]
+    assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+    assert '"reserve_only_count": 6' in capsys.readouterr().out
+
+
+def test_reserve_requires_complete_call_and_outcome_evidence():
+    report, calls = _reserve_stop()
+    target = runtime.queue_cadence.reserve_target
+    assert target(report, calls) == [213, 5, 6, 7, 8, 9, 10]
+    hosted = report["hosted_gpt_fallback"]
+    rows = hosted["materials"]
+    for change in ({"stop_reason": "time_budget"}, {"status": "provider_unavailable"},
+                   {"model_calls": 18}, {"not_started_count": 5}, {"omitted": {}},
+                   {"omitted": {**hosted["omitted"], "6": "validation_or_claim"}},
+                   {"materials": [*rows[:-1], {**rows[-1], "status": "waiting"}]},
+                   {"materials": [*rows[:-1], {**rows[-1], "call_offset": 0}]}):
+        assert target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls) is None
+    for change in ({"queue_only": True}, {"scope_limited": True}, {"processing_errors": [{}]},
+                   {"quota_fallback_ids": [1] * 10}, {"run_id": False}):
+        assert target({**report, **change}, calls) is None
+    assert target(report, calls[1:]) is None
+    assert target(report, [*calls[:-1], {**calls[-1], "status": "failed"}]) is None
+
+
 @pytest.mark.parametrize("phase", ["http_error_429", "http_error_5xx"])
 def test_recheck_only_after_pause_and_intake(context, tmp_path, monkeypatch, phase, capsys):
     store, _ = context
