@@ -148,10 +148,110 @@ def _quota_group(report: dict[str, Any], primary: list[Any], offered: list[int],
     return {*offered, key}
 
 
+def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
+    """Только нетронутые темы успешного сравнения, когда оценка упёрлась в 429."""
+    batch = report.get("batch_preselection")
+    errors = report.get("processing_errors")
+    processed = report.get("processed_raw_item_ids")
+    offered = report.get("quota_fallback_ids", [])
+    retries = report.get("lifecycle_fallback_ids", [])
+    if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
+            or report.get("scope_limited") or report.get("submissions_only")
+            or (available_events(report) or 0) < LARGE_QUEUE
+            or not isinstance(batch, dict) or batch.get("status") != "ranked"
+            or not isinstance(errors, list) or not 1 <= len(errors) <= 5
+            or not isinstance(processed, list) or not processed
+            or len(errors) + len(processed) > MAX_PRIMARY_ITEMS):
+        return None
+    failed = []
+    for index, error in enumerate(errors):
+        phase = "http_error_429" if index == len(errors) - 1 else "http_error_5xx"
+        if (not isinstance(error, dict) or error.get("error_type") != "GeminiWorkerError"
+                or error.get("error_phase") != phase):
+            return None
+        failed.append(error.get("raw_item_id"))
+    order, selected = batch.get("deferred_ids"), batch.get("selected_ids")
+    extra, full = batch.get("media_extension_ids", []), batch.get("full_review_ids")
+    if (not order or not selected or not full or not all(
+            isinstance(ids, list) and all(type(i) is int and i > 0 for i in ids)
+            and len(ids) == len(set(ids)) for ids in (
+                order, selected, extra, full, processed + failed, offered, retries))):
+        return None
+    compared = order + selected + extra
+    if (type(batch.get("submitted_count")) is not int
+            or not len(compared) == len(set(compared)) == batch.get("submitted_count")
+            or len(compared) > 30 or len(full) > MAX_PRIMARY_ITEMS
+            or not set(selected + extra + processed + failed + offered) <= set(full)
+            or not set(offered).isdisjoint(processed + failed)
+            or report.get("quota_deferred_count", 0) != len(offered)
+            or report.get("quota_fallback_count", 0) != len(offered)
+            or not set(order).isdisjoint(full + retries)):
+        return None
+    target = [report.get("run_id"), *order[:MAX_PRIMARY_ITEMS]]
+    return target if valid_reserve_target(target) else None
+
+
+def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
+                           hosted: dict[str, Any]) -> bool:
+    """Gemini остановился на оценке. Резерв ответил, незавершённых захватов нет."""
+    rows = hosted.get("materials")
+    if (not isinstance(rows, list) or not rows or len(calls) >= 200
+            or not all(isinstance(row, dict) for row in rows)):
+        return False
+    tasks = _reserve_tasks(hosted, calls)
+    if not tasks:
+        return False
+    for row in rows:
+        sequence = tasks[row["raw_item_id"]]
+        ready = (row.get("status") == row.get("lifecycle_state") == "ready"
+                 and row.get("lifecycle_reason") == "reviewed_ready"
+                 and {"independent_facts", "independent_utility"} <= set(sequence))
+        closed = (row.get("status") in ("human_review", "blocked", "skipped")
+                  and row.get("lifecycle_state") == "blocked")
+        if sequence[:1] != ["rank"] or not (ready or closed or _assigned_decision(row, tasks)):
+            return False
+    errors = report["processing_errors"]
+    pending = {error["raw_item_id"] for error in errors}
+    pending.update(report.get("quota_fallback_ids", []))
+    pending.update(report.get("lifecycle_fallback_ids", []))
+    # При обработке повтора его номер может уже быть среди первичных решений.
+    pending.update(tasks.keys() & set(report["processed_raw_item_ids"]))
+    sizes = [min(5, len(pending) - start) for start in range(0, len(pending), 5)]
+    if not tasks.keys() <= pending or hosted.get("packet_sizes") != sizes:
+        return False
+    pending.difference_update(tasks)
+    if pending:
+        if (hosted.get("status") != "budget_or_provider_unavailable"
+                or hosted.get("stop_reason") != "call_budget"
+                or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS
+                or type(hosted.get("not_started_count")) is not int
+                or hosted["not_started_count"] != len(pending)
+                or hosted.get("omitted") != {str(i): "reserve_stopped" for i in pending}):
+            return False
+    elif (hosted.get("status") != "processed" or hosted.get("omitted")
+          or hosted.get("stop_reason") or hosted.get("not_started_count")):
+        return False
+    primary = calls[:-hosted["model_calls"]]
+    if (not primary or not all(isinstance(c, dict) and c.get("provider") == "gemini"
+                               for c in primary)
+            or primary[0].get("task") != "batch_preselect"
+            or primary[0].get("status") != "completed"
+            or sum(c.get("task") == "batch_preselect" for c in primary) != 1
+            or primary[-1].get("task") != "rank" or primary[-1].get("status") != "failed"):
+        return False
+    failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
+    return (all(c.get("status") == "failed" and c.get("task") != "audit_rejection"
+                for c in failed)
+            and [c.get("error_phase") for c in failed] == [e["error_phase"] for e in errors])
+
+
 def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
     """Один проход без Gemini для не начатой части текущей или более ранней группы."""
     hosted = report.get("hosted_gpt_fallback")
     offered = report.get("quota_fallback_ids")
+    ranked = ranked_quota_target(report)
+    if ranked and isinstance(hosted, dict) and _ranked_quota_verified(report, calls, hosted):
+        return ranked
     if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
             or report.get("scope_limited") or report.get("submissions_only")
             or report.get("processed_raw_item_ids") != []
