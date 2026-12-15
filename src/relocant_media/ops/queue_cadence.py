@@ -532,6 +532,13 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
     failed = [error["raw_item_id"] for error in errors]
     materials = hosted.get("materials", [])
     reserved = [row.get("raw_item_id") for row in materials]
+    # Перевод остаётся обязательным для своей карточки. В полном пакете
+    # проверяем отсутствие пропусков и точную привязку всех вызовов.
+    complete = (hosted.get("status") == "processed" and not hosted.get("stop_reason")
+                and not hosted.get("omitted") and not hosted.get("not_started_count")
+                and len(tasks) == len(materials) and hosted.get("packet_sizes") == [
+                    min(5, len(tasks) - i) for i in range(0, len(tasks), 5)])
+    released = bool(stopped) and hosted.get("status") == "budget_or_provider_unavailable"
     return (len(set(processed + failed)) == len(processed) + len(failed)
             and all(type(i) is int and i > 0 for i in reserved)
             and len(set(reserved)) == len(reserved)
@@ -539,8 +546,7 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                     or resolved_by_reserve(hosted, error["raw_item_id"], calls)
                     or any(row["raw_item_id"] == error["raw_item_id"] and (
                         _assigned_decision(row, tasks)
-                        or (stopped and hosted.get("status") == "budget_or_provider_unavailable"
-                            and _translation_held(row, tasks))
+                        or ((complete or released) and _translation_held(row, tasks))
                         or (hosted.get("status") == "processed"
                             and _closed_after_last_attempt(error, row, tasks)))
                         for row in materials)
