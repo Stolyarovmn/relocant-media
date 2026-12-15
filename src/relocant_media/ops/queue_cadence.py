@@ -403,6 +403,23 @@ def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: in
     return True
 
 
+def _closed_after_last_attempt(error: dict[str, Any], row: dict[str, Any],
+                               tasks: dict[int, list[str]]) -> bool:
+    """Резерв закончил проверку после последней первичной попытки. Блокировка остаётся."""
+    before = error.get("lifecycle_at_error")
+    key = error["raw_item_id"]
+    return (row.get("raw_item_id") == key and error.get("scope") == "gemini_5xx"
+            and isinstance(before, dict) and before.get("state") == "waiting_fallback"
+            and before.get("reason") == "primary_attempt_budget_exhausted"
+            and type(before.get("attempts")) is int and before["attempts"] == 2
+            and type(before.get("fallback_attempts")) is int and before["fallback_attempts"] == 0
+            and row.get("status") == "human_review"
+            and row.get("reason") == "selection_ungrounded_evidence"
+            and row.get("lifecycle_state") == "blocked"
+            and row.get("lifecycle_reason") == "attempt_budget_exhausted"
+            and tasks.get(key, [])[:1] == ["rank"])
+
+
 def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
                      tasks: dict[int, list[str]], stopped: set[int] | None = None) -> bool:
     """При массовом сбое проверяем каждое решение резерва до разрешения пробы."""
@@ -419,9 +436,14 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
     return (len(set(processed + failed)) == len(processed) + len(failed)
             and all(type(i) is int and i > 0 for i in reserved)
             and len(set(reserved)) == len(reserved)
-            and all(i in (stopped or ()) or resolved_by_reserve(hosted, i, calls) or any(
-                row["raw_item_id"] == i and _assigned_decision(row, tasks)
-                for row in materials) for i in failed))
+            and all(error["raw_item_id"] in (stopped or ())
+                    or resolved_by_reserve(hosted, error["raw_item_id"], calls)
+                    or any(row["raw_item_id"] == error["raw_item_id"] and (
+                        _assigned_decision(row, tasks)
+                        or (hosted.get("status") == "processed"
+                            and _closed_after_last_attempt(error, row, tasks)))
+                        for row in materials)
+                    for error in errors))
 
 
 def completed_recheck(report: dict[str, Any], calls: list[Any], reason: str) -> bool:
