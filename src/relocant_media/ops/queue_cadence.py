@@ -327,6 +327,25 @@ def verified_outage_target(report: dict[str, Any], calls: list[Any]) -> list[int
     return target
 
 
+def _venue_review_held(row: dict[str, Any], sequence: list[str]) -> bool:
+    """Учет завершённой работы GPT только для запуска других тем после 429."""
+    if (row.get("status") != "human_review" or row.get("lifecycle_state") != "waiting"
+            or row.get("reason") != "event_place_requires_verification"
+            or row.get("lifecycle_reason") != row["reason"]
+            or sequence[:4] != ["rank", "claims", "verify", "draft"]):
+        return False
+    # Обе проверки должны относиться к последней редакции текста.
+    reviews: set[str] = set()
+    for task in sequence[4:]:
+        if task == "repair_draft":
+            reviews.clear()
+        elif task in ("independent_facts", "independent_utility"):
+            reviews.add(task)
+        else:
+            return False
+    return reviews == {"independent_facts", "independent_utility"}
+
+
 def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                            hosted: dict[str, Any]) -> bool:
     """Gemini остановился на оценке. Резерв ответил, незавершённых захватов нет."""
@@ -344,7 +363,9 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                  and {"independent_facts", "independent_utility"} <= set(sequence))
         closed = (row.get("status") in ("human_review", "blocked", "skipped")
                   and row.get("lifecycle_state") == "blocked")
-        if sequence[:1] != ["rank"] or not (ready or closed or _assigned_decision(row, tasks)):
+        if sequence[:1] != ["rank"] or not (
+                ready or closed or _assigned_decision(row, tasks)
+                or _venue_review_held(row, sequence)):
             return False
     errors = report["processing_errors"]
     pending = {error["raw_item_id"] for error in errors}
@@ -376,9 +397,17 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
             or primary[-1].get("task") != "rank" or primary[-1].get("status") != "failed"):
         return False
     failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
-    return (all(c.get("status") == "failed" and c.get("task") != "audit_rejection"
-                for c in failed)
-            and [c.get("error_phase") for c in failed] == [e["error_phase"] for e in errors])
+    if any(c.get("status") != "failed" or not c.get("task") for c in failed):
+        return False
+    # Сбой перепроверки отказа регистрируется отдельно от ошибок обработки.
+    # В pending остались только точные номера без захвата при исчерпании лимита.
+    audits = [c for c in failed if c["task"] == "audit_rejection"]
+    if audits or report.get("deferred_audit_ids"):
+        if (not audits or any(c.get("error_phase") != "http_error_5xx" for c in audits)
+                or not _confirmed_audits(report, rows, len(audits), tasks, pending)):
+            return False
+    phases = [c.get("error_phase") for c in failed if c["task"] != "audit_rejection"]
+    return phases == [e["error_phase"] for e in errors]
 
 
 def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
