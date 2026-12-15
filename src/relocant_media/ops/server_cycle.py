@@ -2067,8 +2067,11 @@ async def publish_pending(
                             continue
                         if recent_channel_reservation(session, "belgrade", now):
                             continue
+                    # Только общая очередь видит, действительно ли новость одна.
+                    single = only_raw_ids is None and len(roundup_members) == 1
                     if candidate.may_wait_for_roundup(
                         now=now, deadline=delivery_deadline(session, raw_id),
+                        last_sent_at=last_sent_at if single else None,
                     ):
                         continue
                 allowed = before_delivery_attempt(session, raw_id, now=datetime.now(UTC))

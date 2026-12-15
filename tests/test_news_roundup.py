@@ -266,6 +266,37 @@ async def test_lonely_member_uses_normal_delivery_after_wait(queue, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("minutes,scoped,expected", [
+    (89, False, []), (90, False, [329]), (120, True, []),
+])
+async def test_only_one_ready_after_long_gap(queue, monkeypatch, minutes, scoped, expected):
+    engine, _, raw_ids, local_now = queue
+    with Session(engine) as session:
+        previous = session.get(EditorialRun, raw_ids[1])
+        previous.delivery_status = "sent"
+        post = session.get(Post, previous.post_id)
+        post.published_at = local_now - timedelta(minutes=minutes)
+        post.telegram_message_id = 328
+        session.commit()
+    calls = []
+
+    class Bot:
+        def __init__(self, token, client):
+            pass
+
+        async def send_notice_message(self, chat, html, *, source_url):
+            assert chat == server_cycle.APPROVED_CHANNEL_ID
+            calls.append(329)
+            return 329
+
+    monkeypatch.setattr(server_cycle, "TelegramBotAPI", Bot)
+    scope = {raw_ids[0]} if scoped else None
+    assert await server_cycle.publish_pending(engine, enabled=True, only_raw_ids=scope) == expected
+    assert await server_cycle.publish_pending(engine, enabled=True, only_raw_ids=scope) == []
+    assert calls == expected
+
+
+@pytest.mark.asyncio
 async def test_roundup_requires_pacing_for_each_member(queue, monkeypatch):
     engine, _, raw_ids, local_now = queue
     soon = local_now + timedelta(minutes=15)

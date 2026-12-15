@@ -55,9 +55,11 @@ class RoundupCandidate:
     package: EditorialPackage
     package_sha256: str
 
-    def may_wait_for_roundup(self, *, now: datetime, deadline: datetime | None) -> bool:
+    def may_wait_for_roundup(self, *, now: datetime, deadline: datetime | None,
+                             last_sent_at: datetime | None = None) -> bool:
         latest_review = max(review.reviewed_at for review in self.package.reviews)
-        return now < latest_review + WAIT_TIME and (
+        start = min(latest_review, last_sent_at) if last_sent_at is not None else latest_review
+        return now < start + WAIT_TIME and (
             deadline is None or now + DEADLINE_MARGIN < deadline
         )
 
