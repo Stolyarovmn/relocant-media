@@ -1853,6 +1853,66 @@ def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
         target[key] = original
 
 
+def test_only_local_budget_stop_with_released_primary_retry_allows_other_topics(tmp_path):
+    # №22724. Вызов №25 остановлен до отправки, одна карточка требует перевода.
+    report = _busy_report(119)
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx", "lifecycle_at_error": {
+                   "attempts": 1, "fallback_attempts": 0, "state": "waiting",
+                   "reason": "processing_error"}} for i in range(1, 6)]
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "status": "failed", "error_phase": "http_error_5xx",
+                  "task": task} for task in (
+                      "audit_rejection", "rank", "independent_facts", "rank", "rank", "rank"))
+    review = ["independent_facts", "independent_facts", "independent_utility"]
+    tasks = ["rank", "rank", "rank", "claims", "verify", "draft", "draft",
+             *review, "repair_draft", *review, "repair_draft", *review,
+             "rank", "rank", "claims", "claims", "verify", "draft"]
+    assert len(tasks) == 24
+    calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+    calls.append({"provider": "openai", "task": "independent_facts", "status": "failed"})
+    held = "draft_requires_russian_translation"
+    rows = [{"raw_item_id": 1, "status": "skipped", "reason": "ranking_rejected",
+             "lifecycle_state": "blocked", "lifecycle_reason": "fallback_editorial_rejection",
+             "call_offset": 0, "call_count": 1},
+            {"raw_item_id": 2, "status": "human_review", "reason": held,
+             "lifecycle_state": "waiting", "lifecycle_reason": held,
+             "call_offset": 1, "call_count": 17},
+            {"raw_item_id": 3, "status": "waiting", "reason": "cycle_budget_exhausted",
+             "lifecycle_state": "waiting", "lifecycle_reason": "processing_error",
+             "call_offset": 18, "call_count": 6, "retry_released": True}]
+    reserve = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+               "materials": rows, "model_calls": 24, "not_started_count": 6,
+               "packet_sizes": [5, 4], "omitted": {
+                   str(i): "reserve_stopped" for i in (4, 5, 6, 8, 9, 10)}}
+    report.update(processing_errors=errors, processed_raw_item_ids=[6, 7],
+                  batch_preselection={"status": "ranked", "submitted_count": 29},
+                  lifecycle_fallback_ids=[1, 6, 8, 9, 10], deferred_audit_ids=[6],
+                  extension_stop="errors", hosted_gpt_fallback=reserve)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert "settled_reserve" not in ready["queue_series"]
+    gate = runtime.queue_cadence.can_recheck
+    assert len(calls) == 32 and calls[-1]["status"] == "failed"
+    assert not gate(report, calls[:-1], None)
+    assert not gate(report, calls, {"reports": []})
+    for target, key, wrong in (
+        (rows[-1], "retry_released", False), (rows[-1], "lifecycle_state", "processing"),
+        (rows[-1], "call_offset", 17), (rows[-1], "raw_item_id", 9),
+        (rows[1], "reason", "other"), (calls[-1], "status", "completed"),
+        (calls[-1], "provider", "gemini"), (calls[-2], "status", "failed"),
+        (reserve, "model_calls", 23), (reserve, "stop_reason", "time_budget"),
+        (reserve, "omitted", {}), (errors[2]["lifecycle_at_error"], "fallback_attempts", 1),
+    ):
+        original = target[key]
+        target[key] = wrong
+        assert not gate(report, calls, None)
+        target[key] = original
+    assert not gate(report, [*calls[:-1], {**calls[-1], "error_phase": "http_error_5xx"}], None)
+
+
 def test_budget_ends_after_errors_before_fresh_media():
     report = _busy_report(60)
     failures = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",

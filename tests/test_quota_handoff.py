@@ -126,6 +126,28 @@ def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
     assert set(offered) <= sweep.resumed_media_ids
     assert not set(offered).intersection(sweep.due_ids)
     assert all(sweep.first_attempt_deadlines[i] == deadlines[i] for i in offered)
+    _check_primary_retry_release(database, report["run_id"], calls[2])
+
+
+def _check_primary_retry_release(database, cycle_id, key):
+    from relocant_media.ai.openai_responses import OpenAICycleBudgetExceeded
+
+    used = [18]
+
+    def exhausted(raw_id):
+        assert raw_id == key
+        used[0] = 24
+        raise OpenAICycleBudgetExceeded("call_budget")
+
+    result = run_hosted_fallback(database, cycle_id, prepare=exhausted, clock=lambda: NOW,
+        check_access=lambda: None, can_start=lambda: True, model_calls=lambda: used[0])
+    row, = result["materials"]
+    assert row["retry_released"] and row["lifecycle_reason"] == "processing_error"
+    assert row["call_offset"] == 18 and row["call_count"] == 6
+    with Session(database) as session:
+        state = lifecycle_state(session, key, now=NOW)
+        assert state["next_action"] == "retry_prepare" and state["fallback_attempts"] == 0
+        assert state["attempts"] == 1 and state.get("fallback_reply_lease") is None
 
 
 def test_reserve_requires_complete_first_packet_and_exact_unstarted_tail():

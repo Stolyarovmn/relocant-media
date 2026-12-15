@@ -375,8 +375,38 @@ def _only_retry_left(report: dict[str, Any], hosted: dict[str, Any],
             and all(_assigned_decision(row, tasks) for row in materials))
 
 
+def _released_retry(hosted: dict[str, Any], calls: list[Any]) -> int | None:
+    """Последний шаг не покинул процесс. Захват снят и первичный повтор восстановлен."""
+    rows = hosted.get("materials")
+    if (hosted.get("status") != "budget_or_provider_unavailable"
+            or hosted.get("stop_reason") != "call_budget" or hosted.get("model_calls") != MAX_CALLS
+            or not isinstance(rows, list) or not 1 < len(rows) <= MAX_PRIMARY_ITEMS
+            or not isinstance(rows[-1], dict) or not calls or not isinstance(calls[-1], dict)):
+        return None
+    row, last = rows[-1], calls[-1]
+    key = row.get("raw_item_id")
+    if (type(key) is not int or key <= 0 or row.get("retry_released") is not True
+            or row.get("status") != "waiting" or row.get("reason") != "cycle_budget_exhausted"
+            or row.get("lifecycle_state") != "waiting"
+            or row.get("lifecycle_reason") != "processing_error"
+            or last.get("provider") != "openai" or last.get("status") != "failed"
+            or last.get("error_phase") or last.get("task") not in (
+                "independent_facts", "independent_utility", "draft", "repair_draft")):
+        return None
+    return key
+
+
+def _translation_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+    sequence = tasks.get(row["raw_item_id"], [])
+    return (row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting"
+            and row.get("reason") == row.get("lifecycle_reason")
+            == "draft_requires_russian_translation"
+            and sequence[:1] == ["rank"] and {"verify", "draft", "independent_facts",
+                                              "independent_utility"} <= set(sequence))
+
+
 def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
-                           tasks: dict[int, list[str]]) -> set[int]:
+                           tasks: dict[int, list[str]], released: int | None = None) -> set[int]:
     """Проверить весь состав резерва, включая остановленные до захвата темы."""
     pending = report.get("lifecycle_fallback_ids", [])
     errors = report["processing_errors"]
@@ -397,7 +427,15 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
     failed = {e["raw_item_id"] for e in errors}
     group = failed.union(pending)
     stopped = group.difference(tasks)
-    if not stopped.intersection(failed):
+    if released is not None:
+        if (released not in failed or tasks.get(released, [])[:1] != ["rank"]
+                or not any(e["raw_item_id"] == released
+                           and isinstance(e.get("lifecycle_at_error"), dict)
+                           and e["lifecycle_at_error"].get("state") == "waiting"
+                           and e["lifecycle_at_error"].get("reason") == "processing_error"
+                           for e in errors)):
+            return set()
+    if released is None and not stopped.intersection(failed):
         # Все ошибки уже проверены. Допускается только точно известный
         # остаток первоначального отбора, до которого GPT не дошёл.
         tail = report.get("error_media_tail_ids")
@@ -420,8 +458,13 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
             return set()
     if (not tasks.keys() <= group or len(stopped) != left
             or hosted.get("omitted") != {str(i): "reserve_stopped" for i in stopped}
-            or not all(_assigned_decision(row, tasks) for row in hosted["materials"])):
+            or not all(row["raw_item_id"] == released or _assigned_decision(row, tasks)
+                       or (released is not None and _translation_held(row, tasks))
+                       for row in hosted["materials"])):
         return set()
+    # Возвращённая попытка тоже остаётся вне дополнительного отбора.
+    if released is not None:
+        stopped.add(released)
     for error in errors:
         if error["raw_item_id"] not in stopped:
             continue
@@ -496,6 +539,8 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                     or resolved_by_reserve(hosted, error["raw_item_id"], calls)
                     or any(row["raw_item_id"] == error["raw_item_id"] and (
                         _assigned_decision(row, tasks)
+                        or (stopped and hosted.get("status") == "budget_or_provider_unavailable"
+                            and _translation_held(row, tasks))
                         or (hosted.get("status") == "processed"
                             and _closed_after_last_attempt(error, row, tasks)))
                         for row in materials)
@@ -568,16 +613,23 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
             "budget_or_provider_unavailable")):
         return "reserve_status"
     materials = hosted.get("materials", [])
+    released = _released_retry(hosted, calls)
+    if released is not None:
+        # Только локальная копия для решения о расписании. Журнал остаётся полным.
+        calls = calls[:-1]
     if (not isinstance(materials, list) or any(
             not isinstance(row, dict) or row.get("status") not in (
-                "ready", "skipped", "human_review", "blocked") for row in materials)):
+                "ready", "skipped", "human_review", "blocked")
+            for row in (materials[:-1] if released is not None else materials))):
         return "reserve_result"
     errors = report.get("processing_errors")
     if not isinstance(errors, list):
         return "missing_errors"
     tasks = _reserve_tasks(hosted, calls)
     limited = hosted.get("status") == "budget_or_provider_unavailable"
-    stopped = _unstarted_after_limit(report, hosted, tasks) if limited else set()
+    stopped = _unstarted_after_limit(report, hosted, tasks, released) if limited else set()
+    if released is not None and not stopped:
+        return "reserve_unconfirmed"
     if limited and not stopped and not _only_retry_left(report, hosted, materials, tasks):
         return "reserve_status"
     format_id = None
