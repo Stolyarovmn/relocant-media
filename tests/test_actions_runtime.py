@@ -1815,6 +1815,38 @@ def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
         target[key] = original
 
 
+def test_budget_ends_after_errors_before_fresh_media():
+    report = _busy_report(60)
+    failures = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+                 "error_phase": "http_error_5xx"} for i in range(1, 6)]
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "status": "failed", "task": "rank",
+                  "error_phase": "http_error_5xx"} for _ in failures)
+    rows = []
+    for key in range(1, 6):
+        rows.append({"raw_item_id": key, "call_count": 4, "call_offset": (key - 1) * 4,
+                     "status": "human_review", "reason": "policy_requires_human_review",
+                     "lifecycle_state": "blocked",
+                     "lifecycle_reason": "separate_publication_approval_required"})
+        calls.extend({"provider": "openai", "status": "completed", "task": task} for task in
+                     ("rank", "claims", "verify", "draft"))
+    reserve = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+               "materials": rows, "model_calls": 20, "not_started_count": 3,
+               "packet_sizes": [5, 3], "omitted": {str(i): "reserve_stopped" for i in (8, 9, 10)}}
+    batch = {"status": "ranked", "submitted_count": 26, "full_review_ids": list(range(1, 11))}
+    report.update(processing_errors=failures, processed_raw_item_ids=[6, 7],
+                  batch_preselection=batch, lifecycle_fallback_ids=[8, 9, 10],
+                  extension_stop="errors", error_media_tail_ids=[8, 9, 10],
+                  error_media_tail_count=3, hosted_gpt_fallback=reserve)
+    gate = runtime.queue_cadence.can_recheck
+    assert gate(report, calls, None)
+    for change in ({"error_media_tail_ids": [7, 9, 10]}, {"error_media_tail_count": 2},
+                   {"batch_preselection": {**batch, "full_review_ids": list(range(2, 12))}},
+                   {"extension_stop": "quota"}, {"processed_raw_item_ids": [1, 6]}):
+        assert not gate({**report, **change}, calls, None)
+    assert not gate(report, calls[:-1], None)
+
+
 @pytest.mark.parametrize("failed_order", [True, False])
 def test_recheck_for_other_topics_after_call_budget(tmp_path, failed_order):
     # №22580 и №22600. По пять первичных ошибок и 19 либо 21 успешный вызов GPT.

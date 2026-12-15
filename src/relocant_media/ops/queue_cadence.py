@@ -362,7 +362,28 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
     failed = {e["raw_item_id"] for e in errors}
     group = failed.union(pending)
     stopped = group.difference(tasks)
-    if (not tasks.keys() <= group or len(stopped) != left or not stopped.intersection(failed)
+    if not stopped.intersection(failed):
+        # Все ошибки уже проверены. Допускается только точно известный
+        # остаток первоначального отбора, до которого GPT не дошёл.
+        tail = report.get("error_media_tail_ids")
+        batch = report.get("batch_preselection")
+        full = batch.get("full_review_ids") if isinstance(batch, dict) else None
+        processed = report.get("processed_raw_item_ids")
+        if (len(failed) != 5 or report.get("extension_stop") != "errors"
+                or ranking_result(report) != "ranked"
+                or not isinstance(tail, list) or not all(type(i) is int and i > 0 for i in tail)
+                or len(tail) != len(set(tail))
+                or type(report.get("error_media_tail_count")) is not int
+                or len(tail) != report["error_media_tail_count"]
+                or not stopped <= set(tail) <= set(pending)
+                or not isinstance(processed, list) or not isinstance(full, list)
+                or not all(type(i) is int and i > 0 for i in processed + full)
+                or not len(set(full)) == len(full) <= MAX_PRIMARY_ITEMS
+                or len(processed) != len(set(processed)) or not failed.isdisjoint(processed)
+                or set(full[:len(processed) + 5]) != failed.union(processed)
+                or not set(tail) <= set(full[len(processed) + 5:])):
+            return set()
+    if (not tasks.keys() <= group or len(stopped) != left
             or hosted.get("omitted") != {str(i): "reserve_stopped" for i in stopped}
             or not all(_assigned_decision(row, tasks) for row in hosted["materials"])):
         return set()

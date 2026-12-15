@@ -48,6 +48,86 @@ def database(tmp_path):
     engine.dispose()
 
 
+@pytest.mark.parametrize("problem", [
+    "none", "mixed", "order", "busy", "disabled", "unconfirmed",
+])
+def test_error_stop_keeps_first_attempt_open_until_reserve_claim(
+        database, tmp_path, monkeypatch, problem):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for i in range(2, 14):
+            at = NOW - timedelta(minutes=45 - i)
+            session.add(RawItem(id=i, source_id=media.id, external_id=f"stop-{i}",
+                title=f"Vest broj {i}", url=f"https://nova.rs/test/{i}/",
+                body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
+                ingested_at=at))
+            session.flush()
+            lifecycle_state(session, i, now=at)
+        session.commit()
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW,
+        fallback_enabled=problem != "disabled", cooldown_remaining=lambda task: 0)
+    deadlines = {i: NOW + timedelta(minutes=315+i) for i in range(2, 14)}
+    calls = []
+
+    def prepare(key):
+        calls.append(key)
+        if len(calls) <= 2:
+            return {"status": "skipped"}
+        error = worker.GeminiWorkerError()
+        if problem != "unconfirmed":
+            error.call_started_at = NOW.isoformat()
+        error.phase = "http_error_429" if problem == "mixed" and len(calls) == 7 else (
+            "http_error_5xx")
+        raise error
+
+    def choose(pool, n):
+        return pool[:n], {"status": "fallback" if problem == "order" else "ranked",
+                          "deferred_ids": [row["raw_item_id"] for row in pool[n:]]}
+
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "tail", now=NOW,
+        ingest=lambda: {"failures": 0}, process=lambda key: runtime.process(key, prepare),
+        limit=10, continue_on_error=True, preselect=choose, freshness_timezone="Europe/Belgrade",
+        lifecycle_due=lambda: ([], {1}), first_attempt_deadlines=lambda: deadlines,
+        lifecycle_fallback_items=lambda: set(range(101, 106)) if problem == "busy" else set(),
+        offer_error_media=lambda key: runtime.offer_waiting_media(key, primary_failed=True),
+    )
+    assert report["status"] == "PRIMARY_PARTIAL", report
+    assert report["extension_stop"] == "errors" and report["extension_deferred_count"] == 3
+    assert len(calls) == report["first_attempts"]["started"] == 7
+    assert "quota_fallback_ids" not in report
+    if problem != "none":
+        assert "error_media_tail_count" not in report and "error_media_tail_ids" not in report
+        return
+    assert report.get("error_media_tail_count") == 3, report
+    offered = report["error_media_tail_ids"]
+    assert report["error_media_tail_count"] == len(offered) == 3
+    assert offered == sorted(set(report["batch_preselection"]["full_review_ids"]) - set(calls))
+    assert offered == report["lifecycle_fallback_ids"]
+    with Session(database) as session:
+        packets = build_hosted_requests(
+            session, now=NOW, cycle_id=report["run_id"], current_only=True,
+            minimum_response_time=timedelta(minutes=5), selection=HostedSelection())
+        assert [len(p["candidates"]) for p in packets] == [5, 3]
+        assert [r["raw_item_id"] for p in packets for r in p["candidates"]] == calls[2:] + offered
+        for key in offered:
+            state = lifecycle_state(session, key, now=NOW)
+            assert state["attempts"] == state["fallback_attempts"] == 0
+            assert state["reason"] == "primary_5xx_pause"
+            assert state["deadline_at"] == deadlines[key].isoformat()
+    sweep = runtime.reconcile()
+    assert set(offered) <= sweep.resumed_media_ids
+    assert not set(offered).intersection(sweep.due_ids)
+    assert all(sweep.first_attempt_deadlines[i] == deadlines[i] for i in offered)
+
+
 def test_large_queue_fills_only_free_slots_with_older_media():
     source = {"ownership": "media", "type": "news_media",
               "auto_publish": True, "high_risk": False}

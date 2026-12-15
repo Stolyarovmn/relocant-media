@@ -239,12 +239,12 @@ class MaterialLifecycleRuntime:
                 "reason": "primary_quota_cooldown", "offer_fallback": offer}
 
     def offer_waiting_media(self, raw_id: int, *, comparison_failed: bool = False,
-                            ranked_quota: bool = False) -> bool:
+                            ranked_quota: bool = False, primary_failed: bool = False) -> bool:
         """Только предложение резерву. Не захватывать тему и не вызывать модель."""
         if not self.fallback_enabled or self.cooldown_remaining is None:
             return False
         with Session(self.engine) as session:
-            if ranked_quota and core._read_record(session, raw_id) is None:
+            if (ranked_quota or primary_failed) and core._read_record(session, raw_id) is None:
                 return False
             state = self._state(session, raw_id)
             raw, source, _, _ = core._objects(session, raw_id)
@@ -258,7 +258,7 @@ class MaterialLifecycleRuntime:
                 return False
             if source.source_type != "news_media" or source.ownership != "media":
                 return False
-            if comparison_failed or ranked_quota:
+            if comparison_failed or ranked_quota or primary_failed:
                 now = self._time()
                 if (state.get("state") != "waiting" or not source.auto_publish or source.high_risk
                         or not _registered_public(raw, source, _registry().get(source.id))
@@ -268,7 +268,8 @@ class MaterialLifecycleRuntime:
                 # Если GPT не ответит, сохранить доступ к первой попытке.
                 core._set(self._record(session, state), now=now, state="waiting",
                           action="retry_prepare", next_at=now,
-                          reason=("primary_quota_cooldown" if ranked_quota
+                          reason=("primary_5xx_pause" if primary_failed
+                                  else "primary_quota_cooldown" if ranked_quota
                                   else "comparison_unavailable"))
                 session.commit()
                 return True
