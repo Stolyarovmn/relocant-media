@@ -609,7 +609,14 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                  if isinstance(selection, dict) and type(selection.get(name)) is int
                  and 0 <= selection[name] <= MAX_PRIMARY_ITEMS}
         preselection_phase = gemini_preselection_phase(details)
+        discovery = details.get("telegram_discovery")
+        telegram = {key: discovery[key] for key in (
+            "checked", "matched", "linked_items", "new_linked_items", "new_from_previews",
+            "eligible", "primary_started",
+        ) if isinstance(discovery, dict) and type(discovery.get(key)) is int
+            and 0 <= discovery[key] <= 100_000}
         return {"scheduler_run_id": cycle_id, "status": _token(status),
+                **({"telegram_discovery": telegram} if telegram else {}),
                 **({"preselection_phase": preselection_phase} if preselection_phase else {}),
                 **({"recent_gemini_failure": True}
                    if details.get("recent_gemini_failure") is True else {}),

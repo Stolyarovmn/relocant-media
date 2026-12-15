@@ -515,6 +515,26 @@ def test_first_attempt_deadlines_before_media_shortlist(queue, tmp_path, minutes
     assert result["first_attempts"]["media_extra_started"] == 2
 
 
+def test_public_preview_items_count_at_first_attempt_only(queue, tmp_path):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=NOW)
+    initial = {"checked": 10, "matched": 6, "linked_items": 5, "new_linked_items": 4,
+               "new_from_previews": 3}
+    output = tmp_path / "discovery"
+    result = run_cycle(engine, city="belgrade", output=output, now=NOW,
+        ingest=lambda: {**ingest_ok(), "telegram_discovery": initial,
+                        "telegram_new_ids": [ids[0], ids[1], ids[2]]},
+        process=lambda key: runtime.process(key, process),
+        first_attempt_deadlines=lambda: {i: NOW + timedelta(hours=5) for i in ids[:2]},
+        preselect=lambda pool, n: ([r for r in pool if r["raw_item_id"] == ids[0]], {}))
+    assert result["status"] == "PRIMARY_PARTIAL", result
+    assert result["telegram_discovery"] == {**initial, "eligible": 2, "primary_started": 1}
+    assert "telegram_new_ids" not in result
+    assert "telegram_new_ids" not in json.loads((output / "ingest.json").read_text())
+
+
 def test_extended_pass_saves_small_imminent_media_group_before_next_collection(queue, tmp_path):
     engine, process = queue
     with Session(engine) as session:

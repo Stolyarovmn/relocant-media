@@ -444,6 +444,10 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
             "remaining_city_source_deadline_count": 0,
             "remaining_media_30m_count": 4,
             "rejection_audit_deferred": True,
+            "telegram_discovery": {"checked": 98, "matched": 20, "linked_items": 12,
+                                    "new_linked_items": 8, "new_from_previews": 4,
+                                    "eligible": 3, "primary_started": True,
+                                    "PRIVATE": [91342], "secret_url": "PRIVATE"},
             "quota_fallback_ids": [400, 401], "stage_seconds": {
                 "collection": 12.7, "material_review": 0, "candidate_selection": -2,
                 "batch_preselection": True, "remaining_scan": 100_000,
@@ -495,6 +499,10 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
          "review_format": {"stage": "independent_facts", "code": "missing"}},
     ]
     assert "PRIVATE" not in json.dumps(report)
+    assert report["telegram_discovery"] == {
+        "checked": 98, "matched": 20, "linked_items": 12, "new_linked_items": 8,
+        "new_from_previews": 4, "eligible": 3,
+    }
     assert report["stage_seconds"] == {"collection": 12.7, "material_review": 0}
     assert report["collection_seconds"] == {
         "parallel_sources": 11.457,
