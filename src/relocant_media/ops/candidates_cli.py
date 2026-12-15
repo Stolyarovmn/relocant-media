@@ -18,7 +18,7 @@ from relocant_media.domain.dedup import EventCandidate, cluster_events, event_ke
 from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE, evidence_freshness
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.domain.queue_locality import queue_scope_matcher
-from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
 from relocant_media.services.editorial import (
     ReviewedEventInputs,
     _reviewed_event_candidates,
@@ -321,10 +321,21 @@ def select_candidates(
         if key in representatives and before_collection < stamp <= until + MEDIA_LOOKAHEAD
     ) if prioritize_expiring and limit == 30 else []
     early_order = {key: index for index, (_, key) in enumerate(early_media)}
-    early_ids = [key for _, key in early_media[:5]] if len(early_media) >= 5 else []
+    # Если свежие публикации заполнили всё сравнение, сортировка уже внутри
+    # его тридцатки не видит более старые материалы. Берём кандидатов до среза.
+    backlog_ids: list[int] = []
+    crowded = False
+    if expanded_pass and prioritize_expiring and limit == 30:
+        ordinary = sorted((stamp, key) for key, stamp in ordinary_media.items()
+                          if key in representatives)
+        crowded = len(ordinary) + len(media_due) > limit
+        if crowded:
+            backlog_ids = [key for stamp, key in ordinary if stamp > until + MEDIA_LOOKAHEAD]
+            backlog_ids = backlog_ids[:MAX_PRIMARY_ITEMS - MIXED_PASS]
+    early_ids = [key for _, key in early_media[:5]] if crowded or len(early_media) >= 5 else []
     protected_ids = (first_local, rescue_id, *pressure_ids)
     reserved: set[int] = set()
-    for key in (*protected_ids, *compare_ids, *early_ids):
+    for key in (*protected_ids, *compare_ids, *early_ids, *backlog_ids):
         if key is None or key in reserved:
             continue
         reserved.add(key)
@@ -337,6 +348,8 @@ def select_candidates(
                 continue
             if (key in early_ids and key not in protected_ids
                     and ordinary_media[item.id] <= until + MEDIA_LOOKAHEAD):
+                continue
+            if key in backlog_ids and ordinary_media[item.id] <= ordinary_media[key]:
                 continue
             if (item.id in reserved or item.id in local_closure_ids
                     or any(member.raw_item_id in priority_ids for member in slot)

@@ -471,6 +471,50 @@ def test_extended_pass_only_moves_nonurgent_audit_for_real_extra_item(
             "processed_raw_item_ids"]
 
 
+@pytest.mark.parametrize("minutes", [[66, 75, 82, 88], [96, 103, 113, 118]])
+def test_first_attempt_deadlines_before_media_shortlist(queue, tmp_path, minutes):
+    # Как в №22660, до 90 минут могут оставаться всего четыре темы из большой очереди.
+    engine, process = queue
+    with Session(engine) as session:
+        other = set(session.scalars(select(RawItem.id)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        ids, deadlines = [], {}
+        for i, left in enumerate([*minutes, *range(282, 325)]):
+            stamp = NOW - timedelta(minutes=360 - left)
+            row = RawItem(source_id=media.id, external_id=f"beyond-{i}",
+                          title=f"Vest broj {i}", url=f"https://nova.rs/vesti/{i}/",
+                          body=f"Podaci za sektor {i}", ingested_at=stamp, published_at=stamp,
+                          published_at_precision="instant")
+            session.add(row)
+            session.flush()
+            lifecycle_state(session, row.id, now=stamp)
+            ids.append(row.id)
+            deadlines[row.id] = NOW + timedelta(minutes=left)
+        session.commit()
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=NOW)
+    compared = []
+
+    def choose(pool, limit):
+        compared.extend(row["raw_item_id"] for row in pool)
+        # Основной отбор предпочёл самые свежие публикации.
+        recent = sorted(pool, key=lambda row: row["raw_item_id"], reverse=True)
+        return recent[:limit], {"status": "ranked", "deferred_ids": [
+            item["raw_item_id"] for item in recent[limit:]]}
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "wide", now=NOW,
+        ingest=ingest_ok, process=lambda key: runtime.process(key, process),
+        limit=8, newest_first=True, extend_media=True, lifecycle_due=lambda: ([], other),
+        first_attempt_deadlines=lambda: deadlines, preselect=choose,
+        freshness_timezone="Europe/Belgrade")
+    assert result["status"] == "PRIMARY_PARTIAL", result
+    assert len(compared) == len(set(compared)) == 30
+    assert set(ids[:2]) <= set(compared)
+    assert result["processed_raw_item_ids"] == [*reversed(ids[-8:]), *ids[:2]]
+    assert result["first_attempts"]["started"] == 10
+    assert result["first_attempts"]["media_extra_started"] == 2
+
+
 def test_extended_pass_saves_small_imminent_media_group_before_next_collection(queue, tmp_path):
     engine, process = queue
     with Session(engine) as session:
