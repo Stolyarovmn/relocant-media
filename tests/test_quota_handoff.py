@@ -295,6 +295,112 @@ def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
         server_cycle._reserve_window(database, tmp_path / "again", origin)
 
 
+def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatch):
+    # Как в №22635. Четыре 5xx, затем 429 при оценке и лимит после 21 вызова GPT.
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    now = datetime.now(NOW.tzinfo) - timedelta(minutes=8)
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for key in range(11, 23):
+            host = "unregistered.example" if key == 11 else "nova.rs"
+            session.add(RawItem(id=key, source_id=media.id, external_id=f"article-{key}",
+                title=f"Vest broj {key}", url=f"https://{host}/vesti/{key}/",
+                body=f"Detalji sektora {key}", published_at=now, published_at_precision="instant",
+                ingested_at=now))
+            session.flush()
+            lifecycle_state(session, key, now=now)
+        from relocant_media.services.material_lifecycle import before_attempt
+
+        assert before_attempt(session, 12, now=now)
+        origin = SchedulerRun(task_key="editorial-primary:belgrade", task_type="editorial_primary",
+            city="belgrade", status="partial", scheduled_for=now, started_at=now, finished_at=now,
+            details={})
+        session.add(origin)
+        session.flush()
+        run_id = origin.id
+        report = {"run_id": run_id, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 70,
+                  "gpt_deferred_count": 0, "processed_raw_item_ids": list(range(6, 11)),
+                  "first_attempts": {"started": 8}, "processing_errors": [
+                      {"raw_item_id": key, "error_type": "GeminiWorkerError",
+                       "error_phase": "http_error_429" if key == 5 else "http_error_5xx"}
+                      for key in range(1, 6)],
+                  "batch_preselection": {"status": "ranked", "submitted_count": 20,
+                      "selected_ids": list(range(1, 7)), "media_extension_ids": [9, 10],
+                      "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 23))}}
+        origin.details = report
+        session.commit()
+    calls = [{"provider": "gemini", "task": task, "status": "completed"}
+             for task in ("batch_preselect", "rank")]
+    calls.extend({"provider": "gemini", "status": "failed", "error_phase": e["error_phase"],
+                  "task": task} for task, e in zip(("rank", "claims", "verify", "rank", "rank"),
+                                                  report["processing_errors"], strict=True))
+    rows = []
+    for key, size in enumerate([8, 5, 3, 5], 1):
+        rows.append({"raw_item_id": key, "call_count": size, "call_offset": len(calls) - 7,
+                     "status": "human_review", "reason": "policy_requires_human_review",
+                     "lifecycle_state": "blocked",
+                     "lifecycle_reason": "separate_publication_approval_required"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in ["rank", "claims", "verify"] + ["draft"] * (size - 3))
+    hosted = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "materials": rows, "model_calls": 21, "omitted": {"5": "reserve_stopped"},
+              "not_started_count": 1, "packet_sizes": [5]}
+    report = {**report, "hosted_gpt_fallback": hosted}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": now.isoformat()}
+    assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    target = ready["queue_series"]["target"]
+    assert target == [run_id, *range(11, 21)]
+    for change in ({"stop_reason": "time_budget"}, {"omitted": {}}, {"model_calls": 20}):
+        assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    assert not reserve_target(report, calls[:-1])
+    assert not reserve_target({**report, "queue_only": True}, calls)
+    assert not reserve_target(report, [*calls[:6], {**calls[6], "task": "draft"}, *calls[7:]])
+    batch = report["batch_preselection"]
+    for change in ({"deferred_ids": [1, *range(12, 23)]}, {"submitted_count": 21},
+                   {"deferred_ids": [True, *range(12, 23)]}, {"status": "fallback"}):
+        assert not reserve_target({**report, "batch_preselection": {**batch, **change}}, calls)
+    with pytest.raises(ValueError, match="Состав группы"):
+        server_cycle._reserve_window(database, tmp_path / "other", run_id, target=target[:-1],
+                                     offer=lambda key: True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Запрещены сбор, Gemini и доставка")
+
+    def unavailable(self):
+        raise OpenAIQuotaUnavailable()
+
+    output = tmp_path / "reserve"
+    monkeypatch.setenv("DATABASE_URL", str(database.url))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    monkeypatch.setenv("EDITORIAL_SEND_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_MODEL", "fake-model")
+    monkeypatch.setattr(server_cycle, "collect_sources", forbidden)
+    monkeypatch.setattr(server_cycle.IsolatedGeminiProvider, "generate_json", forbidden)
+    monkeypatch.setattr(server_cycle, "publish_pending", forbidden)
+    monkeypatch.setattr(OpenAIResponsesProvider, "check_access", unavailable)
+    monkeypatch.setattr(sys, "argv", ["server-cycle", "--queue-only", "--output", str(output),
+                                     "--queue-reserve", *map(str, target)])
+    server_cycle.main()
+    result = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
+    assert result["reserve_from_ranked"] and result["processed_raw_item_ids"] == []
+    assert result["sent_message_ids"] == [] and not result["window_complete"]
+    assert result["lifecycle_fallback_ids"] == list(range(13, 21))
+    assert result["hosted_gpt_fallback"]["packet_sizes"] == [5, 3]
+    assert result["hosted_gpt_fallback"]["status"] == "provider_quota_exceeded"
+    with Session(database) as session:
+        for key in range(13, 21):
+            state = lifecycle_state(session, key, now=datetime.now(NOW.tzinfo))
+            assert state["attempts"] == state["fallback_attempts"] == 0
+            assert state["deadline_at"] == (now + MATERIAL_TTL).isoformat()
+
+
 def test_429_is_counted_once_and_next_material_can_use_verified_reserve(
     database, tmp_path, monkeypatch,
 ):

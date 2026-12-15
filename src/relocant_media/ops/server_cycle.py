@@ -5,7 +5,7 @@ import copy
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
@@ -125,9 +125,9 @@ from relocant_media.ops.cycle_audit import audit_cycle
 from relocant_media.ops.newsroom_status import summarize
 from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.ops.primary_cycle import run_cycle
-from relocant_media.ops.queue_cadence import valid_reserve_target
+from relocant_media.ops.queue_cadence import ranked_quota_target, valid_reserve_target
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
-from relocant_media.queue_limits import primary_limit
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, primary_limit
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.audience_observation import observe_audience
 from relocant_media.services.channel_delivery import (
@@ -1773,7 +1773,9 @@ def _fallback_required(result: dict[str, Any]) -> bool:
     return False
 
 
-def _reserve_window(engine: Engine, output: Path, origin: int) -> dict[str, Any]:
+def _reserve_window(engine: Engine, output: Path, origin: int, *,
+                    target: list[int] | None = None,
+                    offer: Callable[[int], bool] | None = None) -> dict[str, Any]:
     """Отдельный журнал без первичного отбора, сверок отказов и закрытия окна."""
     with Session(engine) as session:
         latest = session.scalar(select(SchedulerRun.id).where(
@@ -1781,15 +1783,28 @@ def _reserve_window(engine: Engine, output: Path, origin: int) -> dict[str, Any]
         ).order_by(SchedulerRun.id.desc()).limit(1))
         if latest != origin:
             raise ValueError("Исходный проход резерва сменился")
+        saved = session.get(SchedulerRun, origin)
+        ranked = ranked_quota_target(saved.details) if saved and saved.status == "partial" else None
+        if ranked and (ranked != target or offer is None):
+            raise ValueError("Состав группы после 429 изменился")
+
+    def fresh_media() -> set[int]:
+        if not ranked or not offer:
+            return set()
+        return {key for key in ranked[1:] if offer(key)}
 
     def forbidden(raw_id: int) -> dict[str, Any]:
         raise ValueError("Первичная подготовка в проходе резерва запрещена")
 
-    return run_cycle(
+    result = run_cycle(
         engine, city="belgrade", output=output, now=datetime.now(UTC),
         ingest=lambda: {"queue_only": True, "failures": 0, "reserve_origin": origin},
         process=forbidden, allowed_items=set, close_window=False, refresh_until=True,
+        lifecycle_fallback_items=fresh_media if ranked else None, limit=MAX_PRIMARY_ITEMS,
     )
+    if ranked:
+        result["reserve_from_ranked"] = True
+    return result
 
 
 def _process_hosted_gpt(
@@ -2285,7 +2300,10 @@ def main() -> None:
             return lifecycle_due_order(sweep.rejection_audit_ids, sweep.due_ids), set(
                 sweep.excluded_ids)
 
-        result = _reserve_window(engine, args.output, resume[0]) if resume else run_cycle(
+        result = _reserve_window(
+            engine, args.output, resume[0], target=resume,
+            offer=lambda key: lifecycle.offer_waiting_media(key, ranked_quota=True),
+        ) if resume else run_cycle(
             engine, city="belgrade", output=args.output, now=datetime.now(UTC),
             ingest=ingest,
             process=lambda raw_id: lifecycle.process(raw_id,
@@ -2342,11 +2360,14 @@ def main() -> None:
             hosted_report: dict[str, Any] = {"status": "not_configured", "model_calls": 0}
             if hosted_key:
                 try:
+                    # Новые темы отобраны и записаны уже в текущем проходе.
+                    resume_origin = resume if not result.get("reserve_from_ranked") else None
                     hosted_report = _process_hosted_gpt(
-                        engine, resume[0] if resume else result["run_id"], args.output, hosted_key,
+                        engine, resume_origin[0] if resume_origin else result["run_id"],
+                        args.output, hosted_key,
                         skip_raw_id=result.get("queue_isolated_raw_item_id"),
                         current_only=args.queue_first or bool(resume),
-                        resume_ids=frozenset(resume[1:]) if resume else None,
+                        resume_ids=frozenset(resume_origin[1:]) if resume_origin else None,
                     )
                 except Exception as error:
                     hosted_report = {"status": "failed", "error_type": type(error).__name__}
