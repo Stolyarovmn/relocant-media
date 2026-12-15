@@ -188,3 +188,33 @@ def test_performance_announcements_need_an_explicit_unambiguous_date(lead, expec
     published = datetime(2026, 11, 20, 14, 31, tzinfo=UTC)
     now = datetime(2026, 11, 24, 9, tzinfo=UTC)
     assert freshness_decision("U Hangaru", lead, published, now).reason == expected
+
+
+@pytest.mark.parametrize("text", [
+    "Zatvoren deo ulice - Društvo - Dnevni list Danas",
+    "Sednica nije održana: Pretplatite se na PDF izdanje lista Danas . Vesti",
+    "Затворен део улице - Дневни лист Данас",
+    "Pokret je danas podneo krivičnu prijavu.",
+    "Организација је данас поднела кривичну пријаву.",
+    "Danas je poznat uzrok promene.",
+])
+def test_source_name_and_past_complaint_do_not_set_midnight_deadline(text):
+    at = datetime(2026, 12, 15, 22, tzinfo=UTC)
+    assert freshness_decision(text, "", at, at).event_expires_at is None
+    assert freshness_decision(text, "", at, at+timedelta(hours=1)).action == "keep"
+
+
+@pytest.mark.parametrize("text", [
+    "Koncert danas - Kultura - Dnevni list Danas",
+    "Danas je obustavljen saobraćaj - Dnevni list Danas",
+    "Koncert danas. Pretplatite se na PDF izdanje lista Danas",
+    "Rok za prijavu je danas.",
+    "Rok za prijavu je danas, a pokret je podneo krivičnu prijavu.",
+    "Срок подачи заявок истекает сегодня.",
+    "Данас је концерт - Дневни лист Данас",
+])
+def test_real_relative_deadline_survives_source_name_and_other_phrases(text):
+    at = datetime(2026, 12, 15, 22, tzinfo=UTC)
+    end = at + timedelta(hours=1)
+    assert freshness_decision(text, "", at, at).event_expires_at == end
+    assert freshness_decision(text, "", at, end).reason == "event_expired"

@@ -52,7 +52,7 @@ _EVENT = re.compile(
     r"predstav|представ|спектакл|koncert|концерт|festival|фестивал|"
     r"održa|одржа|состоится|пройдет|пройдёт|radovi|радови|работ[ыа]|"
     r"zatvor|затвор|закрыт|obustav|обустав|ограничен|"
-    r"prijav|пријав|заяв[окк]|rok\b|рок\b|до\s+\d|do\s+\d",
+    r"prijav|пријав|заяв[окк]|\b(?:rok|рок|срок)\b|до\s+\d|do\s+\d",
     re.IGNORECASE,
 )
 _DEADLINE = re.compile(r"(?:\bdo|\bдо|\buntil)\s*$", re.IGNORECASE)
@@ -72,6 +72,15 @@ _RELATIVE = re.compile(
     r"\b(prekosutra|прекосутра|послезавтра|sutra|сутра|завтра|"
     r"danas|данас|сегодня)\b",
     re.IGNORECASE,
+)
+# В заголовках и подписях Danas встречается название издания. Сообщение
+# о поданном заявлении тоже не задаёт срок подачи. Исключаем только точные
+# обороты при поиске относительной даты, оставляя остальные слова предложения.
+_NON_DEADLINE_PHRASE = re.compile(
+    r"\b(?:(?:dnevni\s+list|pdf\s+izdanje\s+lista)\s+danas"
+    r"|(?:дневни\s+лист|pdf\s+издање\s+листа)\s+данас"
+    r"|podne(?:o|la|li|le)\s+krivi[čc]nu\s+prijavu"
+    r"|подне(?:о|ла|ли|ле)\s+кривичну\s+пријаву)\b"
 )
 _DRAFT_SCHEDULE = re.compile(
     r"^(?:когда|время(?:\s+(?:работ|отключения|перекрытия|начала|окончания))?)\s*:\s*(.*)",
@@ -167,6 +176,9 @@ def _relative_deadlines(text: str, published: datetime,
     }
     result: list[date] = []
     for clause in re.split(r"[\n;!?]|(?<=[а-яa-z])\.\s+", text.casefold()):
+        if not _RELATIVE.search(clause):
+            continue
+        clause = _NON_DEADLINE_PHRASE.sub(" ", clause)
         if not (_SERVICE.search(clause) or _EVENT.search(clause)):
             continue
         # Relative dates belong to the source's publication day, never the run day.
