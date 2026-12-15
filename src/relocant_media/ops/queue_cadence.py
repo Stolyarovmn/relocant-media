@@ -113,33 +113,63 @@ def valid_reserve_target(target: object) -> bool:
             and len(set(target[1:])) == len(target) - 1)
 
 
+def _quota_group(report: dict[str, Any], primary: list[Any], offered: list[int],
+                 decided: set[int]) -> set[int] | None:
+    """Сверить точку остановки Gemini с журналом попытки и решениями резерва."""
+    if (not 1 <= len(primary) <= 2 or any(
+            not isinstance(call, dict) or call.get("provider") != "gemini" for call in primary)):
+        return None
+    failed = primary[-1]
+    if failed.get("status") != "failed" or failed.get("error_phase") != "http_error_429":
+        return None
+    errors = report.get("processing_errors")
+    if len(primary) == 1:
+        if (failed.get("task") == "batch_preselect" and errors == []
+                and gemini_preselection_phase(report) == "http_error_429"):
+            return set(offered)
+        return None
+    order, batch = primary[0], report.get("batch_preselection")
+    if (order.get("task") != "batch_preselect" or order.get("status") != "completed"
+            or order.get("error_phase") or not isinstance(batch, dict)
+            or batch.get("status") != "ranked" or failed.get("task") != "rank"
+            or not isinstance(errors, list) or len(errors) != 1 or not isinstance(errors[0], dict)):
+        return None
+    error = errors[0]
+    key, state = error.get("raw_item_id"), error.get("lifecycle_at_error")
+    if (type(key) is not int or key not in decided or key in offered
+            or error.get("error_type") != "GeminiWorkerError"
+            or error.get("error_phase") != "http_error_429" or not isinstance(state, dict)
+            or state.get("state") != "waiting" or state.get("reason") != "processing_error"
+            or any(type(state.get(k)) is not int or state[k] != n for k, n in (
+                ("attempts", 1), ("fallback_attempts", 0), ("audit_attempts", 0)))):
+        return None
+    return {*offered, key}
+
+
 def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
     """Один отдельный проход без Gemini при подтверждённом исчерпании вызовов GPT."""
     hosted = report.get("hosted_gpt_fallback")
     offered = report.get("quota_fallback_ids")
     if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
             or report.get("scope_limited") or report.get("submissions_only")
-            or report.get("processing_errors") != [] or report.get("processed_raw_item_ids") != []
-            or gemini_preselection_phase(report) != "http_error_429"
-            or not isinstance(offered, list) or not 1 < len(offered) <= MAX_PRIMARY_ITEMS
+            or report.get("processed_raw_item_ids") != []
+            or not isinstance(offered, list) or not 1 <= len(offered) <= MAX_PRIMARY_ITEMS
             or not all(type(i) is int and i > 0 for i in offered)
             or len(set(offered)) != len(offered)
             or report.get("quota_fallback_count") != len(offered)
             or not isinstance(hosted, dict) or hosted.get("stop_reason") != "call_budget"
             or hosted.get("status") != "budget_or_provider_unavailable"
-            or not calls or not isinstance(calls[0], dict)
-            or calls[0].get("provider") != "gemini" or calls[0].get("task") != "batch_preselect"
-            or calls[0].get("status") != "failed"
-            or calls[0].get("error_phase") != "http_error_429"):
+            or not 1 < len(calls) <= MAX_CALLS + 2):
         return None
     rows = hosted.get("materials")
-    if (not isinstance(rows, list) or not 0 < len(rows) < len(offered)
+    if (not isinstance(rows, list) or not 0 < len(rows) < MAX_PRIMARY_ITEMS
             or any(not isinstance(row, dict) for row in rows)):
         return None
     tasks = _reserve_tasks(hosted, calls)
-    if (not tasks or len(calls) != hosted["model_calls"] + 1
-            or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS
-            or not tasks.keys() <= set(offered)):
+    if not tasks or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS:
+        return None
+    group = _quota_group(report, calls[:-hosted["model_calls"]], offered, set(tasks))
+    if (not group or len(group) > MAX_PRIMARY_ITEMS or not tasks.keys() < group):
         return None
     for row in rows:
         ready = row.get("status") == "ready" and row.get("lifecycle_state") == "ready"
