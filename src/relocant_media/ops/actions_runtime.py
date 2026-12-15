@@ -64,6 +64,7 @@ from relocant_media.ops.material_errors import (
     isolated_material_error,
     local_validation_failure,
     recovered_claims,
+    recovered_comparison,
     recovered_rank_index,
     recovered_response,
     resolved_by_reserve,
@@ -1222,10 +1223,21 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
                 return False, "gemini_recheck_paused"
             start = ready.get("last_editorial_at")
             finished = ready.get("finished_at")
-            if (quota is not None or _failed_calls(calls) or previous.get("done") != 0
+            if (quota is not None or previous.get("done") != 0
                     or not isinstance(start, str) or previous.get("full") != start
                     or not isinstance(finished, str)):
                 return False, "queue_pass_complete"
+            # Сверяем только один повтор. Исходный журнал сохраняет обе строки.
+            comparison = recovered_comparison(report, calls)
+            if "recovered_rank_at" in report and recovered is None:
+                return False, "queue_pass_complete"
+            if comparison or recovered is not None:
+                index = 0 if comparison else recovered
+                assert index is not None
+                calls = [*calls[:index], *calls[index + 1:]]
+                if (_failed_calls(calls) or report.get("processing_errors") != []
+                        or "recovered_claims_at" in report):
+                    return False, "queue_pass_complete"
             eligible, reason = _queue_eligibility(report, calls=calls, series=True)
             if not eligible or not queue_cadence.completed_recheck(report, calls, reason):
                 return False, "queue_pass_complete"
