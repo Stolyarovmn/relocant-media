@@ -238,6 +238,29 @@ class MaterialLifecycleRuntime:
         return {"raw_item_id": raw_id, "status": "quota_deferred",
                 "reason": "primary_quota_cooldown", "offer_fallback": offer}
 
+    def offer_waiting_media(self, raw_id: int) -> bool:
+        """Только предложение резерву. Не захватывать тему и не вызывать модель."""
+        if not self.fallback_enabled or self.cooldown_remaining is None:
+            return False
+        with Session(self.engine) as session:
+            state = self._state(session, raw_id)
+            if (state.get("raw_item_id") != raw_id or state.get("next_action") != "prepare"
+                    or any(state.get(k) != 0 for k in (
+                        "attempts", "fallback_attempts", "audit_attempts"))
+                    or state.get("replacement_raw_item_id") is not None
+                    or session.get(EditorialRun, raw_id) is not None):
+                return False
+            _, source, _, _ = core._objects(session, raw_id)
+            if source.source_type != "news_media" or source.ownership != "media":
+                return False
+            # Проверяются домен, действующая пауза именно для rank и срок.
+            # При отказе выход без commit оставляет следующий отбор без изменений.
+            result = self._defer_quota(session, raw_id, state)
+            if result is None or not result["offer_fallback"]:
+                return False
+            session.commit()
+            return True
+
     def process(self, raw_id: int, delegate: Callable[[int], dict[str, Any]], *,
                 retry_refuted: bool = True) -> dict[str, Any]:
         with Session(self.engine) as session:

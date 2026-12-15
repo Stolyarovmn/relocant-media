@@ -2262,6 +2262,7 @@ def main() -> None:
             lifecycle_due=lifecycle_due,
             lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
             first_attempt_deadlines=lambda: first_deadlines,
+            offer_waiting_media=lifecycle.offer_waiting_media if hosted_key else None,
             outside_headline_phrases=locality_hints.outside_headline_phrases,
             limit=primary_limit(submissions=args.submissions_only, first_only=args.queue_first,
                                 probe=args.queue_check),
