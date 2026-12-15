@@ -295,6 +295,50 @@ def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
         server_cycle._reserve_window(database, tmp_path / "again", origin)
 
 
+def test_rank_quota_with_completed_reserve_and_pending_fresh_topics():
+    # №22660. Резерв обработал обе ошибки, ранее начатый повтор и позицию на паузе.
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    report = {"run_id": 300, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 83,
+              "gpt_deferred_count": 0, "processed_raw_item_ids": list(range(3, 10)),
+              "quota_fallback_ids": [10], "quota_deferred_count": 1, "quota_fallback_count": 1,
+              "lifecycle_fallback_ids": [3], "processing_errors": [
+                  {"raw_item_id": 1, "error_type": "GeminiWorkerError",
+                   "error_phase": "http_error_5xx"},
+                  {"raw_item_id": 2, "error_type": "GeminiWorkerError",
+                   "error_phase": "http_error_429"}],
+              "batch_preselection": {"status": "ranked", "submitted_count": 28,
+                  "selected_ids": [1, 2, 4, 5, 6, 7], "media_extension_ids": [9, 10],
+                  "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 31))}}
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"},
+             {"provider": "gemini", "task": "independent_facts", "status": "failed",
+              "error_phase": "http_error_5xx"},
+             {"provider": "gemini", "task": "rank", "status": "completed"},
+             {"provider": "gemini", "task": "rank", "status": "failed",
+              "error_phase": "http_error_429"}]
+    rows = []
+    for key, sequence in (
+        (1, ["rank", "claims", "verify", "draft", "repair_draft", "independent_facts",
+             "independent_utility"]),
+        (2, ["rank", "claims", "claims", "rank"]), (3, ["rank"]), (10, ["rank"]),
+    ):
+        rows.append({"raw_item_id": key, "call_count": len(sequence), "call_offset": len(calls) - 4,
+                     "status": "ready" if key == 1 else "blocked" if key == 2 else "skipped",
+                     "lifecycle_state": "ready" if key == 1 else "blocked",
+                     "lifecycle_reason": "reviewed_ready" if key == 1
+                     else "fallback_editorial_rejection"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in sequence)
+    report["hosted_gpt_fallback"] = {"status": "processed", "materials": rows,
+                                     "model_calls": 13, "packet_sizes": [4]}
+    assert reserve_target(report, calls) == [300, *range(11, 21)]
+    for change in ({"quota_fallback_ids": [11]}, {"quota_deferred_count": 2},
+                   {"lifecycle_fallback_ids": [16]}, {"quota_fallback_ids": [1]}):
+        assert not reserve_target({**report, **change}, calls)
+    rows[0]["lifecycle_state"] = "processing"
+    assert not reserve_target(report, calls)
+
+
 def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatch):
     # Как в №22635. Четыре 5xx, затем 429 при оценке и лимит после 21 вызова GPT.
     from relocant_media.ops.actions_runtime import _schedule_queue

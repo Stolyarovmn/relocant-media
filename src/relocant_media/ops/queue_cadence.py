@@ -153,9 +153,10 @@ def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
     batch = report.get("batch_preselection")
     errors = report.get("processing_errors")
     processed = report.get("processed_raw_item_ids")
+    offered = report.get("quota_fallback_ids", [])
+    retries = report.get("lifecycle_fallback_ids", [])
     if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
             or report.get("scope_limited") or report.get("submissions_only")
-            or report.get("quota_fallback_ids") or report.get("quota_deferred_count")
             or (available_events(report) or 0) < LARGE_QUEUE
             or not isinstance(batch, dict) or batch.get("status") != "ranked"
             or not isinstance(errors, list) or not 1 <= len(errors) <= 5
@@ -173,15 +174,18 @@ def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
     extra, full = batch.get("media_extension_ids", []), batch.get("full_review_ids")
     if (not order or not selected or not full or not all(
             isinstance(ids, list) and all(type(i) is int and i > 0 for i in ids)
-            and len(ids) == len(set(ids)) for ids in (order, selected, extra, full,
-                                                       processed + failed))):
+            and len(ids) == len(set(ids)) for ids in (
+                order, selected, extra, full, processed + failed, offered, retries))):
         return None
     compared = order + selected + extra
     if (type(batch.get("submitted_count")) is not int
             or not len(compared) == len(set(compared)) == batch.get("submitted_count")
             or len(compared) > 30 or len(full) > MAX_PRIMARY_ITEMS
-            or not set(selected + extra + processed + failed) <= set(full)
-            or not set(order).isdisjoint(full)):
+            or not set(selected + extra + processed + failed + offered) <= set(full)
+            or not set(offered).isdisjoint(processed + failed)
+            or report.get("quota_deferred_count", 0) != len(offered)
+            or report.get("quota_fallback_count", 0) != len(offered)
+            or not set(order).isdisjoint(full + retries)):
         return None
     target = [report.get("run_id"), *order[:MAX_PRIMARY_ITEMS]]
     return target if valid_reserve_target(target) else None
@@ -195,17 +199,25 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
             or not all(isinstance(row, dict) for row in rows)):
         return False
     tasks = _reserve_tasks(hosted, calls)
-    if not tasks or any(
-        not _assigned_decision(row, tasks) and not (
-            row.get("status") in ("human_review", "blocked", "skipped")
-            and row.get("lifecycle_state") == "blocked"
-            and tasks[row["raw_item_id"]][:1] == ["rank"])
-        for row in rows
-    ):
+    if not tasks:
         return False
+    for row in rows:
+        sequence = tasks[row["raw_item_id"]]
+        ready = (row.get("status") == row.get("lifecycle_state") == "ready"
+                 and row.get("lifecycle_reason") == "reviewed_ready"
+                 and {"independent_facts", "independent_utility"} <= set(sequence))
+        closed = (row.get("status") in ("human_review", "blocked", "skipped")
+                  and row.get("lifecycle_state") == "blocked")
+        if sequence[:1] != ["rank"] or not (ready or closed or _assigned_decision(row, tasks)):
+            return False
     errors = report["processing_errors"]
     pending = {error["raw_item_id"] for error in errors}
-    if not tasks.keys() <= pending or hosted.get("packet_sizes") != [len(errors)]:
+    pending.update(report.get("quota_fallback_ids", []))
+    pending.update(report.get("lifecycle_fallback_ids", []))
+    # При обработке повтора его номер может уже быть среди первичных решений.
+    pending.update(tasks.keys() & set(report["processed_raw_item_ids"]))
+    sizes = [min(5, len(pending) - start) for start in range(0, len(pending), 5)]
+    if not tasks.keys() <= pending or hosted.get("packet_sizes") != sizes:
         return False
     pending.difference_update(tasks)
     if pending:
