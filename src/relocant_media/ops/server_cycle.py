@@ -2295,6 +2295,9 @@ def main() -> None:
             lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
             first_attempt_deadlines=lambda: first_deadlines,
             offer_waiting_media=lifecycle.offer_waiting_media if hosted_key else None,
+            offer_comparison_media=(
+                (lambda key: lifecycle.offer_waiting_media(key, comparison_failed=True))
+                if args.queue_check and hosted_key else None),
             outside_headline_phrases=locality_hints.outside_headline_phrases,
             limit=primary_limit(submissions=args.submissions_only, first_only=args.queue_first,
                                 probe=args.queue_check),
@@ -2331,7 +2334,10 @@ def main() -> None:
             send_feedback()
         result["private_feedback"] = feedback_status
         paused = result.get("queue_recovery_paused") is True
-        if gpt_fallback_enabled and not paused and (
+        comparison_reserve = (paused and args.queue_check and bool(hosted_key)
+                              and result.get("status") == "PRIMARY_PARTIAL"
+                              and bool(result.get("comparison_fallback_count")))
+        if gpt_fallback_enabled and (not paused or comparison_reserve) and (
                 not resume or result.get("status") == "PRIMARY_PARTIAL"):
             hosted_report: dict[str, Any] = {"status": "not_configured", "model_calls": 0}
             if hosted_key:

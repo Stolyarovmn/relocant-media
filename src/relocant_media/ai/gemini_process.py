@@ -43,6 +43,7 @@ class GeminiWorkerError(RuntimeError):
     invalid_response = False
     call_started_at: str | None = None
     transient_http = False
+    server_delay = False
     claims_recovery: ClaimsRecovery | None = None
     rank_recovery: RankRecovery | None = None
     quota: dict[str, Any] = {}
@@ -118,8 +119,14 @@ class IsolatedGeminiProvider:
             )
             worker_error.quota = (safe_quota(response.get("quota"))
                                   if isinstance(response, dict) else {})
-            worker_error.transient_http = (
+            worker_error.server_delay = (
                 result.returncode == 1 and kind == "GeminiHTTPRejected"
+                and worker_error.phase == "http_error_5xx" and isinstance(response, dict)
+                and response.get("server_delay") is True
+            )
+            worker_error.transient_http = (
+                not worker_error.server_delay and result.returncode == 1
+                and kind == "GeminiHTTPRejected"
                 and worker_error.phase == "http_error_5xx" and not worker_error.quota
                 and isinstance(response, dict) and response.get("transient_http") is True
             )
@@ -176,6 +183,7 @@ class GeminiHTTPRejected(RuntimeError):
 
     quota: dict[str, Any] = {}
     transient_http = False
+    server_delay = False
 
 
 def _trace_response(response: Any) -> None:
@@ -186,10 +194,9 @@ def _trace_response(response: Any) -> None:
         _phase(phase)
         rejected = GeminiHTTPRejected("Gemini HTTP request rejected; automatic retry disabled")
         # Передаём только признак. Любое указание задержки исключает повтор.
-        if status in (500, 502, 503, 504):
-            rejected.transient_http = (
-                "retry-after" not in response.headers and "retry-after-ms" not in response.headers
-            )
+        rejected.server_delay = "retry-after" in response.headers or (
+            "retry-after-ms" in response.headers)
+        rejected.transient_http = status in (500, 502, 503, 504) and not rejected.server_delay
         if status == 429:
             content = bytearray()
             remaining = (signal.getitimer(signal.ITIMER_REAL)[0]
@@ -262,6 +269,8 @@ def _worker_main() -> None:
         print(json.dumps({"error_type": type(error).__name__,
                           **({"transient_http": True} if type(error) is GeminiHTTPRejected
                              and error.transient_http else {}),
+                          **({"server_delay": True} if type(error) is GeminiHTTPRejected
+                             and error.server_delay else {}),
                           "quota": safe_quota(getattr(error, "quota", None))}))
         raise SystemExit(1) from None
 
