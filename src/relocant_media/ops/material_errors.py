@@ -169,6 +169,26 @@ def recovered_rank_index(report: dict[str, Any], calls: list[Any]) -> int | None
     return None
 
 
+def recovered_comparison(report: dict[str, Any], calls: list[Any]) -> bool:
+    """Ровно один подтверждённый повтор сравнения после быстрого 5xx."""
+    batch = report.get("batch_preselection")
+    if (not isinstance(batch, dict) or batch.get("status") != "ranked"
+            or batch.get("retry_reason") != "http_error_5xx" or batch.get("retry_block")
+            or type(batch.get("submitted_count")) is not int
+            or not 1 <= batch["submitted_count"] <= 30
+            or not 2 <= len(calls) < 200 or not all(isinstance(row, dict) for row in calls)):
+        return False
+    first, retry = calls[:2]
+    return (first.get("provider") == retry.get("provider") == "gemini"
+            and first.get("task") == retry.get("task") == "batch_preselect"
+            and isinstance(first.get("model"), str) and first["model"] == retry.get("model")
+            and bool(first["model"]) and first.get("status") == "failed"
+            and first.get("error_phase") == "http_error_5xx"
+            and retry.get("status") == "completed" and not retry.get("error_phase")
+            and not first.get("quota") and not retry.get("quota")
+            and _later_same_task(first, retry) and first["duration_seconds"] <= 10)
+
+
 def recovered_claims(report: dict[str, Any], calls: object) -> bool:
     """Повтор самой операции завершён внутри первичного разбора той же карточки."""
     stamp = report.get("recovered_claims_at")
