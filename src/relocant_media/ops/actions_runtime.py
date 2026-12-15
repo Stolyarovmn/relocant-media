@@ -1260,6 +1260,8 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
                                  "done": 0, "target": target}
         if diagnostics is not None:
             diagnostics["reserve_pending_count"] = len(target) - 1
+        if report["hosted_gpt_fallback"]["status"] == "processed":
+            return True, "reserve_prior_media"
         return True, "reserve_call_budget"
     if gate == "eligible":
         kind = "recheck"

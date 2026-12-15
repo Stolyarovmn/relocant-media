@@ -155,7 +155,7 @@ from relocant_media.services.editorial_products import (
 )
 from relocant_media.services.event_eligibility import event_content_reason
 from relocant_media.services.event_lifecycle import source_revision_lifecycle_context
-from relocant_media.services.gpt_fallback import pending_gpt_ids
+from relocant_media.services.gpt_fallback import pending_gpt_ids, prior_quota_media
 from relocant_media.services.kpi import record_subscriber_observation
 from relocant_media.services.material_lifecycle import FALLBACK_ATTEMPTS, PRIMARY_ATTEMPTS
 from relocant_media.services.news_roundup import (
@@ -2342,6 +2342,16 @@ def main() -> None:
                 except Exception as error:
                     hosted_report = {"status": "failed", "error_type": type(error).__name__}
             result["hosted_gpt_fallback"] = hosted_report
+            if (not args.queue_only and hosted_report.get("status") == "processed"
+                    and result.get("quota_fallback_ids")):
+                try:
+                    with Session(engine) as session:
+                        prior = prior_quota_media(session, now=datetime.now(UTC),
+                                                  before=result["run_id"])
+                    if prior:
+                        result["prior_quota_media_ids"] = prior[1]
+                except Exception as error:
+                    result["prior_quota_error_type"] = type(error).__name__
         result["fallback_required"] = _fallback_required(result)
         result["sent_message_ids"] = []
         result["channel_transport"] = "disabled"

@@ -24,6 +24,7 @@ from relocant_media.services.gpt_fallback import (
     build_hosted_requests,
     build_request,
     pending_gpt_ids,
+    prior_quota_media,
 )
 from relocant_media.services.material_lifecycle import MATERIAL_TTL, lifecycle_state
 from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
@@ -80,6 +81,8 @@ def test_reserve_candidates_are_fresh_unique_and_do_not_displace_selected(status
     assert pick(pool, batch, pool[:8], deadlines) == [pool[10], pool[12]][:count]
     assert pick(pool, batch, pool[:9], deadlines) == [pool[10]][:count]
     assert not pick(pool, batch, pool[:10], deadlines)
+    deadlines[12] = NOW + timedelta(hours=2)
+    assert pick(pool, batch, pool[:9], deadlines) == [pool[11]][:count]
     assert not pick(pool, {**batch, "deferred_ids": [True]}, pool[:8], deadlines)
 
 
@@ -207,6 +210,23 @@ def _check_primary_return(database, tmp_path, runtime, deadlines, sweep):
     assert report["status"] == "PRIMARY_PARTIAL", report
     assert len(set(selected)) == 8 and set(selected) <= set(deadlines)
     assert report["first_attempts"]["selected"] == 8
+    with Session(database) as session:
+        # Имитируем завершившийся позднее полный сбор с одним повторным предложением.
+        current = session.get(SchedulerRun, report["run_id"])
+        current.finished_at = runtime.now
+        current.details = {**current.details, "queue_only": False, "quota_fallback_ids": [2]}
+        session.commit()
+        prior = prior_quota_media(session, now=runtime.now, before=current.id)
+        assert prior and prior[0] < current.id and prior[1] == list(range(3, 12))
+        args = dict(now=runtime.now, cycle_id=current.id, current_only=True,
+                    minimum_response_time=timedelta(minutes=5))
+        packets = build_hosted_requests(
+            session, **args, selection=HostedSelection(resume_ids=frozenset(prior[1])))
+        assert [len(p["candidates"]) for p in packets] == [5, 4]
+        assert all(p["scheduler_run_id"] == prior[0] for p in packets)
+        assert {r["raw_item_id"] for p in packets for r in p["candidates"]} == set(prior[1])
+        assert not build_hosted_requests(
+            session, **args, selection=HostedSelection(resume_ids=frozenset({3, 4})))
 
 
 def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
