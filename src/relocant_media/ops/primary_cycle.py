@@ -104,7 +104,9 @@ def _media_extension(
         (row for row in pool if row["raw_item_id"] in available
          and (row.get("urgent_media") or "early_media_order" in row)
          and (deadline := deadlines.get(row["raw_item_id"])) is not None
-         and deadline >= earliest and (deadline <= next_reserve or early_count >= SMALL_PASS)),
+         and deadline >= earliest and (
+             deadline <= next_reserve or early_count >= SMALL_PASS
+             or (older_media and audit.get("status") == "ranked"))),
         key=lambda row: (deadlines[row["raw_item_id"]], row["raw_item_id"]),
     )
     # Хотя бы одну тему начинаем до последних 30 минут, даже когда текущая
