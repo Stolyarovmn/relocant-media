@@ -2204,6 +2204,24 @@ def test_hosted_gpt_matches_quota_without_exporting_waiting_ids(
     assert "PRIVATE" not in str(summary) and "13" not in str(summary)
 
 
+def test_quota_tail_counts_only_decisions_and_hides_unclaimed_ids(tmp_path, capsys):
+    (tmp_path / "server-report.json").write_text(json.dumps({
+        "quota_fallback_ids": [11, 12, 13, 14, 15],
+        "quota_media_tail_ids": [12, 13, 14, 15],
+        "hosted_gpt_fallback": {"status": "budget_or_provider_unavailable", "materials": [
+            {"raw_item_id": 11, "status": "ready"},
+            {"raw_item_id": 12, "status": "skipped"},
+            {"raw_item_id": 13, "status": "waiting"},
+            {"raw_item_id": 14, "status": "failed"},
+        ]},
+    }))
+    runtime._report_hosted_gpt(tmp_path)
+    summary = json.loads(capsys.readouterr().out)["hosted_gpt_fallback"]
+    assert summary["quota_matched_count"] == 4
+    assert summary["quota_tail_offered"] == 4 and summary["quota_tail_decided"] == 1
+    assert "15" not in str(summary)
+
+
 def test_hosted_gpt_reports_both_packets_and_only_public_primary_omissions(tmp_path, capsys):
     (tmp_path / "server-report.json").write_text(json.dumps({
         "processing_errors": [{"raw_item_id": 11}, {"raw_item_id": 12}],

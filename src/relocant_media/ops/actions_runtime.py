@@ -905,6 +905,14 @@ def _report_hosted_gpt(run_dir: Path) -> None:
             and len(set(offered)) == len(offered)):
         summary["quota_matched_count"] = len(set(offered).intersection(
             row["raw_item_id"] for row in rows))
+        tail = value.get("quota_media_tail_ids")
+        if (isinstance(tail, list) and 0 < len(tail) <= 5
+                and all(type(key) is int and key in offered for key in tail)
+                and len(set(tail)) == len(tail)):
+            summary["quota_tail_offered"] = len(tail)
+            summary["quota_tail_decided"] = len(set(tail).intersection(
+                row["raw_item_id"] for row in rows
+                if row["status"] in ("ready", "human_review", "blocked", "skipped")))
     batch = value.get("batch_preselection")
     attempts = value.get("first_attempts")
     if (isinstance(batch, dict) and isinstance(attempts, dict)

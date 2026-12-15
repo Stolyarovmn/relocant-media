@@ -115,6 +115,25 @@ def _media_extension(
     return viable[:MAX_PRIMARY_ITEMS - MIXED_PASS]
 
 
+def _offer_quota_tail(
+    remaining: list[dict[str, Any]], deadlines: dict[int, datetime], *,
+    slots: int, review_end: datetime, clock: Callable[[], datetime],
+    offer: Callable[[int], bool],
+) -> list[int]:
+    """Сначала ближайшие сроки в уже отобранной группе. Без вызовов Gemini."""
+    waiting = {row["raw_item_id"] for row in remaining
+               if row["raw_item_id"] in deadlines and (
+                   row.get("urgent_media") is True or "early_media_order" in row)}
+    offered: list[int] = []
+    for key in sorted(waiting, key=lambda i: (deadlines[i], i)):
+        at = clock()
+        if len(offered) >= slots or at >= review_end:
+            break
+        if deadlines[key] >= at + RESERVE_MIN_REMAINING and offer(key):
+            offered.append(key)
+    return offered
+
+
 def _recovery_pool(pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Сокращаем только обычную часть сравнения, сохраняя исходный порядок."""
     required = {row["raw_item_id"] for row in pool
@@ -228,6 +247,7 @@ def run_cycle(
     lifecycle_due: Callable[[], tuple[list[int], set[int]]] | None = None,
     lifecycle_fallback_items: Callable[[], set[int]] | None = None,
     first_attempt_deadlines: Callable[[], dict[int, datetime]] | None = None,
+    offer_waiting_media: Callable[[int], bool] | None = None,
     outside_headline_phrases: tuple[str, ...] = (),
     lifecycle_retry_slots: int = 2,
     extend_media: bool = False,
@@ -643,6 +663,22 @@ def run_cycle(
                     if "extension_stop" in heartbeat:
                         count = len(manifest["candidates"]) - position
                         heartbeat["extension_deferred_count"] = count
+                        if (heartbeat["extension_stop"] == "quota" and offer_waiting_media
+                                and deadlines and not submissions_only
+                                and len(processing_errors) < SMALL_PASS):
+                            # После паузы Gemini не захватываем карточки. Только уже
+                            # отобранные СМИ в пределах общего лимита этого прохода.
+                            offers = _offer_quota_tail(
+                                manifest["candidates"][position:], deadlines,
+                                slots=MAX_PRIMARY_ITEMS - len(quota_fallback),
+                                review_end=review_end,
+                                clock=lambda: now + timedelta(seconds=monotonic() - cycle_started),
+                                offer=offer_waiting_media,
+                            )
+                            if offers:
+                                heartbeat["quota_media_tail_ids"] = offers
+                                quota_fallback.extend(offers)
+                                quota_deferred.update(offers)
                         break
                 raw_id = candidate["raw_item_id"]
                 if deadlines and raw_id in extra_ids:

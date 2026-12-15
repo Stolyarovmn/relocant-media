@@ -3,6 +3,7 @@
 import json
 import subprocess
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,13 +14,19 @@ from test_gpt_fallback_service import NOW, package_for_request, seed_fallback
 from relocant_media.ai import gemini_process as worker
 from relocant_media.ai.model_roles import RoleRoutedProvider
 from relocant_media.ai.openai_responses import OpenAIQuotaUnavailable
+from relocant_media.ingestion.persistence import sync_source
 from relocant_media.ops import primary_cycle
 from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
 from relocant_media.scheduler.models import SchedulerRun
-from relocant_media.services.gpt_fallback import build_request
+from relocant_media.services.gpt_fallback import (
+    HostedSelection,
+    build_hosted_requests,
+    build_request,
+)
 from relocant_media.services.material_lifecycle import MATERIAL_TTL, lifecycle_state
 from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
 from relocant_media.services.package_import import import_package
+from relocant_media.sources.registry import load_source_file
 from relocant_media.storage.models import EditorialRun, RawItem
 from relocant_media.storage.sqlite_schema import initialize_sqlite
 
@@ -36,6 +43,89 @@ def database(tmp_path):
         session.commit()
     yield engine
     engine.dispose()
+
+
+def test_quota_tail_order_and_budget():
+    order = []
+    rows = [{"raw_item_id": i, "urgent_media": True} for i in [1, 2, 3, 4, 2, 5]]
+    rows.extend([{"raw_item_id": 6}, {"raw_item_id": 7, "early_media_order": 0}])
+    deadlines = {i: NOW + timedelta(minutes=m)
+                 for i, m in [(1, 3), (2, 15), (3, 10), (4, 25), (6, 8), (7, 38)]}
+    args = dict(review_end=NOW+timedelta(minutes=4), clock=lambda: NOW,
+                offer=lambda i: order.append(i) or i != 3)
+    assert primary_cycle._offer_quota_tail(rows, deadlines, slots=2, **args) == [2, 4]
+    assert order == [3, 2, 4]
+    order.clear()
+    assert primary_cycle._offer_quota_tail(rows, deadlines, slots=0, **args) == []
+    args["clock"] = lambda: NOW + timedelta(minutes=4)
+    assert primary_cycle._offer_quota_tail(rows, deadlines, slots=3, **args) == []
+    assert not order
+
+
+@pytest.mark.parametrize("problem", ["none", "disabled", "unregistered", "resumed"])
+def test_offer_remaining_media_only_during_real_pause(database, tmp_path, monkeypatch, problem):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        host = "unregistered.example" if problem == "unregistered" else "nova.rs"
+        for i in range(2, 12):
+            at = NOW - timedelta(minutes=340-i)
+            session.add(RawItem(id=i, source_id=media.id, external_id=f"test-{i}",
+                title=f"Vest broj {i}", url=f"https://{host}/test/{i}/",
+                body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
+                ingested_at=at))
+            session.flush()
+            lifecycle_state(session, i, now=at)
+        session.commit()
+    processed = []
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW,
+        fallback_enabled=problem != "disabled",
+        cooldown_remaining=lambda task: 0 if problem == "resumed" else 60)
+    deadlines = {i: NOW + timedelta(minutes=20+i) for i in range(2, 12)}
+
+    def process(key):
+        processed.append(key)
+        assert len(processed) <= 5
+        if problem == "none":
+            return runtime.process(key, lambda _: pytest.fail("Gemini на паузе"))
+        return {"status": "quota_deferred", "offer_fallback": False}
+
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "tail", now=NOW,
+        ingest=lambda: {"failures": 0}, process=process, limit=10,
+        lifecycle_due=lambda: ([], {1}), first_attempt_deadlines=lambda: deadlines,
+        preselect=lambda pool, n: (pool[:n], {"status": "ranked"}),
+        offer_waiting_media=runtime.offer_waiting_media, freshness_timezone="Europe/Belgrade",
+    )
+    assert report["status"] == "PRIMARY_PARTIAL", report
+    assert report["extension_stop"] == "quota" and report["extension_deferred_count"] == 5
+    offered = report.get("quota_media_tail_ids", [])
+    assert len(offered) == (5 if problem == "none" else 0)
+    assert not set(offered) & set(processed)
+    assert report["first_attempts"]["started"] == 0
+    with Session(database) as session:
+        for i in set(deadlines) - set(processed):
+            state = lifecycle_state(session, i, now=NOW)
+            assert state["attempts"] == state["fallback_attempts"] == 0
+            assert state["deadline_at"] == deadlines[i].isoformat()
+            assert (state["reason"] == "primary_quota_cooldown") == (i in offered)
+        if offered:
+            assert report["quota_fallback_ids"] == [*processed, *offered]
+            packets = build_hosted_requests(
+                session, now=NOW, cycle_id=report["run_id"], current_only=True,
+                minimum_response_time=timedelta(minutes=5), selection=HostedSelection(),
+            )
+            assert [len(p["candidates"]) for p in packets] == [5, 5]
+            ids = {row["raw_item_id"] for p in packets for row in p["candidates"]}
+            assert ids == set(deadlines)
+    runtime.now = NOW + timedelta(seconds=61)
+    assert set(offered) <= set(runtime.reconcile().due_ids)
 
 
 def test_429_is_counted_once_and_next_material_can_use_verified_reserve(
