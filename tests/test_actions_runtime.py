@@ -1853,6 +1853,97 @@ def test_recheck_after_last_attempt_closed_by_reserve(tmp_path):
         target[key] = original
 
 
+@pytest.mark.parametrize("cycle", [22763, 22786, 22808])
+def test_recheck_keeps_closed_and_held_items_out_of_first_attempts(tmp_path, cycle):
+    report = _busy_report(152)
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx"} for i in range(1, 6)]
+    failed = {"provider": "gemini", "status": "failed", "error_phase": "http_error_5xx"}
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({**failed, "task": "rank"} for _ in range(5))
+    reserve = {"status": "processed"}
+    batch = {"status": "ranked", "submitted_count": 25}
+    report.update(processing_errors=errors, processed_raw_item_ids=[6, 7],
+                  first_attempts={"started": 6}, batch_preselection=batch,
+                  extension_stop="errors", hosted_gpt_fallback=reserve)
+    rank = ["rank"]
+    review = ["rank", "claims", "verify", "draft"]
+    approval = "separate_publication_approval_required"
+    skipped = ("skipped", "ranking_rejected", "blocked", approval, rank)
+    policy = ("human_review", "policy_requires_human_review", "blocked", approval, review)
+    evidence = "selection_ungrounded_evidence"
+    if cycle == 22763:
+        errors[-1]["lifecycle_at_error"] = {
+            "state": "blocked", "reason": "fallback_deadline_exceeded",
+            "attempts": 2, "fallback_attempts": 0}
+        reserve.update(omitted={"5": "not_pending"})
+        keys, cases = [1, 2, 3, 4, 8, 9], [skipped] * 6
+        report.update(lifecycle_fallback_ids=[8, 9])
+    elif cycle == 22786:
+        batch.update(status="fallback", error_stage="provider", error_type="GeminiWorkerError",
+                     error_phase="http_error_5xx")
+        calls[0].update(failed)
+        calls.extend({**failed, "task": "audit_rejection"} for _ in range(2))
+        report.update(deferred_audit_ids=[6, 7], lifecycle_fallback_ids=[6, 7])
+        keys = list(range(1, 8))
+        cases = [skipped, policy, skipped, skipped,
+                 ("human_review", evidence, "waiting", evidence, rank + rank),
+                 ("blocked", "ungrounded_citation", "blocked", "fallback_editorial_rejection",
+                  ["rank", "rank", "claims", "claims"]),
+                 ("human_review", evidence, "waiting", evidence, rank + rank)]
+    else:
+        report.update(processed_raw_item_ids=[], first_attempts={"started": 5},
+                      lifecycle_fallback_ids=[8, 9, 10], error_media_tail_ids=[8, 9, 10],
+                      error_media_tail_count=3)
+        batch["full_review_ids"] = list(range(1, 11))
+        reserve.update(status="budget_or_provider_unavailable", stop_reason="call_budget",
+                       omitted={"10": "reserve_stopped"}, not_started_count=1)
+        keys = [1, 2, 3, 4, 5, 8, 9]
+        cases = [skipped, policy,
+                 ("human_review", "selection_brief_missing", "blocked", approval, rank + rank),
+                 ("blocked", "unsupported_material_claim", "blocked", approval,
+                  ["rank", "claims", "claims", "verify"]), skipped, skipped,
+                 ("human_review", "policy_requires_human_review", "blocked", approval,
+                  ["rank", "rank", "claims", "claims", "verify", "draft", "draft"])]
+    rows = []
+    offset = 0
+    for key, (status, reason, state, why, sequence) in zip(keys, cases, strict=True):
+        rows.append({"raw_item_id": key, "status": status, "reason": reason,
+                     "lifecycle_state": state, "lifecycle_reason": why,
+                     "call_offset": offset, "call_count": len(sequence)})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in sequence)
+        offset += len(sequence)
+    reserve.update(model_calls=offset, packet_sizes=[5, 3 if cycle == 22808 else len(rows)-5],
+                   materials=rows)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    gate = runtime.queue_cadence.can_recheck
+    assert gate(report, calls, None), runtime.queue_cadence.recheck_gate(report, calls, None)
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert not gate(report, calls[:-1], None)
+    assert not gate(report, [*calls[:-1], {**calls[-1], "status": "failed"}], None)
+    assert not gate({**report, "queue_only": True}, calls, None)
+    if cycle == 22763:
+        for change in ({"state": "waiting"}, {"attempts": 1}, {"reason": "unknown"},
+                       {"fallback_attempts": 1}):
+            item = {**errors[-1], "lifecycle_at_error": {
+                **errors[-1]["lifecycle_at_error"], **change}}
+            assert not gate({**report, "processing_errors": [*errors[:-1], item]}, calls, None)
+        reserve["omitted"] = {"5": "reserve_stopped"}
+    elif cycle == 22786:
+        rows[4]["lifecycle_state"] = "processing"
+        assert not gate(report, calls, None)
+        rows[4]["lifecycle_state"] = "waiting"
+        rows[6]["reason"] = "unknown"
+    else:
+        assert not gate({**report, "first_attempts": {"started": 4}}, calls, None)
+        assert not gate({**report, "error_media_tail_ids": [8, 9, 11]}, calls, None)
+        rows[3]["lifecycle_reason"] = "unknown"
+    assert not gate(report, calls, None)
+
+
 def test_complete_reserve_with_a_translation_hold_can_check_other_topics(tmp_path):
     # №22746. Пять сбоев на материалах и один на аудите, два пакета, 22 вызова.
     report = _busy_report(129)
