@@ -336,6 +336,7 @@ def run_cycle(
     first_attempt_deadlines: Callable[[], dict[int, datetime]] | None = None,
     offer_waiting_media: Callable[[int], bool] | None = None,
     offer_comparison_media: Callable[[int], bool] | None = None,
+    offer_error_media: Callable[[int], bool] | None = None,
     outside_headline_phrases: tuple[str, ...] = (),
     lifecycle_retry_slots: int = 2,
     extend_media: bool = False,
@@ -942,6 +943,26 @@ def run_cycle(
                     processing_errors[0]["excluded_from_queue"] = True
             fallback_ids = sorted(lifecycle_fallback_items())[:limit + len(extra_ids)] if (
                 lifecycle_fallback_items) else []
+            # После пяти отказов Gemini прекращаем первичные вызовы. Уже открытые
+            # задания и ошибки текущего прохода сохраняют свои места перед остатком.
+            if (heartbeat.get("extension_stop") == "errors" and offer_error_media
+                    and deadlines and prioritize_expiring and not quota_deferred
+                    and heartbeat.get("batch_preselection", {}).get("status") == "ranked"
+                    and len(processing_errors) == SMALL_PASS
+                    and all(e.get("scope") == "gemini_5xx" for e in processing_errors)):
+                occupied_ids = set(fallback_ids).union(e["raw_item_id"] for e in processing_errors)
+                unstarted = manifest["candidates"][-heartbeat["extension_deferred_count"]:]
+                tail = _offer_quota_tail(
+                    [row for row in unstarted if row["raw_item_id"] not in occupied_ids],
+                    deadlines, slots=MAX_PRIMARY_ITEMS - len(occupied_ids),
+                    review_end=review_end,
+                    clock=lambda: now + timedelta(seconds=monotonic() - cycle_started),
+                    offer=offer_error_media,
+                )
+                if tail:
+                    fallback_ids.extend(tail)
+                    heartbeat["error_media_tail_ids"] = tail
+                    heartbeat["error_media_tail_count"] = len(tail)
             if quota_deferred:
                 heartbeat["quota_deferred_count"] = len(quota_deferred)
             if quota_fallback:

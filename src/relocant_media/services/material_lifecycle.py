@@ -68,6 +68,7 @@ TERMINAL_STATES = frozenset({"published", "blocked"})
 PUBLISHED_TRANSPORT_DUPLICATE = "lifecycle_published_transport_duplicate"
 _QUEUED_FALLBACK_SCOPE = "queued_fallback_reply_raw_id"
 _REVIEW_FORMAT_RECOVERY = "official_review_format_recovery"
+_UNSTARTED_MEDIA_REASONS = ("primary_quota_cooldown", "comparison_unavailable", "primary_5xx_pause")
 _MANUAL_DRAFT_REASONS = frozenset({
     "policy_requires_human_review", SENSITIVE_TOPIC_REASON, "borderline_relevance",
 })
@@ -1020,7 +1021,7 @@ def unstarted_quota_media(data: dict[str, Any], raw_id: int, source: Source) -> 
     """Предложение резерву без захвата не превращает первую попытку в повтор."""
     return (source.enabled and source.source_type == "news_media" and source.ownership == "media"
             and data.get("raw_item_id") == raw_id and data.get("state") == "waiting"
-            and data.get("reason") in ("primary_quota_cooldown", "comparison_unavailable")
+            and data.get("reason") in _UNSTARTED_MEDIA_REASONS
             and data.get("next_action") == "retry_prepare"
             and data.get("replacement_raw_item_id") is None
             and all(data.get(k) == 0 for k in ("attempts", "fallback_attempts", "audit_attempts")))
@@ -1254,7 +1255,7 @@ def adopt_fallback_request(session: Session, raw_id: int, *, now: datetime) -> b
     deadline = min(_stamp(data["deadline_at"]), now+FALLBACK_WAIT)
     if data.get("fallback_deadline_at"):
         deadline = min(deadline, _stamp(data["fallback_deadline_at"]))
-    deferred = data.get("reason") in ("primary_quota_cooldown", "comparison_unavailable")
+    deferred = data.get("reason") in _UNSTARTED_MEDIA_REASONS
     primary_retry = (data.get("next_action") == "retry_prepare"
                      and data.get("reason") == "processing_error"
                      and 0 < data["attempts"] < _primary_attempt_limit(data))
@@ -1262,6 +1263,7 @@ def adopt_fallback_request(session: Session, raw_id: int, *, now: datetime) -> b
          reason="validated_existing_fallback_request", next_at=now,
          deferred_primary_at=data["next_attempt_at"] if deferred else None,
          comparison_deferred=data.get("reason") == "comparison_unavailable",
+         error_tail_deferred=data.get("reason") == "primary_5xx_pause",
          interrupted_retry_at=data["next_attempt_at"] if primary_retry else None,
          attempts=data["attempts"] if deferred else max(1, data["attempts"]),
          last_error_type="ValidatedFallbackRequest",
@@ -1419,7 +1421,8 @@ def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime,
     if data.get("deferred_primary_at"):
         # Если оба провайдера на паузе, не оставляем новую тему только в резерве.
         _set(record, now=now, state="waiting", action="retry_prepare",
-             reason=("comparison_unavailable" if data.get("comparison_deferred")
+             reason=("primary_5xx_pause" if data.get("error_tail_deferred")
+                     else "comparison_unavailable" if data.get("comparison_deferred")
                      else "primary_quota_cooldown"),
              next_at=max(now, _stamp(data["deferred_primary_at"])),
              attempt_kind=None, attempt_deadline_at=None, fallback_reply_lease=None,

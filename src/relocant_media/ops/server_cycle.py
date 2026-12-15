@@ -2353,6 +2353,9 @@ def main() -> None:
             lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
             first_attempt_deadlines=lambda: first_deadlines,
             offer_waiting_media=lifecycle.offer_waiting_media if hosted_key else None,
+            offer_error_media=(
+                (lambda key: lifecycle.offer_waiting_media(key, primary_failed=True))
+                if hosted_key else None),
             offer_comparison_media=(
                 (lambda key: lifecycle.offer_waiting_media(key, comparison_failed=True))
                 if args.queue_check and hosted_key else None),

@@ -641,7 +641,8 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                    if details.get("extension_stop") in (
                        "quota", "errors", "time", "reserve_deadline") else {}),
                 **{key: details[key] for key in (
-                    "quota_deferred_count", "quota_fallback_count", "extension_deferred_count")
+                    "quota_deferred_count", "quota_fallback_count", "extension_deferred_count",
+                    "error_media_tail_count")
                    if type(details.get(key)) is int and 0 < details[key] <= MAX_PRIMARY_ITEMS},
                 **({"local_deadline_first_attempt_completed":
                     local_due in details.get("processed_raw_item_ids", [])}
