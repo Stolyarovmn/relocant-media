@@ -322,6 +322,8 @@ def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatc
         session.flush()
         run_id = origin.id
         report = {"run_id": run_id, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 70,
+                  "window": {"since": (now - timedelta(hours=24)).isoformat(),
+                             "until": now.isoformat()},
                   "gpt_deferred_count": 0, "processed_raw_item_ids": list(range(6, 11)),
                   "first_attempts": {"started": 8}, "processing_errors": [
                       {"raw_item_id": key, "error_type": "GeminiWorkerError",
@@ -390,6 +392,7 @@ def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatc
     server_cycle.main()
     result = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
     assert result["reserve_from_ranked"] and result["processed_raw_item_ids"] == []
+    assert result["window"]["since"] == report["window"]["since"]
     assert result["sent_message_ids"] == [] and not result["window_complete"]
     assert result["lifecycle_fallback_ids"] == list(range(13, 21))
     assert result["hosted_gpt_fallback"]["packet_sizes"] == [5, 3]
