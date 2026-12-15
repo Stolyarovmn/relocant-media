@@ -332,7 +332,16 @@ def select_candidates(
         if crowded:
             backlog_ids = [key for stamp, key in ordinary if stamp > until + MEDIA_LOOKAHEAD]
             backlog_ids = backlog_ids[:MAX_PRIMARY_ITEMS - MIXED_PASS]
-    early_ids = [key for _, key in early_media[:5]] if crowded or len(early_media) >= 5 else []
+    early_limit = 5
+    if crowded and not queue_only:
+        # Собрать следующие позиции до среза. Полный разбор и резерв после
+        # сбоев должны видеть разные темы с ближайшими сроками из тех же 30.
+        cutoff = before_collection + timedelta(minutes=10)
+        at_risk = sum(stamp <= cutoff for stamp, _ in early_media)
+        room = limit // 2 - len(imminent_media)
+        early_limit = max(early_limit, min(room, at_risk))
+    early_ids = [key for _, key in early_media[:early_limit]] if (
+        crowded or len(early_media) >= 5) else []
     protected_ids = (first_local, rescue_id, *pressure_ids)
     reserved: set[int] = set()
     for key in (*protected_ids, *compare_ids, *early_ids, *backlog_ids):
