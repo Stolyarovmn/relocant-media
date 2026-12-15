@@ -115,6 +115,34 @@ def _media_extension(
     return viable[:MAX_PRIMARY_ITEMS - MIXED_PASS]
 
 
+def _public_media(row: dict[str, Any]) -> bool:
+    source = row.get("source")
+    return (isinstance(source, dict) and source.get("ownership") == "media"
+            and source.get("type") == "news_media")
+
+
+def _reserve_candidates(
+    pool: list[dict[str, Any]], batch: dict[str, Any], selected: list[dict[str, Any]],
+    deadlines: dict[int, datetime],
+) -> list[dict[str, Any]]:
+    """Только свободные места до десяти. Действуют лишь при паузе основной модели."""
+    slots = MAX_PRIMARY_ITEMS - len(selected)
+    if not 0 < slots <= MAX_PRIMARY_ITEMS - MIXED_PASS:
+        return []
+    if batch.get("status") != "ranked" and not (
+            batch.get("status") == "fallback" and provider_handoff(batch)
+            and batch.get("error_phase") in ("http_error_429", "quota_cooldown")):
+        return []
+    deferred = batch.get("deferred_ids")
+    if not isinstance(deferred, list) or not all(type(i) is int for i in deferred):
+        return []
+    available = {row["raw_item_id"]: row for row in pool
+                 if _public_media(row) and row["raw_item_id"] in deadlines}
+    occupied = {row["raw_item_id"] for row in selected}
+    return [available[key] for key in dict.fromkeys(deferred)
+            if key in available and key not in occupied][:slots]
+
+
 def _offer_quota_tail(
     remaining: list[dict[str, Any]], deadlines: dict[int, datetime], *,
     slots: int, review_end: datetime, clock: Callable[[], datetime],
@@ -122,8 +150,7 @@ def _offer_quota_tail(
 ) -> list[int]:
     """Сначала ближайшие сроки в уже отобранной группе. Без вызовов Gemini."""
     waiting = {row["raw_item_id"] for row in remaining
-               if row["raw_item_id"] in deadlines and (
-                   row.get("urgent_media") is True or "early_media_order" in row)}
+               if row["raw_item_id"] in deadlines and _public_media(row)}
     offered: list[int] = []
     for key in sorted(waiting, key=lambda i: (deadlines[i], i)):
         at = clock()
@@ -603,6 +630,7 @@ def run_cycle(
                 manifest["candidate_count"] = 0
             if early_ids:
                 manifest["candidates"].sort(key=lambda item: item["raw_item_id"] not in early_ids)
+            quota_candidates: list[dict[str, Any]] = []
             extra_ids: set[int] = set()
             extra_early: set[int] = set()
             if (extend_media and limit == MIXED_PASS and (not queue_first or queue_check)
@@ -621,6 +649,9 @@ def run_cycle(
                     manifest["candidate_count"] = len(manifest["candidates"])
                     batch["media_extension_ids"] = [row["raw_item_id"] for row in extra]
                     batch["deferred_ids"] = [i for i in batch["deferred_ids"] if i not in extra_ids]
+                if offer_waiting_media:
+                    quota_candidates = _reserve_candidates(
+                        pool, batch, manifest["candidates"], deadlines)
             reassessments = sum(c.get("reassessment") is True for c in manifest["candidates"])
             heartbeat["queue_selection"] = {
                 "fresh": len(manifest["candidates"]) - len(retry_ids) - reassessments,
@@ -666,11 +697,10 @@ def run_cycle(
                         if (heartbeat["extension_stop"] == "quota" and offer_waiting_media
                                 and deadlines and not submissions_only
                                 and len(processing_errors) < SMALL_PASS):
-                            # После паузы Gemini не захватываем карточки. Только уже
-                            # отобранные СМИ в пределах общего лимита этого прохода.
+                            # Резервные места не входят в отбор и попытки Gemini.
                             offers = _offer_quota_tail(
-                                manifest["candidates"][position:], deadlines,
-                                slots=MAX_PRIMARY_ITEMS - len(quota_fallback),
+                                [*manifest["candidates"][position:], *quota_candidates], deadlines,
+                                slots=MAX_PRIMARY_ITEMS - position,
                                 review_end=review_end,
                                 clock=lambda: now + timedelta(seconds=monotonic() - cycle_started),
                                 offer=offer_waiting_media,
