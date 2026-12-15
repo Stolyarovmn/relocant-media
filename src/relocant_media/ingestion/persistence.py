@@ -1,6 +1,6 @@
 import hashlib
 import json
-from datetime import UTC
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import or_, select
@@ -201,6 +201,18 @@ def _upsert_locked(
             existing.canonical_url = canonical_url
             existing.content_sha256 = fingerprint
             continue
+        # До записи запоминаем только хеш проверяемой версии той же статьи.
+        # Для документов, упомянутых в редакционных решениях, выше действует заморозка.
+        previous = None
+        if (existing is not None and existing.url == item.url
+                and existing.canonical_url == canonical_url
+                and existing.published_at == item.published_at
+                and existing.published_at_precision == item.published_at_precision
+                and (existing.title, existing.body) != (item.title, item.body)
+                and item.title.strip() and item.body.strip()):
+            from relocant_media.services.material_lifecycle import _fingerprint
+
+            previous = _fingerprint(existing)
         values = {
             "source_id": item.source_id,
             "external_id": item.external_id,
@@ -234,6 +246,12 @@ def _upsert_locked(
         if persisted is None:
             raise RuntimeError("raw item upsert did not materialize a row")
         upsert_media_snapshot(session, persisted.id, item)
+        if previous is not None:
+            from relocant_media.services.material_lifecycle import refresh_unstarted_media
+
+            # Core upsert не обновляет уже прочитанный ORM-объект.
+            session.refresh(persisted)
+            refresh_unstarted_media(session, persisted, previous=previous, now=datetime.now(UTC))
     return len(items)
 
 

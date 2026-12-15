@@ -792,6 +792,72 @@ def test_orphan_alias_cannot_bypass_read_only_guard(session):
     assert not can_retry_snapshot(session, 1, now=NOW)
 
 
+@pytest.mark.parametrize("change", [
+    "body", "title", "url", "published_at", "stale_hash", "after_attempt", "expired",
+    "disabled", "foreign", "direct", "reviewed",
+])
+def test_collected_media_text_can_change_before_first_attempt(session, change):
+    from relocant_media.collectors.base import RawItem as Collected
+    from relocant_media.storage.models import SourceRevision
+
+    media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+    sync_source(session, "belgrade", media)
+    now = datetime.now(UTC) - timedelta(minutes=5)
+    start = now - MATERIAL_TTL if change == "expired" else now
+    item = Collected(source_id=media.id, external_id="article-1",
+                     url="https://nova.rs/vesti/grad/" if change != "foreign"
+                     else "https://example.test/vesti/grad/",
+                     title="Izmene u gradskom prevozu", body="Autobusi menjaju trasu.",
+                     published_at=start, published_at_precision="instant")
+    assert capture_collected_batch(session, [item]) == (1, 0)
+    row = session.scalar(select(RawItem).where(RawItem.source_id == media.id))
+    key = row.id
+    old = lifecycle_state(session, key, now=start)
+    assert old["next_action"] == "prepare"
+    if change == "after_attempt":
+        assert before_attempt(session, key, now=now)
+        after_error(session, key, "ProviderTimeout", now=now)
+    elif change == "stale_hash":
+        row.body = "Непроверенная подмена перед сбором"
+    elif change == "disabled":
+        session.get(Source, media.id).enabled = False
+    elif change == "reviewed":
+        session.add(EditorialRun(raw_item_id=key, delivery_status="pending", created_at=now,
+                                 outcome={"status": "skipped", "reason": "ranking_rejected"},
+                                 evidence={"documents": []}))
+    session.commit()
+    update = replace(item, body="Autobusi menjaju trasu kod mosta.")
+    if change == "title":
+        update = replace(item, title="Nove izmene u gradskom prevozu")
+    elif change == "url":
+        update = replace(update, url="https://nova.rs/vesti/drugi-grad/")
+    elif change == "published_at":
+        update = replace(update, published_at=now + timedelta(minutes=1))
+    if change == "direct":
+        row.body = update.body
+    elif change == "reviewed":
+        assert capture_collected_batch(session, [update]) == (0, 1)
+        assert session.scalar(select(func.count()).select_from(SourceRevision)) == 1
+        assert session.get(RawItem, key).body == item.body
+        return
+    else:
+        assert capture_collected_batch(session, [update]) == (1, 0)
+    session.commit()
+    checked = datetime.now(UTC)
+    state = lifecycle_state(session, key, now=checked)
+    assert state["deadline_at"] == old["deadline_at"]
+    assert state["first_seen_at"] == old["first_seen_at"]
+    if change not in ("title", "body"):
+        assert state["state"] == "blocked" and not state.get("evidence_refreshes")
+        return
+    assert state["state"] == "waiting" and state["next_action"] == "prepare"
+    assert state["attempts"] == state["fallback_attempts"] == 0
+    assert state["evidence_refreshes"][0]["previous_sha256"] == old["fingerprints"][str(key)]
+    assert state["fingerprints"][str(key)] != old["fingerprints"][str(key)]
+    assert before_attempt(session, key, now=checked)
+    assert lifecycle_state(session, key, now=checked)["attempts"] == 1
+
+
 def test_validated_refresh_updates_only_fingerprint_and_keeps_attempt_deadline(session):
     assert before_attempt(session, 1, now=NOW)
     after_error(session, 1, "SourceUnavailable", now=NOW)
