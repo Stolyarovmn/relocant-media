@@ -1108,7 +1108,7 @@ def _queue_decision(directory: Path, *, calls: list[Any] | None = None) -> tuple
 
 
 def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
-                       series: bool = False) -> tuple[bool, str]:
+                       series: bool = False, recheck: bool = False) -> tuple[bool, str]:
     """Причина для журнала не содержит идентификаторов и данных материалов."""
     if not report:
         return False, "invalid_report"
@@ -1137,8 +1137,10 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
     elif primary.get("scope") in ("gemini_response", "gemini_5xx"):
         if calls is None or not recovered_response(primary, calls):
             return False, "model_or_observation_failure"
-        if primary["scope"] == "gemini_5xx" and not resolved_by_reserve(
-                hosted, primary["raw_item_id"], calls):
+        if (primary["scope"] == "gemini_5xx"
+                and not resolved_by_reserve(hosted, primary["raw_item_id"], calls)
+                and not (recheck and queue_cadence.confirmed_owner_handoff(
+                    report, calls, primary["raw_item_id"]))):
             return False, "fallback_unconfirmed"
     elif calls is not None and _failed_calls(calls):
         return False, "model_or_observation_failure"
@@ -1238,14 +1240,18 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
                 if (_failed_calls(calls) or report.get("processing_errors") != []
                         or "recovered_claims_at" in report):
                     return False, "queue_pass_complete"
-            eligible, reason = _queue_eligibility(report, calls=calls, series=True)
+            eligible, reason = _queue_eligibility(report, calls=calls, series=True, recheck=True)
             if not eligible or not queue_cadence.completed_recheck(report, calls, reason):
                 return False, "queue_pass_complete"
             if not queue_cadence.has_time_for_extra(start, finished):
                 return False, "queue_window_closed"
-            ready["queue_series"] = {"kind": "after_recheck", "full": start, "done": 1,
-                                     "last": finished}
-            return True, "queue_after_recovery"
+            # Шесть тем в №22900 могли истечь за время обязательного приёма.
+            urgent = report.get("remaining_media_30m_count")
+            available = queue_cadence.available_events(report) or 0
+            first_only = type(urgent) is int and 5 <= urgent <= available
+            kind = "urgent_after_recheck" if first_only else "after_recheck"
+            ready["queue_series"] = {"kind": kind, "full": start, "done": 1, "last": finished}
+            return True, "urgent_after_recovery" if first_only else "queue_after_recovery"
         if previous.get("kind") != "backlog":
             return False, "queue_pass_complete"
         done = previous["done"] + 1
@@ -1438,7 +1444,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                 if series["kind"] == "reserve":
                     reserve_target = series["target"]
                 else:
-                    queue_first = series["done"] in (0, 2)
+                    queue_first = (series["done"] in (0, 2)
+                                   or series["kind"] == "urgent_after_recheck")
             _runtime_phase("queue_pass_selected")
     slot = (due_digest_slot(datetime.now(UTC)) if mode in {"digest", "editorial", "intake"}
             and environment.get("GITHUB_ACTIONS") == "true"

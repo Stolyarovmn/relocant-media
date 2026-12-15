@@ -1,0 +1,158 @@
+"""Смена мест в предварительном сравнении без решений о судьбе материалов."""
+
+import html
+import math
+import re
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+_SERBIAN = str.maketrans(dict(zip(
+    "абвгдђежзијклљмнњопрстћуфхцчџшšđžćč",
+    "a b v g d dj e z z i j k l lj m n nj o p r s t c u f h c c dz s s dj z c c".split(),
+    strict=True,
+)))
+_STOP = frozenset("""
+    ali bila bilo danas gde ima ipak ili jos kao kako kada koji koja koje nakon nije nisu
+    nova novi ove zbog samo sve svi sada sta sto vise vreme kod tekst video foto izvor
+    dana podeli vest vesti komentara srbija srbije srbiji rekao saopstio navodi
+""".split())
+_CHANGE = re.compile(
+    r"\b(?:demant|opovrg|neistin|isprav|otkaz|otvoren|zatvoren|odloz|povuc|ukida|ne\b)"
+)
+_SERVICE = re.compile(
+    r"\b(?:moratorijum|penzij|isplat|isplaciv|socijaln\w* davanj|placen\w* odsustv|"
+    r"olaksic|telefonsk\w* linij|prijav\w* za pomoc|da se (?:jave|prijav|evidentir)|"
+    r"nose maske|obustav\w* saobracaja)"
+)
+_DISTRICT = re.compile(r"\b(?:baric(?:a|u|em)?|umk[aeui]|umci|obrenov(?:ac|c\w*)|"
+                       r"cukaric\w*|sremcic\w*|beograd\w*)\b")
+
+
+@dataclass(frozen=True)
+class MediaItem:
+    key: int
+    title: str
+    lead: str
+    deadline: datetime
+    local: bool
+    movable: bool
+
+
+def _clean(value: str) -> str:
+    return " ".join(re.findall("[a-z0-9]+", html.unescape(value).lower().translate(_SERBIAN)))
+
+
+def _roots(text: str) -> set[str]:
+    return {word[:6] if len(word) > 6 else re.sub(r"(?<=....)[aeiou]$", "", word)
+            for word in text.split()
+            if len(word) >= 3 and word not in _STOP and not word.isdigit()}
+
+
+def _service(title: str, text: str) -> bool:
+    medical = (re.search(r"\b(?:dom zdravlja|ambulant|bolnic)", text)
+               and re.search(r"\b(?:zatvor|premesten|pacijent|dezurstv)", title))
+    return bool(medical or _SERVICE.search(title))
+
+
+def _topics(texts: dict[int, tuple[str, str]]) -> dict[int, int]:
+    """Сходство только с представителем темы. Цепочки совпадений не склеиваем."""
+    terms = {key: (_roots(title), _roots(lead)) for key, (title, lead) in texts.items()}
+    counts = Counter(word for title, lead in terms.values() for word in title | lead)
+    weights = {w: math.log((len(texts) + 1) / (n + 1)) ** 2 + 0.1 for w, n in counts.items()}
+
+    def mass(words: set[str]) -> float:
+        return sum(weights[w] for w in sorted(words))
+
+    # Ограничиваем число соседей по общему слову, сохраняя обход всей очереди.
+    index: dict[str, deque[int]] = defaultdict(lambda: deque(maxlen=48))
+    vectors: dict[int, tuple[set[str], float, tuple[str, ...]]] = {}
+    topics = {}
+    for key, (title, lead) in terms.items():
+        words = title | lead
+        norm = math.sqrt(mass(words))
+        headline = texts[key][0]
+        marks = (*re.findall(r"\d+", headline), *_CHANGE.findall(headline))
+        neighbours = Counter(i for w in sorted(words) for i in index[w])
+        best, leader = 0.40, key
+        for other, hits in neighbours.most_common(24):
+            if hits < 3:
+                break
+            previous, length, flags = vectors[other]
+            if flags != marks or not title.intersection(terms[other][0]):
+                continue
+            score = mass(words & previous) / (norm * length)
+            if score >= best:
+                best, leader = score, other
+        topics[key] = leader
+        if leader == key:
+            vectors[key] = words, norm, marks
+            for word in words:
+                index[word].append(key)
+    return topics
+
+
+def _history(runs: Iterable[dict[str, Any]]) -> tuple[set[int], Counter[int]]:
+    seen: set[int] = set()
+    deferred: Counter[int] = Counter()
+    for run in runs:
+        batch = run.get("batch_preselection")
+        if not isinstance(batch, dict):
+            continue
+        for field in ("selected_ids", "deferred_ids", "full_review_ids", "media_extension_ids",
+                      "protected_ids"):
+            ids = batch.get(field)
+            if not isinstance(ids, list):
+                continue
+            unique = {i for i in ids if type(i) is int}
+            seen.update(unique)
+            if field == "deferred_ids" and batch.get("status") == "ranked":
+                deferred.update(unique)
+    return seen, deferred
+
+
+def rotate_media(
+    items: list[MediaItem], shortlist: list[int], runs: Iterable[dict[str, Any]],
+) -> tuple[dict[int, int], dict[str, int]]:
+    """До пяти новых тем за счёт повторно отложенных, без изменения размера окна."""
+    seen, deferred = _history(runs)
+    texts = {row.key: (_clean(row.title), _clean(row.lead)) for row in items}
+    topics = _topics(texts)
+    occupied = set(shortlist) | seen
+    represented = {topic for key, topic in topics.items() if key in occupied}
+    candidates = []
+    slots = []
+    for row in items:
+        key = row.key
+        title, lead = texts[key]
+        text = title + " " + lead
+        service = _service(title, text)
+        if (key in shortlist and row.movable and deferred[key] >= 2 and not service
+                and not _CHANGE.search(title)):
+            slots.append(row)
+        if key in occupied or topics[key] in represented:
+            continue
+        useful = service and (row.local or bool(_DISTRICT.search(text)))
+        candidates.append((not useful, not row.local, row.deadline, key))
+    slots.sort(key=lambda row: (deferred[row.key], row.deadline, shortlist.index(row.key)),
+               reverse=True)
+    swaps: dict[int, int] = {}
+    for ordinary, _, _, key in sorted(candidates):
+        if len(swaps) >= 5 or not slots:
+            break
+        if topics[key] in represented:
+            continue
+        # Местная спортивная заметка уступает место только местной полезной теме.
+        slot = next((s for s in slots if not s.local or not ordinary), None)
+        if slot is not None:
+            slots.remove(slot)
+            swaps[slot.key] = key
+            represented.add(topics[key])
+    sizes = Counter(topics.values())
+    return swaps, {
+        "evaluated": len(items), "topics": len(sizes),
+        "grouped": sum(size for size in sizes.values() if size > 1),
+        "unseen": sum(row.key not in seen for row in items), "rotated": len(swaps),
+    }

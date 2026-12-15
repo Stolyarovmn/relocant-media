@@ -189,19 +189,27 @@ class ReviewedEventInputs:
             self._candidates[key] = candidate
         return candidate
 
-    def package_candidates(self, run: EditorialRun, city: str) -> tuple[EventCandidate, ...]:
-        """Кэшируем разбор документа, но каждый раз сверяем содержимое пакета с хешем."""
+    def package_candidates(
+        self, run: EditorialRun, city: str, *, anchor: EventCandidate | None = None,
+    ) -> tuple[EventCandidate, ...]:
+        """По ранее проверенному хешу можно только исключить несовпадающий пакет."""
         payload = run.outcome.get("_package")
         expected = run.outcome.get("_package_sha256")
         if not isinstance(payload, dict) or not isinstance(expected, str) or len(expected) != 64:
+            return ()
+        key = run.raw_item_id, city, expected
+        cached = self._packages.get(key)
+        # Пакет с тем же хешем содержит те же документы. При любом возможном
+        # совпадении заново проверяем текущее содержимое, включая правки на месте.
+        if (anchor is not None and cached is not None
+                and not any(same_event(anchor, doc) for doc in cached)):
             return ()
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True,
                              separators=(",", ":")).encode()
         if len(encoded) > 512*1024 or hashlib.sha256(encoded).hexdigest() != expected:
             return ()
-        key = run.raw_item_id, city, expected
-        if key in self._packages:
-            return self._packages[key]
+        if cached is not None:
+            return cached
         from relocant_media.ai.package import EditorialPackage
 
         package = EditorialPackage.model_validate_json(encoded)
@@ -226,7 +234,7 @@ def _possible_saved_package_match(
 ) -> bool:
     """Только резерв для сверки transport, без восстановления evidence или нового допуска."""
     try:
-        saved = (inputs or ReviewedEventInputs()).package_candidates(run, city)
+        saved = (inputs or ReviewedEventInputs()).package_candidates(run, city, anchor=anchor)
         return any(same_event(anchor, doc) for doc in saved)
     except (ValueError, TypeError, ValidationError):
         return False

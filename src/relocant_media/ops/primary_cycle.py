@@ -484,7 +484,9 @@ def run_cycle(
                     prioritize_expiring and len(retry_ids) == 2
                     and not (previous and previous.get("rejection_audit_deferred"))
                     and _can_defer_rejection_audit(session, retry_ids[1], now))
+                media_triage: dict[str, int] = {}
                 manifest = select_candidates(session, city=city,
+                    media_triage=media_triage,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]),
                     limit=30 if preselect else max(1, normal_limit), newest_first=newest_first,
@@ -503,6 +505,8 @@ def run_cycle(
                     outside_headline_phrases=outside_headline_phrases,
                     freshness_timezone=freshness_timezone,
                     source_priorities=candidate_priorities() if candidate_priorities else None)
+            if media_triage:
+                heartbeat["media_triage"] = media_triage
             if discarded := manifest.get("freshness_discarded"):
                 heartbeat["queue_freshness_discarded"] = discarded
             gpt_waiting = False

@@ -747,6 +747,51 @@ def test_imminent_media_reach_model_beyond_first_thirty(
     assert len(result["processed_raw_item_ids"]) == 5
 
 
+@pytest.mark.parametrize("imminent,minutes,extra,expected", [
+    (0, 35, False, 15), (0, 40, False, 15), (0, 41, False, 5),
+    (7, 35, False, 8), (0, 35, True, 5),
+])
+def test_next_collection_media_remain_available_after_selection(
+    queue, tmp_path, imminent, minutes, extra, expected,
+):
+    engine, process = queue
+    with Session(engine) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        left = [20] * imminent + [minutes] * 18 + [350] * 40
+        rows = [RawItem(source_id=media.id, external_id=f"early-{i}", title=f"Rezultati {i}",
+                        url=f"https://nova.rs/early/{i}/", body=f"Rezultati sektora {i}",
+                        published_at=NOW - timedelta(minutes=360 - value),
+                        published_at_precision="instant") for i, value in enumerate(left)]
+        session.add_all(rows)
+        session.flush()
+        ids = [row.id for row in rows]
+        session.commit()
+    deadlines = {key: NOW + timedelta(minutes=value)
+                 for key, value in zip(ids, left, strict=True)}
+    compared = []
+
+    def order(pool, n):
+        compared.extend(row["raw_item_id"] for row in pool)
+        return pool[:n], {"status": "ranked", "submitted_count": len(pool),
+                          "selected_ids": compared[:n], "deferred_ids": compared[n:]}
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "compare", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": extra}, process=process, limit=8,
+        newest_first=True, close_window=not extra, preselect=order, extend_media=True,
+        first_attempt_deadlines=lambda: deadlines, freshness_timezone="Europe/Belgrade")
+    batch = result["batch_preselection"]
+    visible = set(compared + batch["protected_ids"])
+    assert len(visible) == 30
+    assert set(ids[:imminent]) <= visible
+    early = set(ids[imminent:imminent + 18])
+    assert visible & early == set(ids[imminent:imminent + expected])
+    assert result["first_attempts"]["media_30m"] == imminent
+    assert len(batch["full_review_ids"]) <= 10
+    if expected == 15:
+        assert len(early.intersection(batch["deferred_ids"])) >= 5
+
+
 def test_media_pressure_uses_only_confirmed_recent_gemini_failures():
     error = {"error_type": "GeminiWorkerError", "error_phase": "http_error_429"}
 

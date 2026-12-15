@@ -7,13 +7,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from types import SimpleNamespace
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from test_editorial_package import bind_context, package_payload
 
 from relocant_media.ai.package import canonical_json
+from relocant_media.domain.dedup import EventCandidate
 from relocant_media.ops.candidates_cli import select_candidates
+from relocant_media.services import editorial
 from relocant_media.services.editorial import _snapshot_member
 from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
@@ -105,6 +108,63 @@ def test_queue_scans_do_not_reload_history_per_candidate(tmp_path):
     large = measure(tmp_path / "large.db", 12, 4)
     for previous, current in zip(small, large, strict=True):
         assert current["selects"] == previous["selects"] <= 9
+
+
+def test_unrelated_packages_are_encoded_once_per_sweep(tmp_path, monkeypatch):
+    encodings = []
+
+    def count(value, *args, **kwargs):
+        if isinstance(value, dict) and value.get("policy_version") == "subscription-editorial-v1":
+            encodings.append(value["raw_item_id"])
+        return json.dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(editorial, "json", SimpleNamespace(dumps=count, loads=json.loads))
+    cached = measure(tmp_path / "cached.db", 12, 4)
+    # Два прохода. В каждом свои снимки для проверки сроков и для отбора.
+    snapshots = 2 * 2
+    assert sorted(encodings) == [item for item in range(1, 5) for _ in range(snapshots)]
+
+    # Контрольная очередь проходит полную проверку пакета на каждой паре.
+    original = editorial.ReviewedEventInputs.package_candidates
+
+    def full_check(self, run, city, *, anchor=None):
+        return original(self, run, city)
+
+    encodings.clear()
+    monkeypatch.setattr(editorial.ReviewedEventInputs, "package_candidates", full_check)
+    full = measure(tmp_path / "full.db", 12, 4)
+    assert len(encodings) == 12 * 4 * snapshots
+    for before, after in zip(full, cached, strict=True):
+        assert before["manifest_sha256"] == after["manifest_sha256"]
+
+
+def test_possible_match_rechecks_live_package_and_new_digest():
+    payload = package_payload()
+    run = EditorialRun(raw_item_id=payload["raw_item_id"], outcome={
+        "_package": payload, "_package_sha256": hashlib.sha256(
+            canonical_json(payload).encode()).hexdigest(),
+    })
+    inputs = editorial.ReviewedEventInputs()
+
+    def matches(url):
+        anchor = EventCandidate(42, "queue", url, "Театр", "Отдельная новость", None)
+        return editorial._possible_saved_package_match(run, anchor, "belgrade", inputs)
+
+    first = payload["evidence"]["url"]
+    second = "https://example.test/another-story"
+    assert not matches(second)
+    assert matches(first)
+    assert not inputs.package_candidates(run, "novi-sad")
+
+    payload["evidence"]["body"] += " Изменение без пересчёта хеша."
+    assert not matches(first)
+    assert not inputs.package_candidates(run, "belgrade")
+
+    payload["evidence"]["url"] = second
+    bind_context(payload)
+    run.outcome["_package_sha256"] = hashlib.sha256(canonical_json(payload).encode()).hexdigest()
+    assert matches(second)
+    assert not matches(first)
 
 
 if __name__ == "__main__":

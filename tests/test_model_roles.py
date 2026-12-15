@@ -17,7 +17,8 @@ def test_without_overrides_everything_stays_on_one_model():
 def test_overrides_split_draft_and_review():
     models = role_models({"GEMINI_MODEL": "lite", "GEMINI_MODEL_DRAFT": " strong ",
                           "GEMINI_MODEL_REVIEW": ""})
-    assert models == {"default": "lite", "draft": "strong", "review": "lite"}
+    assert models == {"default": "lite", "draft": "strong", "review": "lite",
+                      "selection": "lite"}
     assert cache_model_id(models) == "lite|draft=strong"
 
 
@@ -65,3 +66,38 @@ def test_audit_records_the_model_that_actually_answered(tmp_path):
     ai.generate_json(task="rank", system_instruction="", prompt="", response_schema={})
     assert [json.loads(line)["model"] for line in audit.read_text().splitlines()] == [
         "strong", "lite"]
+
+
+def test_selection_override_keeps_claims_verification_and_reviews_separate(tmp_path):
+    models = role_models({"GEMINI_MODEL": "base", "GEMINI_MODEL_SELECTION": " quick ",
+                          "GEMINI_MODEL_DRAFT": "writer", "GEMINI_MODEL_REVIEW": "check"})
+    assert cache_model_id(models) == "base|draft=writer|review=check|selection=quick"
+    calls: list = []
+    provider = RoleRoutedProvider(models, lambda name: Fake(name, calls))
+    audit = tmp_path / "ai-calls.jsonl"
+    ai = ServerAI(provider, audit_path=audit, provider_name="gemini", model_id="base")
+    expected = [
+        ("batch_preselect", "quick"), ("rank", "quick"), ("claims", "base"),
+        ("verify", "base"), ("audit_rejection", "base"), ("draft", "writer"),
+        ("independent_facts", "check"), ("independent_utility", "check"),
+    ]
+    for task, _ in expected:
+        ai.generate_json(task=task, system_instruction="", prompt="", response_schema={})
+    assert calls == expected
+    assert [json.loads(line)["model"] for line in audit.read_text().splitlines()] == [
+        model for task, model in expected]
+
+
+@pytest.mark.parametrize("selection", ["", "   ", "base"])
+def test_no_change_to_cache_or_client_when_selection_uses_default(selection):
+    models = role_models({"GEMINI_MODEL": "base", "GEMINI_MODEL_SELECTION": selection})
+    assert cache_model_id(models) == "base"
+    built = []
+
+    def factory(name):
+        built.append(name)
+        return Fake(name, [])
+
+    provider = RoleRoutedProvider(models, factory)
+    assert provider.model_for("batch_preselect") == provider.model_for("rank") == "base"
+    assert built == ["base"]
