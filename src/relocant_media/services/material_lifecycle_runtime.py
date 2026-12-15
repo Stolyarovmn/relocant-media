@@ -91,7 +91,7 @@ class MaterialLifecycleRuntime:
             session.commit()
         return core.LifecycleSweep(due, sweep.rejection_audit_ids, sweep.fallback_ids,
                                    sweep.excluded_ids, sweep.blocked_ids,
-                                   sweep.first_attempt_deadlines)
+                                   sweep.first_attempt_deadlines, sweep.resumed_media_ids)
 
     def provider_for(self, raw_id: int) -> StructuredAIProvider:
         """Delegate берёт этот provider снаружи PublicPreparationCache."""
@@ -244,13 +244,15 @@ class MaterialLifecycleRuntime:
             return False
         with Session(self.engine) as session:
             state = self._state(session, raw_id)
-            if (state.get("raw_item_id") != raw_id or state.get("next_action") != "prepare"
+            _, source, _, _ = core._objects(session, raw_id)
+            resumed = core.unstarted_quota_media(state, raw_id, source)
+            if (state.get("raw_item_id") != raw_id
+                    or (state.get("next_action") != "prepare" and not resumed)
                     or any(state.get(k) != 0 for k in (
                         "attempts", "fallback_attempts", "audit_attempts"))
                     or state.get("replacement_raw_item_id") is not None
                     or session.get(EditorialRun, raw_id) is not None):
                 return False
-            _, source, _, _ = core._objects(session, raw_id)
             if source.source_type != "news_media" or source.ownership != "media":
                 return False
             # Проверяются домен, действующая пауза именно для rank и срок.

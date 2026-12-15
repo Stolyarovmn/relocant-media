@@ -2241,7 +2241,8 @@ def main() -> None:
         def allowed_items() -> set[int]:
             return set(scope.get("submission_raw_ids", []))
         def deferred_items(session: Session) -> set[int]:
-            return pending_gpt_ids(session, now=datetime.now(UTC))
+            return pending_gpt_ids(session, now=datetime.now(UTC),
+                                   resumed_media_ids=scope.get("resumed_media_ids", frozenset()))
         profile = load_city_profile("belgrade")
         locality_hints = load_queue_locality_hints("belgrade")
         local_places = locality_hints.place_aliases
@@ -2275,6 +2276,7 @@ def main() -> None:
             # Резерв открывает цикл, который формирует запрос после сохранения состояния.
             sweep = lifecycle.reconcile(reissue_event_fallback=gpt_fallback_enabled)
             scope["lifecycle_fallback_ids"] = set(sweep.fallback_ids)
+            scope["resumed_media_ids"] = sweep.resumed_media_ids
             first_deadlines.clear()
             first_deadlines.update(sweep.first_attempt_deadlines)
             return lifecycle_due_order(sweep.rejection_audit_ids, sweep.due_ids), set(

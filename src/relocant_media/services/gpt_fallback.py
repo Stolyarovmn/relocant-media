@@ -66,6 +66,7 @@ from relocant_media.services.material_lifecycle import (
     ensure_not_terminal,
     fallback_reissued_at,
     response_deadline,
+    unstarted_quota_media,
 )
 from relocant_media.services.native_map import bind_native_map_draft
 from relocant_media.services.policy_reassessment import eligible_policy_reassessment
@@ -259,7 +260,8 @@ def refresh_target(session: Session, run: SchedulerRun, original_id: int) -> int
     return raw_id
 
 
-def pending_gpt_ids(session: Session, *, now: datetime) -> set[int]:
+def pending_gpt_ids(session: Session, *, now: datetime,
+                    resumed_media_ids: frozenset[int] = frozenset()) -> set[int]:
     """Give the subscription monitor a bounded first chance after a Gemini failure."""
     now = _utc(now)
     from relocant_media.services.gpt_batch_fallback import pending_batch_ids
@@ -276,8 +278,11 @@ def pending_gpt_ids(session: Session, *, now: datetime) -> set[int]:
         unresolved = session.execute(select(RawItem, Source).join(Source).where(
             RawItem.id.in_(failed_ids),
         ))
+        # Только первичный отбор передаёт номера после окончания паузы.
+        # Отдельные задания сравнения и проверки резерва сохраняют свои ограничения.
         return batch_ids | {item.id for item, source in unresolved
-                if _registered_public(item, source, registry.get(source.id))
+                if item.id not in resumed_media_ids
+                and _registered_public(item, source, registry.get(source.id))
                 and can_offer_fallback(session, item.id, now=now)
                 and (session.get(EditorialRun, item.id, populate_existing=True) is None
                      or flight_review_marker(session.get(EditorialRun, item.id)) is not None
@@ -422,15 +427,9 @@ def _unstarted_media(session: Session, run: SchedulerRun, raw_id: int) -> bool:
         return False
     record = _read_record(session, raw_id)
     data = record.details if record else {}
-    if (data.get("state") != "waiting" or data.get("reason") != "primary_quota_cooldown"
-            or data.get("next_action") != "retry_prepare" or data.get("raw_item_id") != raw_id
-            or data.get("replacement_raw_item_id") is not None
-            or any(data.get(k) != 0 for k in ("attempts", "fallback_attempts", "audit_attempts"))):
-        return False
     raw = session.get(RawItem, raw_id)
     source = session.get(Source, raw.source_id) if raw else None
-    return (source is not None and source.enabled and source.source_type == "news_media"
-            and source.ownership == "media")
+    return source is not None and unstarted_quota_media(data, raw_id, source)
 
 
 def build_hosted_requests(

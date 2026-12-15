@@ -23,6 +23,7 @@ from relocant_media.services.gpt_fallback import (
     HostedSelection,
     build_hosted_requests,
     build_request,
+    pending_gpt_ids,
 )
 from relocant_media.services.material_lifecycle import MATERIAL_TTL, lifecycle_state
 from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
@@ -168,8 +169,44 @@ def test_offer_remaining_media_only_during_real_pause(
             )
     if offered and fresh:
         _check_reserve_window(database, tmp_path, monkeypatch, report["run_id"], offered)
+    if not offered:
+        return
+    runtime.now = NOW + timedelta(seconds=59)
+    paused = runtime.reconcile()
+    assert set(deadlines) <= paused.excluded_ids
+    assert not paused.resumed_media_ids
     runtime.now = NOW + timedelta(seconds=61)
-    assert set(offered) <= set(runtime.reconcile().due_ids)
+    resumed = runtime.reconcile()
+    assert resumed.resumed_media_ids == set(deadlines)
+    assert not set(deadlines).intersection(resumed.due_ids)
+    assert all(resumed.first_attempt_deadlines[i] == deadline for i, deadline in deadlines.items())
+    with Session(database) as session:
+        assert set(deadlines) <= pending_gpt_ids(session, now=runtime.now)
+        assert not set(deadlines) & pending_gpt_ids(
+            session, now=runtime.now, resumed_media_ids=resumed.resumed_media_ids,
+        )
+    _check_primary_return(database, tmp_path, runtime, deadlines, resumed)
+    assert runtime.offer_waiting_media(offered[0])
+    assert offered[0] in runtime.reconcile().excluded_ids
+
+
+def _check_primary_return(database, tmp_path, runtime, deadlines, sweep):
+    selected = []
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "second", now=runtime.now,
+        ingest=lambda: {"queue_only": True, "queue_first": True, "failures": 0},
+        process=lambda i: selected.append(i) or {"status": "skipped"},
+        lifecycle_due=lambda: (list(sweep.due_ids), set(sweep.excluded_ids) | {1}),
+        first_attempt_deadlines=lambda: sweep.first_attempt_deadlines,
+        deferred_items=lambda session: pending_gpt_ids(
+            session, now=runtime.now, resumed_media_ids=sweep.resumed_media_ids),
+        preselect=lambda pool, n: (pool[:n], {"status": "ranked", "deferred_ids": [
+            item["raw_item_id"] for item in pool[n:]]}),
+        limit=8, close_window=False, refresh_until=True, freshness_timezone="Europe/Belgrade",
+    )
+    assert report["status"] == "PRIMARY_PARTIAL", report
+    assert len(set(selected)) == 8 and set(selected) <= set(deadlines)
+    assert report["first_attempts"]["selected"] == 8
 
 
 def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
@@ -194,7 +231,7 @@ def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
     monkeypatch.setattr(hosted_gpt_fallback, "datetime", Clock)
     monkeypatch.setattr(server_cycle, "datetime", Clock)
     monkeypatch.setattr(server_cycle, "collect_sources", forbidden)
-    monkeypatch.setattr(server_cycle, "IsolatedGeminiProvider", forbidden)
+    monkeypatch.setattr(server_cycle.IsolatedGeminiProvider, "generate_json", forbidden)
     monkeypatch.setattr(server_cycle, "publish_pending", forbidden)
     monkeypatch.setattr(OpenAIResponsesProvider, "check_access", unavailable)
     monkeypatch.setattr(sys, "argv", ["server-cycle", "--queue-only", "--output", str(output),
