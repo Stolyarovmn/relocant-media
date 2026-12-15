@@ -1,8 +1,6 @@
-"""Модель по ролям (#312): черновик и ревью можно отдать другой модели, чем отбор.
+"""Отдельные модели для отбора, черновика и ревью.
 
-Без переменных ``GEMINI_MODEL_DRAFT`` и ``GEMINI_MODEL_REVIEW`` всё работает на
-``GEMINI_MODEL``, как раньше, включая ключ кэша. Переменные — настройка владельца;
-код сам модель не меняет.
+Без настройки владельца все роли используют GEMINI_MODEL и прежний ключ кэша.
 """
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -11,10 +9,16 @@ from relocant_media.ai.provider import StructuredAIProvider
 
 DRAFT_TASKS = frozenset({"draft", "repair_draft", "owner_revision"})
 REVIEW_TASKS = frozenset({"independent_facts", "independent_utility"})
-ROLE_VARIABLES = {"draft": "GEMINI_MODEL_DRAFT", "review": "GEMINI_MODEL_REVIEW"}
+ROLE_VARIABLES = {
+    "draft": "GEMINI_MODEL_DRAFT",
+    "review": "GEMINI_MODEL_REVIEW",
+    "selection": "GEMINI_MODEL_SELECTION",
+}
 
 
 def role_for(task: str) -> str:
+    if task in {"batch_preselect", "rank"}:
+        return "selection"
     if task in DRAFT_TASKS:
         return "draft"
     if task in REVIEW_TASKS:
@@ -35,7 +39,7 @@ def role_models(env: Mapping[str, str]) -> dict[str, str]:
 def cache_model_id(models: Mapping[str, str]) -> str:
     """Prior cache keys stay valid while no role override is set."""
     extra = "".join(f"|{role}={models[role]}" for role in ROLE_VARIABLES
-                    if models[role] != models["default"])
+                    if role in models and models[role] != models["default"])
     return models["default"] + extra
 
 
@@ -51,7 +55,10 @@ class RoleRoutedProvider:
         self._providers = built
 
     def model_for(self, task: str) -> str:
-        return self.models[role_for(task)]
+        role = role_for(task)
+        if role == "selection" and role not in self.models:
+            return self.models["default"]
+        return self.models[role]
 
     def cooldown_remaining(self, task: str) -> float:
         provider = self._providers[self.model_for(task)]
