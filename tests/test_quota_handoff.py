@@ -47,8 +47,9 @@ def database(tmp_path):
 
 def test_quota_tail_order_and_budget():
     order = []
-    rows = [{"raw_item_id": i, "urgent_media": True} for i in [1, 2, 3, 4, 2, 5]]
-    rows.extend([{"raw_item_id": 6}, {"raw_item_id": 7, "early_media_order": 0}])
+    media = {"type": "news_media", "ownership": "media"}
+    rows = [{"raw_item_id": i, "source": media} for i in [1, 2, 3, 4, 2, 5, 7]]
+    rows.append({"raw_item_id": 6, "source": {"ownership": "official"}})
     deadlines = {i: NOW + timedelta(minutes=m)
                  for i, m in [(1, 3), (2, 15), (3, 10), (4, 25), (6, 8), (7, 38)]}
     args = dict(review_end=NOW+timedelta(minutes=4), clock=lambda: NOW,
@@ -62,8 +63,29 @@ def test_quota_tail_order_and_budget():
     assert not order
 
 
+@pytest.mark.parametrize("status,phase,count", [
+    ("ranked", None, 2), ("fallback", "http_error_429", 2),
+    ("fallback", "http_error_5xx", 0), ("not_needed", None, 0),
+])
+def test_reserve_candidates_are_fresh_unique_and_do_not_displace_selected(status, phase, count):
+    media = {"type": "news_media", "ownership": "media"}
+    pool = [{"raw_item_id": i, "source": media} for i in range(1, 15)]
+    pool[8]["source"] = {"type": "news_media", "ownership": "official"}
+    batch = {"status": status, "error_stage": "provider", "error_phase": phase,
+             "deferred_ids": [99, 2, 9, 10, 11, 11, 13, 12]}
+    deadlines = {i: NOW + timedelta(hours=5) for i in [2, 9, 11, 12, 13]}
+    pick = primary_cycle._reserve_candidates
+    assert pick(pool, batch, pool[:8], deadlines) == [pool[10], pool[12]][:count]
+    assert pick(pool, batch, pool[:9], deadlines) == [pool[10]][:count]
+    assert not pick(pool, batch, pool[:10], deadlines)
+    assert not pick(pool, {**batch, "deferred_ids": [True]}, pool[:8], deadlines)
+
+
 @pytest.mark.parametrize("problem", ["none", "disabled", "unregistered", "resumed"])
-def test_offer_remaining_media_only_during_real_pause(database, tmp_path, monkeypatch, problem):
+@pytest.mark.parametrize("fresh", [True, False])
+def test_offer_remaining_media_only_during_real_pause(
+    database, tmp_path, monkeypatch, problem, fresh,
+):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -75,7 +97,7 @@ def test_offer_remaining_media_only_during_real_pause(database, tmp_path, monkey
         sync_source(session, "belgrade", media)
         host = "unregistered.example" if problem == "unregistered" else "nova.rs"
         for i in range(2, 12):
-            at = NOW - timedelta(minutes=340-i)
+            at = NOW - timedelta(minutes=(30 if fresh else 340) - i)
             session.add(RawItem(id=i, source_id=media.id, external_id=f"test-{i}",
                 title=f"Vest broj {i}", url=f"https://{host}/test/{i}/",
                 body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
@@ -87,7 +109,8 @@ def test_offer_remaining_media_only_during_real_pause(database, tmp_path, monkey
     runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW,
         fallback_enabled=problem != "disabled",
         cooldown_remaining=lambda task: 0 if problem == "resumed" else 60)
-    deadlines = {i: NOW + timedelta(minutes=20+i) for i in range(2, 12)}
+    minutes = 330 if fresh else 20
+    deadlines = {i: NOW + timedelta(minutes=minutes+i) for i in range(2, 12)}
 
     def process(key):
         processed.append(key)
@@ -96,15 +119,23 @@ def test_offer_remaining_media_only_during_real_pause(database, tmp_path, monkey
             return runtime.process(key, lambda _: pytest.fail("Gemini на паузе"))
         return {"status": "quota_deferred", "offer_fallback": False}
 
+    def choose(pool, n):
+        return pool[:n], {"status": "fallback", "error_stage": "provider",
+                          "error_phase": "http_error_429",
+                          "deferred_ids": [row["raw_item_id"] for row in pool[n:]]}
+
+    limit = 8 if fresh else 10
     report = primary_cycle.run_cycle(
         database, city="belgrade", output=tmp_path / "tail", now=NOW,
-        ingest=lambda: {"failures": 0}, process=process, limit=10,
+        ingest=lambda: {"failures": 0}, process=process, limit=limit, extend_media=fresh,
         lifecycle_due=lambda: ([], {1}), first_attempt_deadlines=lambda: deadlines,
-        preselect=lambda pool, n: (pool[:n], {"status": "ranked"}),
+        preselect=choose,
         offer_waiting_media=runtime.offer_waiting_media, freshness_timezone="Europe/Belgrade",
     )
     assert report["status"] == "PRIMARY_PARTIAL", report
-    assert report["extension_stop"] == "quota" and report["extension_deferred_count"] == 5
+    assert report["extension_stop"] == "quota"
+    assert report["extension_deferred_count"] == limit - 5
+    assert report["first_attempts"]["selected"] == limit
     offered = report.get("quota_media_tail_ids", [])
     assert len(offered) == (5 if problem == "none" else 0)
     assert not set(offered) & set(processed)
