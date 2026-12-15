@@ -136,6 +136,63 @@ def _map_button_evidence(outcome: dict[str, Any], message_id: int) -> str:
     return "confirmed" if isinstance(url, str) and is_map_event_url(url) else "invalid_map_url"
 
 
+def _media_first_attempts(db: sqlite3.Connection, bounds: tuple[str, str]) -> dict[str, Any]:
+    """Причины исчезновения из очереди. Наружу выходят только счётчики и номера циклов."""
+    windows = db.execute(
+        """SELECT id, julianday(started_at) FROM scheduler_run
+           WHERE task_key = 'editorial-primary:belgrade'
+             AND julianday(started_at) BETWEEN julianday(?) AND julianday(?)
+           ORDER BY started_at DESC, id DESC LIMIT 8""", bounds,
+    ).fetchall()
+    rows = db.execute(
+        """SELECT l.status, json_extract(l.details, '$.reason'),
+                  julianday(json_extract(l.details, '$.updated_at')),
+                  julianday(json_extract(l.details, '$.first_seen_at')),
+                  julianday(json_extract(l.details, '$.deadline_at')) - julianday(?)
+           FROM scheduler_run l
+           JOIN raw_item r ON r.id = json_extract(l.details, '$.raw_item_id')
+           JOIN source s ON s.id = r.source_id
+           WHERE l.task_type = 'material_lifecycle' AND l.city = 'belgrade'
+             AND s.city = 'belgrade' AND s.ownership = 'media' AND s.source_type = 'news_media'
+             AND (l.status = 'waiting' OR (l.status = 'blocked' AND
+                 julianday(json_extract(l.details, '$.updated_at')) BETWEEN
+                 julianday(?) AND julianday(?)))
+             AND json_extract(l.details, '$.attempts') = 0
+             AND json_extract(l.details, '$.fallback_attempts') = 0
+             AND json_extract(l.details, '$.audit_attempts') = 0
+             AND json_extract(l.details, '$.delivery_attempts') = 0
+             AND json_extract(l.details, '$.lifecycle_root_raw_id') IS NULL
+             AND json_extract(l.details, '$.replacement_raw_item_id') IS NULL""",
+        (bounds[1], *bounds),
+    )
+    closed: Counter[str] = Counter()
+    by_window: dict[int, Counter[str]] = {}
+    waiting = quota = near = 0
+    for status, reason, updated, seen, left in rows:
+        if status == "waiting":
+            waiting += 1
+            quota += int(reason == "primary_quota_cooldown")
+            near += int(left is not None and left <= 90 / 1440)
+            continue
+        if seen is None or updated is None or seen >= updated:
+            continue
+        key = reason if reason in (
+            "source_or_evidence_changed", "event_duplicate_confirmed",
+            "related_delivery_reconciliation_required", "separate_publication_approval_required",
+            "material_deadline_exceeded", "publication_outside_news_window", "event_expired",
+            "disruption_already_resolved", "publication_older_than_seven_days",
+        ) else "other"
+        closed[key] += 1
+        for cycle_id, start in windows:
+            if updated >= start:
+                by_window.setdefault(cycle_id, Counter())[key] += 1
+                break
+    return {"waiting": waiting, "quota_waiting": quota, "within_90m": near,
+            "closed_today": dict(closed), "closed_by_window": [
+                {"since_run_id": key, "counts": dict(by_window[key])}
+                for key, _ in windows if key in by_window]}
+
+
 def _daily_queue_flow(db: sqlite3.Connection, bounds: tuple[str, str]) -> dict[str, int]:
     """Raw inputs, primary work and expirations have different counting units."""
     ingested = db.execute(
@@ -351,6 +408,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
             (*bounds, evening_stamp, morning_stamp, bounds[1]),
         ).fetchall()
         flow = _daily_queue_flow(db, bounds)
+        media = _media_first_attempts(db, bounds)
         cycle = db.execute(
             """SELECT status, details FROM scheduler_run
                WHERE task_key = 'editorial-primary:belgrade'
@@ -433,6 +491,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
             for (reason, prior, post), count in sorted(manual_blocks.items())
         ],
         "daily_queue_flow": flow,
+        "media_first_attempts": media,
         "latest_cycle_status": _token(cycle[0]) if cycle else None,
         "gpt_deferred_count": details.get("gpt_deferred_count", 0),
         "remaining_count": details.get("remaining_count"),
