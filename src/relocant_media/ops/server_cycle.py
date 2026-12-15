@@ -125,6 +125,7 @@ from relocant_media.ops.cycle_audit import audit_cycle
 from relocant_media.ops.newsroom_status import summarize
 from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.ops.primary_cycle import run_cycle
+from relocant_media.ops.queue_cadence import valid_reserve_target
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.queue_limits import primary_limit
 from relocant_media.scheduler.models import SchedulerRun
@@ -1772,9 +1773,28 @@ def _fallback_required(result: dict[str, Any]) -> bool:
     return False
 
 
+def _reserve_window(engine: Engine, output: Path, origin: int) -> dict[str, Any]:
+    """Отдельный журнал без первичного отбора, сверок отказов и закрытия окна."""
+    with Session(engine) as session:
+        latest = session.scalar(select(SchedulerRun.id).where(
+            SchedulerRun.task_key == "editorial-primary:belgrade",
+        ).order_by(SchedulerRun.id.desc()).limit(1))
+        if latest != origin:
+            raise ValueError("Исходный проход резерва сменился")
+
+    def forbidden(raw_id: int) -> dict[str, Any]:
+        raise ValueError("Первичная подготовка в проходе резерва запрещена")
+
+    return run_cycle(
+        engine, city="belgrade", output=output, now=datetime.now(UTC),
+        ingest=lambda: {"queue_only": True, "failures": 0, "reserve_origin": origin},
+        process=forbidden, allowed_items=set, close_window=False, refresh_until=True,
+    )
+
+
 def _process_hosted_gpt(
     engine: Engine, cycle_id: int, output: Path, key: str, *, skip_raw_id: int | None = None,
-    current_only: bool = False,
+    current_only: bool = False, resume_ids: frozenset[int] | None = None,
 ) -> dict[str, Any]:
     from relocant_media.ai.openai_responses import MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
@@ -1784,7 +1804,7 @@ def _process_hosted_gpt(
         reserve = OpenAIResponsesProvider(client, key)
         provider = ServerAI(reserve, audit_path=output / "ai-calls.jsonl",
                             provider_name="openai", model_id=MODEL)
-        selection = HostedSelection()
+        selection = HostedSelection(resume_ids=resume_ids)
         result = run_hosted_fallback(
             engine, cycle_id,
             prepare=lambda raw_id: prepare_reviewed(
@@ -2137,7 +2157,13 @@ def main() -> None:
     scope_args.add_argument("--queue-only", action="store_true")
     parser.add_argument("--queue-first", action="store_true")
     parser.add_argument("--queue-check", action="store_true")
+    parser.add_argument("--queue-reserve", type=int, nargs="+")
     args = parser.parse_args()
+    resume = args.queue_reserve
+    if resume and (not args.queue_only or args.queue_first or not valid_reserve_target(resume)
+                   or os.environ.get("EDITORIAL_ACTIONS_CHECKPOINT") != "true"
+                   or not os.environ.get("OPENAI_API_KEY", "").strip()):
+        parser.error("Нужен отдельный проход действующего резерва")
     if (args.queue_first and not args.queue_only) or (args.queue_check and not args.queue_first):
         parser.error("Проверка восстановления доступна только при разборе первых попыток очереди")
     engine = None
@@ -2164,7 +2190,7 @@ def main() -> None:
             public_news_only=True,
         )
         async def intake() -> dict[str, Any]:
-            if os.environ.get("EDITORIAL_INTAKE_MODE") == "batch":
+            if resume or os.environ.get("EDITORIAL_INTAKE_MODE") == "batch":
                 return dict(status="batch_collector", received=0, owner_action_required=False)
             async with httpx.AsyncClient(timeout=25, trust_env=False) as intake_client:
                 return await receive_private_tips(engine,
@@ -2215,7 +2241,8 @@ def main() -> None:
         def allowed_items() -> set[int]:
             return set(scope.get("submission_raw_ids", []))
         def deferred_items(session: Session) -> set[int]:
-            return pending_gpt_ids(session, now=datetime.now(UTC))
+            return pending_gpt_ids(session, now=datetime.now(UTC),
+                                   resumed_media_ids=scope.get("resumed_media_ids", frozenset()))
         profile = load_city_profile("belgrade")
         locality_hints = load_queue_locality_hints("belgrade")
         local_places = locality_hints.place_aliases
@@ -2249,12 +2276,14 @@ def main() -> None:
             # Резерв открывает цикл, который формирует запрос после сохранения состояния.
             sweep = lifecycle.reconcile(reissue_event_fallback=gpt_fallback_enabled)
             scope["lifecycle_fallback_ids"] = set(sweep.fallback_ids)
+            scope["resumed_media_ids"] = sweep.resumed_media_ids
             first_deadlines.clear()
             first_deadlines.update(sweep.first_attempt_deadlines)
             return lifecycle_due_order(sweep.rejection_audit_ids, sweep.due_ids), set(
                 sweep.excluded_ids)
 
-        result = run_cycle(engine, city="belgrade", output=args.output, now=datetime.now(UTC),
+        result = _reserve_window(engine, args.output, resume[0]) if resume else run_cycle(
+            engine, city="belgrade", output=args.output, now=datetime.now(UTC),
             ingest=ingest,
             process=lambda raw_id: lifecycle.process(raw_id,
                 lambda selected_id: prepare_reviewed(engine, selected_id,
@@ -2295,18 +2324,20 @@ def main() -> None:
         if primary_ai.rank_recovery is not None and primary_ai.rank_recovery.validated:
             result["recovered_rank_at"] = primary_ai.rank_recovery.failed_at
         result["submissions_only"] = args.submissions_only
-        if not feedback_status:
+        if not feedback_status and not resume:
             send_feedback()
         result["private_feedback"] = feedback_status
         paused = result.get("queue_recovery_paused") is True
-        if gpt_fallback_enabled and not paused:
+        if gpt_fallback_enabled and not paused and (
+                not resume or result.get("status") == "PRIMARY_PARTIAL"):
             hosted_report: dict[str, Any] = {"status": "not_configured", "model_calls": 0}
             if hosted_key:
                 try:
                     hosted_report = _process_hosted_gpt(
-                        engine, result["run_id"], args.output, hosted_key,
+                        engine, resume[0] if resume else result["run_id"], args.output, hosted_key,
                         skip_raw_id=result.get("queue_isolated_raw_item_id"),
-                        current_only=args.queue_first,
+                        current_only=args.queue_first or bool(resume),
+                        resume_ids=frozenset(resume[1:]) if resume else None,
                     )
                 except Exception as error:
                     hosted_report = {"status": "failed", "error_type": type(error).__name__}
@@ -2314,7 +2345,7 @@ def main() -> None:
         result["fallback_required"] = _fallback_required(result)
         result["sent_message_ids"] = []
         result["channel_transport"] = "disabled"
-        if result["status"] in {"PRIMARY_OK", "PRIMARY_PARTIAL"} and not paused:
+        if result["status"] in {"PRIMARY_OK", "PRIMARY_PARTIAL"} and not paused and not resume:
             enabled = os.environ.get("EDITORIAL_SEND_ENABLED") == "true"
             result["channel_transport"] = "bot-api" if enabled else "disabled"
             blocked: list[dict[str, Any]] = []

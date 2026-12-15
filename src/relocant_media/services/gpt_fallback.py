@@ -66,6 +66,7 @@ from relocant_media.services.material_lifecycle import (
     ensure_not_terminal,
     fallback_reissued_at,
     response_deadline,
+    unstarted_quota_media,
 )
 from relocant_media.services.native_map import bind_native_map_draft
 from relocant_media.services.policy_reassessment import eligible_policy_reassessment
@@ -259,7 +260,8 @@ def refresh_target(session: Session, run: SchedulerRun, original_id: int) -> int
     return raw_id
 
 
-def pending_gpt_ids(session: Session, *, now: datetime) -> set[int]:
+def pending_gpt_ids(session: Session, *, now: datetime,
+                    resumed_media_ids: frozenset[int] = frozenset()) -> set[int]:
     """Give the subscription monitor a bounded first chance after a Gemini failure."""
     now = _utc(now)
     from relocant_media.services.gpt_batch_fallback import pending_batch_ids
@@ -276,8 +278,11 @@ def pending_gpt_ids(session: Session, *, now: datetime) -> set[int]:
         unresolved = session.execute(select(RawItem, Source).join(Source).where(
             RawItem.id.in_(failed_ids),
         ))
+        # Только первичный отбор передаёт номера после окончания паузы.
+        # Отдельные задания сравнения и проверки резерва сохраняют свои ограничения.
         return batch_ids | {item.id for item, source in unresolved
-                if _registered_public(item, source, registry.get(source.id))
+                if item.id not in resumed_media_ids
+                and _registered_public(item, source, registry.get(source.id))
                 and can_offer_fallback(session, item.id, now=now)
                 and (session.get(EditorialRun, item.id, populate_existing=True) is None
                      or flight_review_marker(session.get(EditorialRun, item.id)) is not None
@@ -411,6 +416,20 @@ class HostedSelection:
     skip_raw_id: int | None = None
     decisions: dict[int, str] = field(default_factory=dict)
     sizes: list[int] = field(default_factory=list)
+    resume_ids: frozenset[int] | None = None
+
+
+def _unstarted_media(session: Session, run: SchedulerRun, raw_id: int) -> bool:
+    """Повторно проверить первичный журнал, даже если номер есть в расписании."""
+    offered = run.details.get("quota_fallback_ids")
+    if (run.status != "partial" or not isinstance(offered, list) or raw_id not in offered
+            or session.get(EditorialRun, raw_id) is not None):
+        return False
+    record = _read_record(session, raw_id)
+    data = record.details if record else {}
+    raw = session.get(RawItem, raw_id)
+    source = session.get(Source, raw.source_id) if raw else None
+    return source is not None and unstarted_quota_media(data, raw_id, source)
 
 
 def build_hosted_requests(
@@ -421,7 +440,8 @@ def build_hosted_requests(
     requests = _build_requests(session, now=now, scheduler_run_id=cycle_id,
                                minimum_response_time=minimum_response_time,
                                include_linked_flights=False, hosted=selection)
-    if not requests and not current_only and selection.skip_raw_id not in selection.decisions:
+    if (not requests and not current_only and selection.resume_ids is None
+            and selection.skip_raw_id not in selection.decisions):
         requests = _build_requests(session, now=now, scheduler_run_id=None,
                                    minimum_response_time=minimum_response_time,
                                    include_linked_flights=False, hosted=selection)
@@ -504,6 +524,10 @@ def _build_requests(
                 raw_id not in urgent, raw_id not in flights, raw_id not in official,
                 raw_id not in primary,
             )):
+                if hosted and hosted.resume_ids is not None:
+                    if (raw_id not in hosted.resume_ids or raw_id not in pending
+                            or not _unstarted_media(session, run, raw_id)):
+                        continue
                 if hosted and raw_id == hosted.skip_raw_id:
                     decisions[raw_id] = "isolated"
                     continue

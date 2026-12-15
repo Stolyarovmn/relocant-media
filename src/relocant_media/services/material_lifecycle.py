@@ -89,6 +89,7 @@ class LifecycleSweep:
     excluded_ids: frozenset[int]
     blocked_ids: tuple[int, ...]
     first_attempt_deadlines: dict[int, datetime] = field(default_factory=dict)
+    resumed_media_ids: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -1015,6 +1016,16 @@ def _unconfirmed_rejection_fallback(session: Session, record: SchedulerRun,
     _fallback_or_block(session, record, run, post, now, reason=reason)
 
 
+def unstarted_quota_media(data: dict[str, Any], raw_id: int, source: Source) -> bool:
+    """Предложение резерву без захвата не превращает первую попытку в повтор."""
+    return (source.enabled and source.source_type == "news_media" and source.ownership == "media"
+            and data.get("raw_item_id") == raw_id and data.get("state") == "waiting"
+            and data.get("reason") == "primary_quota_cooldown"
+            and data.get("next_action") == "retry_prepare"
+            and data.get("replacement_raw_item_id") is None
+            and all(data.get(k) == 0 for k in ("attempts", "fallback_attempts", "audit_attempts")))
+
+
 def defer_for_quota(session: Session, raw_id: int, *, now: datetime,
                     seconds: float, offer_fallback: bool) -> bool:
     """Перенести ещё не начатую работу, сохранив лимиты и исходный срок."""
@@ -1851,12 +1862,13 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
     due: list[int] = []
     recovery_due: list[int] = []
     first_deadlines: dict[int, datetime] = {}
+    resumed_media: set[int] = set()
     audits, fallback, excluded = [], [], set(selected_closed)
     blocked = [raw_id for raw_id in selected_closed
                if _read_record_from_cache(cache, city, raw_id).details.get("state") == "blocked"]
     session.info["material_lifecycle_cache"] = cache
     try:
-        for raw_id, (_, _, run, post) in objects.items():
+        for raw_id, (_, source, run, post) in objects.items():
             if raw_id in closed_ids:
                 continue
             if _published(run, post):
@@ -1899,13 +1911,17 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
                 if (data["next_action"] == "prepare" and data["attempts"] == 0
                         and data["fallback_attempts"] == data["audit_attempts"] == 0):
                     first_deadlines[raw_id] = _stamp(data["deadline_at"])
+                elif run is None and unstarted_quota_media(data, raw_id, source):
+                    first_deadlines[raw_id] = _stamp(data["deadline_at"])
+                    resumed_media.add(raw_id)
             else:
                 excluded.add(raw_id)
     finally:
         session.info.pop("material_lifecycle_cache", None)
     session.flush()
     return LifecycleSweep(tuple(recovery_due + due), tuple(audits), tuple(fallback),
-                          frozenset(excluded), tuple(blocked), first_deadlines)
+                          frozenset(excluded), tuple(blocked), first_deadlines,
+                          frozenset(resumed_media))
 
 
 def _read_record_from_cache(cache: _SweepCache, city: str, raw_id: int) -> SchedulerRun:
