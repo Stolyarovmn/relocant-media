@@ -5,7 +5,7 @@ from typing import Any
 from relocant_media.ai.diagnostics import gemini_preselection_phase
 from relocant_media.ai.openai_responses import MAX_CALLS, MIN_CALLS_TO_START
 from relocant_media.ops.material_errors import resolved_by_reserve
-from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
 
 LARGE_QUEUE = 10
 MAX_EXTRA_PASSES = 3
@@ -41,7 +41,9 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
     done = series.get("done")
     kind = series.get("kind")
     if (type(done) is not int or not 0 <= done < MAX_EXTRA_PASSES
-            or kind not in ("backlog", "recheck", "reserve") or (kind != "backlog" and done)
+            or kind not in ("backlog", "recheck", "reserve", "after_recheck")
+            or (kind in ("recheck", "reserve") and done)
+            or (kind == "after_recheck" and done != 1)
             or (kind == "reserve" and not valid_reserve_target(series.get("target")))):
         return False
     try:
@@ -278,6 +280,35 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
             and all(resolved_by_reserve(hosted, i, calls) or any(
                 row["raw_item_id"] == i and _assigned_decision(row, tasks)
                 for row in materials) for i in failed))
+
+
+def completed_recheck(report: dict[str, Any], calls: list[Any], reason: str) -> bool:
+    """Вызывается только после сверки успешных вызовов и обычных проверок очереди."""
+    if (report.get("queue_only") is not True or report.get("queue_first") is not True
+            or report.get("submissions_only") or report.get("extension_stop")
+            or ranking_result(report) != "ranked" or not made_progress(report, calls)
+            or report["first_attempts"]["started"] < MIXED_PASS
+            or calls[0].get("provider") != "gemini" or calls[0].get("task") != "batch_preselect"
+            or sum(row.get("task") == "batch_preselect" for row in calls) != 1):
+        return False
+    hosted = report.get("hosted_gpt_fallback", {})
+    processed, errors = report.get("processed_raw_item_ids"), report.get("processing_errors")
+    available = available_events(report) or 0
+    if (not isinstance(processed, list) or not isinstance(errors, list)
+            or len(processed) + len(errors) != report["first_attempts"]["started"]
+            or any(type(i) is not int or i <= 0 for i in processed)
+            or len(processed) != len(set(processed))):
+        return False
+    if reason == "backlog":
+        return (available >= LARGE_QUEUE and not errors and not hosted.get("materials")
+                and all(row.get("provider") == "gemini" for row in calls))
+    if reason != "isolated_format_error" or len(errors) != 1:
+        return False
+    if errors[0].get("excluded_from_queue") is not True:
+        available -= 1
+    tasks = _reserve_tasks(hosted, calls)
+    return (available >= LARGE_QUEUE and set(tasks) == {errors[0]["raw_item_id"]}
+            and isolated_format(report) and _confirmed_batch(report, calls, hosted, tasks))
 
 
 def ranking_result(report: dict[str, Any]) -> str:

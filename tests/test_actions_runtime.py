@@ -1713,6 +1713,61 @@ def test_large_queue_alternates_with_intake_and_preserves_full_clock(
             assert not store.state["queue_pass_pending"]
 
 
+@pytest.mark.parametrize("isolated", [False, True])
+def test_one_mixed_pass_after_productive_recheck(tmp_path, isolated):
+    # №22559. Десять начатых попыток, одна ошибка формата закрыта резервом.
+    full = datetime.now(UTC)
+    finish = full + timedelta(minutes=13)
+    report = _busy_report(14)
+    report.update(queue_only=True, queue_first=True, scope_limited=True,
+                  processed_raw_item_ids=list(range(1, 11)), first_attempts={"started": 10},
+                  batch_preselection={"status": "ranked", "submitted_count": 10})
+    calls = [{"provider": "gemini", "status": "completed", "task": task}
+             for task in ["batch_preselect", *(["rank"] * 10)]]
+    if isolated:
+        report["processed_raw_item_ids"].pop()
+        report["processing_errors"] = [{"raw_item_id": 10, "scope": "material_format",
+                                        "error_type": "StructuredOutputError"}]
+        report["hosted_gpt_fallback"] = {
+            "status": "processed", "model_calls": 1, "materials": [{
+                "raw_item_id": 10, "status": "skipped", "reason": "ranking_rejected",
+                "lifecycle_state": "blocked", "call_offset": 0, "call_count": 1,
+                "lifecycle_reason": "separate_publication_approval_required"}]}
+        calls.append({"provider": "openai", "task": "rank", "status": "completed"})
+
+    def schedule(state, body, trace, quota=None):
+        (tmp_path / "server-report.json").write_text(json.dumps(body))
+        return runtime._schedule_queue(state, tmp_path, queue_only=True, calls=trace, quota=quota)
+
+    def state():
+        return {"last_editorial_at": full.isoformat(), "finished_at": finish.isoformat(),
+                "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+
+    ready = state()
+    assert schedule(ready, report, calls) == (True, "queue_after_recovery")
+    series = ready["queue_series"]
+    assert series["kind"] == "after_recheck" and series["done"] == 1
+    due = runtime.queue_cadence.series_due
+    assert not due(series, full, finish, finish + timedelta(minutes=5))
+    intake = finish + timedelta(minutes=2)
+    assert not due(series, full, intake, finish + timedelta(minutes=3))
+    assert due(series, full, intake, finish + timedelta(minutes=4))
+    assert not due(series, full, intake, full + timedelta(minutes=22))
+    assert schedule(ready, report, calls) == (False, "queue_pass_complete")
+    late = {**state(), "finished_at": (full + timedelta(minutes=18)).isoformat()}
+    assert schedule(late, report, calls) == (False, "queue_window_closed")
+    assert not schedule(state(), report, calls, {"retry_seconds": 55})[0]
+    assert not schedule(state(), report, [*calls, calls[0]])[0]
+    assert not schedule(state(), report, [*calls, {"status": "failed"}])[0]
+    for change in ({"first_attempts": {"started": 7}}, {"remaining_eligible_count": 9},
+                   {"queue_first": False}, {"extension_stop": "time"},
+                   {"processed_raw_item_ids": [1] * 10}, {"remaining_gpt_event_count": 14}):
+        assert not schedule(state(), {**report, **change}, calls)[0]
+    if isolated:
+        report["hosted_gpt_fallback"]["materials"][0]["raw_item_id"] = 11
+        assert not schedule(state(), report, calls)[0]
+
+
 def _reserve_stop():
     # №22491. Десять предложений, четыре решения, для пятого не хватает вызовов.
     calls = [{"provider": "gemini", "status": "failed", "error_phase": "http_error_429",
