@@ -1345,6 +1345,41 @@ def valid_owner_close_state(data: dict[str, Any]) -> bool:
     return _validate(data)
 
 
+def refresh_unstarted_media(
+    session: Session, raw: RawItem, *, previous: str, now: datetime,
+) -> bool:
+    """Принять правку текста в транзакции сбора до первой редакционной попытки."""
+    from relocant_media.services.gpt_fallback import _registered_public, _registry
+
+    source = session.get(Source, raw.source_id)
+    if (source is None or source.source_type != "news_media" or source.ownership != "media"
+            or not source.enabled or not source.auto_publish or source.high_risk):
+        return False
+    record = _read_record(session, raw.id)
+    if record is None:
+        return False
+    data = record.details
+    now = _now(now)
+    if (not _validate(data) or data.get("raw_item_id") != raw.id
+            or data.get("state") != "waiting"
+            or data.get("next_action") != "prepare"
+            or data.get("reason") != "awaiting_first_attempt"
+            or data.get("replacement_raw_item_id") is not None or data.get("lifecycle_root_raw_id")
+            or any(data.get(k) != 0 for k in ("attempts", "fallback_attempts", "audit_attempts",
+                                             "delivery_attempts", "rejection_audits"))
+            or data.get("fingerprints") != {str(raw.id): previous}
+            or not _stamp(data["first_seen_at"]) <= now < _stamp(data["deadline_at"])
+            or session.get(EditorialRun, raw.id) is not None
+            or not _registered_public(raw, source, _registry().get(raw.source_id))):
+        return False
+    try:
+        if _fresh(raw, source, now).action != "keep":
+            return False
+    except ValueError:
+        return False
+    return authorize_refreshed_evidence(session, raw.id, now=now)
+
+
 def authorize_refreshed_evidence(session: Session, raw_id: int, *, now: datetime) -> bool:
     """Принять уже валидированный capture без нового бюджета, пакета и разрешения доставки."""
     now = _now(now)
