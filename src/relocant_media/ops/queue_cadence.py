@@ -255,9 +255,10 @@ def outage_media_target(report: dict[str, Any]) -> list[int] | None:
     other = [report.get(name, []) for name in (
         "lifecycle_fallback_ids", "flight_review_ids", "error_media_tail_ids",
         "deferred_audit_ids")]
-    if not all(isinstance(group, list) and all(type(i) is int and i > 0 for i in group)
-               and len(group) == len(set(group))
-               for group in (full, deferred, selected, extra, processed, failed, *other)):
+    if (not full or not deferred or not selected or not isinstance(processed, list)
+            or not all(isinstance(group, list) and all(type(i) is int and i > 0 for i in group)
+                       and len(group) == len(set(group))
+                       for group in (full, deferred, selected, extra, processed, failed, *other))):
         return None
     compared = deferred + selected + extra
     if (type(batch.get("submitted_count")) is not int
