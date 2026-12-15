@@ -1443,14 +1443,14 @@ async def collect_sources(
                 session, [*articles, *review_holds, *metadata_holds,
                           *transport_notices, *traffic_map_notices])
         if not submissions_only and runtime_channels:
-            linked = _telegram_linked_items(session, articles, preview_urls)
-            matched_urls = {value[2] for value in linked.values()}
-            added = linked.keys() - before_ids
-            via = sorted(key for key in added if linked[key] in loaded_from_previews)
+            preview_items = _telegram_linked_items(session, articles, preview_urls)
+            matched_urls = {value[2] for value in preview_items.values()}
+            added = preview_items.keys() - before_ids
+            via = sorted(key for key in added if preview_items[key] in loaded_from_previews)
             result["telegram_discovery"] = {
                 "checked": len(preview_links),
                 "matched": sum(not links.isdisjoint(matched_urls) for links in preview_links),
-                "linked_items": len(linked), "new_linked_items": len(added),
+                "linked_items": len(preview_items), "new_linked_items": len(added),
                 "new_from_previews": len(via),
             }
             result["telegram_new_ids"] = via
