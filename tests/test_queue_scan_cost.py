@@ -120,7 +120,9 @@ def test_unrelated_packages_are_encoded_once_per_sweep(tmp_path, monkeypatch):
 
     monkeypatch.setattr(editorial, "json", SimpleNamespace(dumps=count, loads=json.loads))
     cached = measure(tmp_path / "cached.db", 12, 4)
-    assert sorted(encodings) == [1, 1, 2, 2, 3, 3, 4, 4]
+    # Два прохода. В каждом свои снимки для проверки сроков и для отбора.
+    snapshots = 2 * 2
+    assert sorted(encodings) == [item for item in range(1, 5) for _ in range(snapshots)]
 
     # Контрольная очередь проходит полную проверку пакета на каждой паре.
     original = editorial.ReviewedEventInputs.package_candidates
@@ -131,7 +133,7 @@ def test_unrelated_packages_are_encoded_once_per_sweep(tmp_path, monkeypatch):
     encodings.clear()
     monkeypatch.setattr(editorial.ReviewedEventInputs, "package_candidates", full_check)
     full = measure(tmp_path / "full.db", 12, 4)
-    assert len(encodings) == 12 * 4 * 2
+    assert len(encodings) == 12 * 4 * snapshots
     for before, after in zip(full, cached, strict=True):
         assert before["manifest_sha256"] == after["manifest_sha256"]
 
