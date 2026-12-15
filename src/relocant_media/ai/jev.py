@@ -1,7 +1,8 @@
 """Optional TypeSafe Jev signals. Never authoritative for editorial decisions.
 
 JEV_ENABLED=false is a hard bypass: no credentials, client, or HTTP calls.
-Only public, official-source excerpts are sent. API failures never block the pipeline.
+Редакционный цикл отправляет только официальные отрывки. Проба на открытых
+лентах СМИ запускается отдельно, без доступа к базе редакции.
 """
 
 from __future__ import annotations
