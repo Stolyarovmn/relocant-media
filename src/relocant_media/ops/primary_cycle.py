@@ -30,7 +30,7 @@ from relocant_media.ops.material_errors import (
     lifecycle_at_error,
     material_failure,
 )
-from relocant_media.ops.queue_cadence import ranked_deferred_media
+from relocant_media.ops.queue_cadence import verified_deferred_media
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
@@ -1045,13 +1045,17 @@ def run_cycle(
             fallback_ids = ordered[:limit + len(extra_ids)]
             # Проверочное сравнение остаётся коротким. Из прошлого полного сбора
             # запоминаем только ещё доступные темы, не захватывая их для GPT.
+            paused = heartbeat.get("queue_recovery_paused") is True
             if (queue_check and recovery_pool and offer_error_media and deadlines
-                    and previous and ranked_deferred_media(previous)
-                    and 2 <= len(processing_errors) <= SMALL_PASS
-                    and all(e.get("scope") == "gemini_5xx" for e in processing_errors)
+                    and previous and verified_deferred_media(previous, paused=paused)
                     and not quota_deferred and "extension_stop" not in heartbeat
-                    and heartbeat["batch_preselection"].get("status") == "ranked"):
+                    and ((paused
+                          and heartbeat.get("comparison_fallback_count") == MAX_PRIMARY_ITEMS)
+                         or (2 <= len(processing_errors) <= SMALL_PASS
+                             and all(e.get("scope") == "gemini_5xx" for e in processing_errors)
+                             and heartbeat["batch_preselection"].get("status") == "ranked"))):
                 excluded = set(heartbeat["batch_preselection"]["full_review_ids"])
+                excluded.update(heartbeat.get("lifecycle_fallback_ids", []))
                 spares = _outage_media(
                     recovery_pool, previous["batch_preselection"], deadlines,
                     excluded.union(processed, fallback_ids, gpt_deferred, isolated),

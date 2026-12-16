@@ -252,13 +252,20 @@ def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
     return target if valid_reserve_target(target) else None
 
 
-def ranked_deferred_media(previous: dict[str, Any]) -> set[int]:
-    """Сверить границы предыдущего успешного сравнения при полном сборе."""
+def _comparison_outage(batch: dict[str, Any]) -> bool:
+    return (batch.get("status") == "fallback" and batch.get("error_stage") == "provider"
+            and batch.get("error_type") == "GeminiWorkerError"
+            and batch.get("error_phase") == "http_error_5xx" and "retry_reason" not in batch)
+
+
+def verified_deferred_media(previous: dict[str, Any], *, paused: bool) -> set[int]:
+    """Сверить состав предыдущего сравнения, включая исходный список при 5xx."""
     batch = previous.get("batch_preselection")
     if (previous.get("status") != "PRIMARY_PARTIAL" or previous.get("queue_only")
             or previous.get("submissions_only") or previous.get("scope_limited")
             or type(previous.get("run_id")) is not int or previous["run_id"] <= 0
-            or not isinstance(batch, dict) or batch.get("status") != "ranked"):
+            or not isinstance(batch, dict) or not (
+                batch.get("status") == "ranked" or paused and _comparison_outage(batch))):
         return set()
     selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
     full, extra = batch.get("full_review_ids"), batch.get("media_extension_ids", [])
@@ -275,6 +282,29 @@ def ranked_deferred_media(previous: dict[str, Any]) -> set[int]:
     return set(deferred)
 
 
+def _comparison_group(report: dict[str, Any], batch: dict[str, Any]) -> set[int]:
+    """№23177. Вся короткая группа передана резерву без первичного разбора."""
+    selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
+    offered = report.get("lifecycle_fallback_ids")
+    if (not _comparison_outage(batch) or batch.get("retry_block") != "server_delay"
+            or batch.get("full_review_ids") != [] or batch.get("protected_ids")
+            or batch.get("media_extension_ids") or report.get("processing_errors") != []
+            or report.get("processed_raw_item_ids") != []
+            or type(batch.get("submitted_count")) is not int
+            or batch["submitted_count"] != MAX_PRIMARY_ITEMS
+            or type(report.get("comparison_fallback_count")) is not int
+            or report["comparison_fallback_count"] != MAX_PRIMARY_ITEMS
+            or not isinstance(selected, list) or not isinstance(deferred, list)
+            or not isinstance(offered, list) or len(offered) != MAX_PRIMARY_ITEMS
+            or not all(type(i) is int and i > 0 for i in selected + deferred + offered)):
+        return set()
+    items = selected + deferred
+    if (len(items) != MAX_PRIMARY_ITEMS or len(set(items)) != len(items)
+            or set(items) != set(offered)):
+        return set()
+    return set(items)
+
+
 def recheck_spares(report: dict[str, Any]) -> list[int] | None:
     """Текущая десятка завершена. Повторы, пропуски и пересечения запрещены."""
     spare = report.get("recheck_spare_ids")
@@ -288,10 +318,21 @@ def recheck_spares(report: dict[str, Any]) -> list[int] | None:
             or report.get("scope_limited") is not True or report.get("submissions_only")
             or report.get("status") != "PRIMARY_PARTIAL" or report.get("extension_stop")
             or any(report.get(k) for k in ("quota_deferred_count", "quota_fallback_ids",
-                "lifecycle_fallback_ids", "deferred_audit_ids", "flight_review_ids"))
+                "deferred_audit_ids", "scheduled_audit_retry_ids", "flight_review_ids"))
             or (available_events(report) or 0) < LARGE_QUEUE
-            or not isinstance(batch, dict) or batch.get("status") != "ranked"
-            or not isinstance(attempts, dict) or attempts.get("started") != MAX_PRIMARY_ITEMS
+            or not isinstance(batch, dict) or not isinstance(attempts, dict)
+            or type(attempts.get("started")) is not int):
+        return None
+    if report.get("queue_recovery_paused"):
+        group = _comparison_group(report, batch)
+        # В этом режиме остаток посчитан до работы GPT и включает первую десятку.
+        if (report["queue_recovery_paused"] is not True or attempts["started"] != 0
+                or not group or not group.isdisjoint(spare)
+                or (available_events(report) or 0) < LARGE_QUEUE + len(group)):
+            return None
+        return [origin, *spare]
+    if (report.get("lifecycle_fallback_ids") or batch.get("status") != "ranked"
+            or attempts["started"] != MAX_PRIMARY_ITEMS
             or not isinstance(errors, list) or not 2 <= len(errors) <= 5
             or not isinstance(done, list)):
         return None
@@ -317,6 +358,19 @@ def verified_recheck_spares(report: dict[str, Any], calls: list[Any]) -> list[in
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         return None
     tasks = _reserve_tasks(hosted, calls)
+    if report.get("queue_recovery_paused"):
+        if (not _complete_reserve(hosted, tasks)
+                or set(tasks) != set(report["lifecycle_fallback_ids"])
+                or len(calls) != hosted["model_calls"] + 1 or not isinstance(calls[0], dict)
+                or calls[0].get("provider") != "gemini" or calls[0].get("task") != "batch_preselect"
+                or calls[0].get("status") != "failed"
+                or calls[0].get("error_phase") != "http_error_5xx"):
+            return None
+        return target if all(
+            _assigned_decision(row, tasks, allow_rank_retry=True) or _claim_blocked(row, tasks)
+            or (_evidence_held(row, tasks) and set(tasks[row["raw_item_id"]]) == {"rank"})
+            for row in rows
+        ) else None
     errors = report["processing_errors"]
     if (not _complete_reserve(hosted, tasks)
             or set(tasks) != {e["raw_item_id"] for e in errors}):

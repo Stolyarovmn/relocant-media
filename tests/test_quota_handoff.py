@@ -184,11 +184,7 @@ def test_reserve_requires_complete_first_packet_and_exact_unstarted_tail():
     assert not check(report, rows, [8, 9, 10], 21)
 
 
-def test_five_interrupted_ranks_leave_a_single_reserve_for_other_media(
-        database, tmp_path, monkeypatch):
-    """№23112. Обычный сбор сравнил больше тем, чем проверочный проход."""
-    from relocant_media.ops.actions_runtime import _schedule_queue, queue_pass_due
-
+def _seed_recheck(database, monkeypatch, *, comparison_failure=False):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -213,8 +209,21 @@ def test_five_interrupted_ranks_leave_a_single_reserve_for_other_media(
             "batch_preselection": {"status": "ranked", "submitted_count": 24,
                 "selected_ids": [101, 102], "full_review_ids": [100, 101, 102],
                 "deferred_ids": list(range(2, 24))}}
+        if comparison_failure:
+            first.details = {**first.details, "batch_preselection": {
+                **first.details["batch_preselection"], "status": "fallback",
+                "error_stage": "provider", "error_type": "GeminiWorkerError",
+                "error_phase": "http_error_5xx"}}
         session.commit()
-        origin = first.id
+        return first.id, full
+
+
+def test_five_interrupted_ranks_leave_a_single_reserve_for_other_media(
+        database, tmp_path, monkeypatch):
+    """№23112. Обычный сбор сравнил больше тем, чем проверочный проход."""
+    from relocant_media.ops.actions_runtime import _schedule_queue, queue_pass_due
+
+    origin, full = _seed_recheck(database, monkeypatch)
     runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW,
         fallback_enabled=True, cooldown_remaining=lambda task: 0)
     attempts = []
@@ -312,6 +321,114 @@ def test_five_interrupted_ranks_leave_a_single_reserve_for_other_media(
         offer_outage=lambda key: runtime.offer_waiting_media(key, primary_failed=True))
     assert result["reserve_from_outage"] and result["lifecycle_fallback_ids"] == group
     assert result["processed_raw_item_ids"] == []
+
+
+def test_failed_comparison_keeps_gemini_paused_and_hands_other_media_to_gpt(
+        database, tmp_path, monkeypatch):
+    """№23158 и №23177. Полный и проверочный отбор прерваны до оценки тем."""
+    from relocant_media.ops.actions_runtime import _schedule_queue
+
+    origin, full = _seed_recheck(database, monkeypatch, comparison_failure=True)
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW,
+        fallback_enabled=True, cooldown_remaining=lambda task: 0)
+
+    def choose(pool, n):
+        keys = [row["raw_item_id"] for row in pool]
+        assert len(keys) == 10
+        return pool[:n], {"status": "fallback", "error_stage": "provider",
+                          "error_type": "GeminiWorkerError", "error_phase": "http_error_5xx",
+                          "submitted_count": 10, "selected_ids": keys[:n], "deferred_ids": keys[n:],
+                          "retry_block": "server_delay"}
+
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "recheck", now=NOW,
+        ingest=lambda: {"failures": 0, "queue_only": True, "queue_first": True,
+                        "queue_check": True},
+        process=lambda _: pytest.fail("Gemini остаётся на паузе"), limit=8, continue_on_error=True,
+        close_window=False, refresh_until=True, extend_media=True, preselect=choose,
+        freshness_timezone="Europe/Belgrade", lifecycle_due=lambda: ([], {1}),
+        first_attempt_deadlines=lambda: {i: NOW + timedelta(minutes=300+i) for i in range(2, 26)},
+        offer_error_media=lambda _: pytest.fail("До получения решений GPT захват запрещён"),
+        offer_comparison_media=lambda i: runtime.offer_waiting_media(i, comparison_failed=True),
+    )
+    assert report["status"] == "PRIMARY_PARTIAL" and report["queue_recovery_paused"]
+    offered = report["lifecycle_fallback_ids"]
+    assert len(offered) == 10 and report["first_attempts"]["started"] == 0
+    group = sorted(set(range(2, 24)).difference(offered))[:10]
+    assert report["recheck_source_id"] == origin and report["recheck_spare_ids"] == group
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "failed",
+              "error_phase": "http_error_5xx"}]
+    rows = []
+    policy = "separate_publication_approval_required"
+    held = "selection_ungrounded_evidence"
+    for key, (status, reason, state, code, sequence) in zip(offered, [
+        ("human_review", held, "waiting", held, "rank rank"),
+        *(("skipped", "ranking_rejected", "blocked", policy, "rank") for _ in range(3)),
+        ("human_review", "policy_requires_human_review", "waiting",
+         "waiting_for_owner_review_preparation", "rank rank claims verify draft"),
+        ("skipped", "ranking_rejected", "blocked", policy, "rank rank"),
+        ("human_review", held, "blocked", policy, "rank rank"),
+        ("human_review", held, "waiting", held, "rank rank"),
+        ("human_review", "selection_brief_missing", "blocked", policy, "rank rank"),
+        ("blocked", "ungrounded_citation", "blocked", policy, "rank claims claims"),
+    ], strict=True):
+        tasks = sequence.split()
+        rows.append({"raw_item_id": key, "call_offset": len(calls) - 1, "call_count": len(tasks),
+                     "status": status, "reason": reason, "lifecycle_state": state,
+                     "lifecycle_reason": code})
+        calls.extend({"provider": "openai", "task": t, "status": "completed"} for t in tasks)
+    assert len(calls) == 22
+    hosted = {"status": "processed", "packet_sizes": [5, 5], "model_calls": 21, "materials": rows}
+    report["hosted_gpt_fallback"] = hosted
+
+    def schedule(data, trace, *, quota=None, minutes=15):
+        state = {"last_editorial_at": full.isoformat(),
+                 "finished_at": (full + timedelta(minutes=minutes)).isoformat(),
+                 "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+        (tmp_path / "server-report.json").write_text(json.dumps(data))
+        result = _schedule_queue(state, tmp_path, queue_only=True, calls=trace, quota=quota)
+        return result, state
+
+    for change in ({"comparison_fallback_count": 9}, {"lifecycle_fallback_ids": offered[:-1]},
+                   {"recheck_spare_ids": offered[:1]}, {"processed_raw_item_ids": [1]},
+                   {"first_attempts": {"started": 1}}, {"remaining_eligible_count": 19},
+                   {"hosted_gpt_fallback": {**hosted, "stop_reason": "call_budget"}},
+                   {"hosted_gpt_fallback": {**hosted, "omitted": {"5": "not_pending"}}}):
+        assert not schedule({**report, **change}, calls)[0][0]
+    assert not schedule(report, calls, quota={"reports": []})[0][0]
+    assert not schedule(report, calls, minutes=18)[0][0]
+    assert not schedule(report, calls[:-1])[0][0]
+    for obj, key, wrong in (
+        (calls[0], "error_phase", "http_error_429"), (calls[0], "task", "rank"),
+        (calls[-1], "task", "verify"), (rows[0], "lifecycle_state", "processing"),
+        (rows[1], "call_offset", 1), (rows[2], "raw_item_id", group[0]),
+        (report["batch_preselection"], "error_phase", "http_error_429"),
+    ):
+        value = obj[key]
+        obj[key] = wrong
+        assert not schedule(report, calls)[0][0]
+        obj[key] = value
+    decision, state = schedule(report, calls)
+    assert decision == (True, "reserve_after_recheck")
+    target = state["queue_series"]["target"]
+    assert target == [report["run_id"], *group]
+    assert not set(group).intersection(offered)
+    assert not _schedule_queue(state, tmp_path, queue_only=True, calls=calls, quota=None)[0]
+    with Session(database) as session:
+        prior = session.get(SchedulerRun, origin)
+        original = prior.details
+        prior.details = {**original, "batch_preselection": {
+            **original["batch_preselection"], "error_phase": "http_error_429"}}
+        session.commit()
+        with pytest.raises(ValueError, match="отложенные темы"):
+            server_cycle._reserve_window(database, tmp_path / "invalid", target[0], target=target,
+                offer_outage=lambda _: pytest.fail("Запрещено менять список после проверки"))
+        prior.details = original
+        session.commit()
+    result = server_cycle._reserve_window(
+        database, tmp_path / "reserve", target[0], target=target,
+        offer_outage=lambda key: runtime.offer_waiting_media(key, primary_failed=True))
+    assert result["lifecycle_fallback_ids"] == group and result["processed_raw_item_ids"] == []
 
 
 def test_large_queue_fills_only_free_slots_with_older_media():
