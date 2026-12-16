@@ -115,6 +115,13 @@ def _media_extension(
     if not isinstance(deferred, list) or not all(type(i) is int for i in deferred):
         return []
     available = set(deferred) - occupied
+    # При 5xx сравнения остаётся проверенный исходный список. До двух мест
+    # заполняем по сроку только после сверки всего состава и занятой восьмёрки.
+    fill_older = bool(older_media) and (
+        audit.get("status") == "ranked" or (
+            _error_tail_order(audit, pool) and len(occupied) == MIXED_PASS
+            and bool(audit["selected_ids"]) and set(audit["selected_ids"]) <= occupied
+            and not audit.get("media_extension_ids")))
     # Сбор и сравнение уже закончились. Закладываем длительность разбора
     # до отсечки и полный запас на старт GPT к концу прохода.
     review_end = review_at + review_budget
@@ -128,7 +135,7 @@ def _media_extension(
          and (deadline := deadlines.get(row["raw_item_id"])) is not None
          and deadline >= earliest and (
              deadline <= next_reserve or early_count >= SMALL_PASS
-             or (older_media and audit.get("status") == "ranked"))),
+             or fill_older)),
         key=lambda row: (deadlines[row["raw_item_id"]], row["raw_item_id"]),
     )
     # Хотя бы одну тему начинаем до последних 30 минут, даже когда текущая
@@ -139,8 +146,8 @@ def _media_extension(
         viable.remove(early)
         viable.insert(0, early)
     slots = MAX_PRIMARY_ITEMS - MIXED_PASS
-    if older_media and audit.get("status") == "ranked" and len(viable) < slots:
-        # Только уже сравнённые дополнительные темы. Приоритеты первых восьми
+    if older_media and fill_older and len(viable) < slots:
+        # Только темы из исходной группы сравнения. Приоритеты первых восьми
         # и обеих групп со сроком до 90 минут остаются без изменений.
         spare = {row["raw_item_id"]: row for row in pool if row["raw_item_id"] in available
                  and _public_media(row)
