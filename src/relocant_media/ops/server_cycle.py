@@ -127,7 +127,9 @@ from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.ops.primary_cycle import run_cycle
 from relocant_media.ops.queue_cadence import (
     outage_media_target,
+    ranked_deferred_media,
     ranked_quota_target,
+    recheck_spares,
     valid_reserve_target,
 )
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
@@ -1832,6 +1834,17 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
         details = saved.details if saved and saved.status == "partial" else {}
         ranked = ranked_quota_target(details)
         outage = outage_media_target(details)
+        if "recheck_spare_ids" in details:
+            prior = session.scalar(select(SchedulerRun).where(
+                SchedulerRun.task_key == "editorial-primary:belgrade", SchedulerRun.id < origin,
+            ).order_by(SchedulerRun.id.desc()).limit(1))
+            group = recheck_spares(details)
+            if (not group or group != target or offer_outage is None or prior is None
+                    or prior.status != "partial" or prior.id != details.get("recheck_source_id")
+                    or prior.details.get("run_id") != prior.id or group[0] != origin
+                    or not set(group[1:]) <= ranked_deferred_media(prior.details)):
+                raise ValueError("Изменились отложенные темы после проверочного прохода")
+            outage = group
         if "outage_media_ids" in details and (
                 not outage or outage != target or offer_outage is None):
             raise ValueError("Состав группы после 5xx изменился")

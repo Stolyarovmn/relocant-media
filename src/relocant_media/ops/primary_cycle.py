@@ -30,6 +30,7 @@ from relocant_media.ops.material_errors import (
     lifecycle_at_error,
     material_failure,
 )
+from relocant_media.ops.queue_cadence import ranked_deferred_media
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
@@ -517,6 +518,7 @@ def run_cycle(
             early_ids: set[int] = set()
             advanced_media_id = None
             older_media: list[int] = []
+            recovery_pool: list[dict[str, Any]] = []
             pressure_media_id = None
             if preselect is not None:
                 next_stage("batch_preselection")
@@ -611,6 +613,7 @@ def run_cycle(
                 if extend_media and prioritize_expiring and deadlines and limit == MIXED_PASS:
                     older_media = _older_media(pool, deadlines, aware_datetime(window["until"]))
                 if queue_check:
+                    recovery_pool = pool
                     pool = _recovery_pool(pool, older_media)
                 selected, audit = preselect(pool, batch_slots)
                 if advanced_media_id is None:
@@ -987,6 +990,22 @@ def run_cycle(
             pending_ids = lifecycle_fallback_items() if lifecycle_fallback_items else set()
             ordered = pending_ids if isinstance(pending_ids, list) else sorted(pending_ids)
             fallback_ids = ordered[:limit + len(extra_ids)]
+            # Проверочное сравнение остаётся коротким. Из прошлого полного сбора
+            # запоминаем только ещё доступные темы, не захватывая их для GPT.
+            if (queue_check and recovery_pool and offer_error_media and deadlines
+                    and previous and ranked_deferred_media(previous)
+                    and 2 <= len(processing_errors) <= SMALL_PASS
+                    and all(e.get("scope") == "gemini_5xx" for e in processing_errors)
+                    and not quota_deferred and "extension_stop" not in heartbeat
+                    and heartbeat["batch_preselection"].get("status") == "ranked"):
+                excluded = set(heartbeat["batch_preselection"]["full_review_ids"])
+                spares = _outage_media(
+                    recovery_pool, previous["batch_preselection"], deadlines,
+                    excluded.union(processed, fallback_ids, gpt_deferred, isolated),
+                    now + timedelta(seconds=monotonic() - cycle_started),
+                )
+                if spares:
+                    heartbeat.update(recheck_source_id=previous["run_id"], recheck_spare_ids=spares)
             # После пяти отказов Gemini прекращаем первичные вызовы. Уже открытые
             # задания и ошибки текущего прохода сохраняют свои места перед остатком.
             if (heartbeat.get("extension_stop") == "errors" and offer_error_media

@@ -2510,6 +2510,24 @@ def test_separate_reserve_once_after_intake(context, tmp_path, monkeypatch, caps
     assert '"reserve_only_count": 6' in capsys.readouterr().out
 
 
+def test_reserve_after_recheck_never_runs_another_probe(context, tmp_path, monkeypatch):
+    store, _ = context
+    now = datetime.now(UTC)
+    full = (now - timedelta(minutes=23)).isoformat()
+    series = {"kind": "reserve_after_recheck", "done": 1, "full": full,
+              "last": (now - timedelta(minutes=8)).isoformat(), "target": [301, 71, 74]}
+    store.state.update(last_editorial_at=full, queue_series=series, queue_pass_pending=True,
+                       last_intake_ok_at=(now - timedelta(minutes=3)).isoformat())
+    report, calls = _reserve_stop()
+    commands = _queue_worker(monkeypatch, report, calls)
+    assert execute(context, tmp_path / "reserve", monkeypatch, mode="auto") == 0
+    cmd = commands[-1]
+    assert cmd[cmd.index("--queue-only"):] == [
+        "--queue-only", "--queue-reserve", "301", "71", "74"]
+    assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+    assert store.state["last_editorial_at"] == full
+
+
 def test_completed_quota_group_can_drain_one_older_group(tmp_path):
     # №22513. Весь новый пакет обработан. Работать можно только со старыми темами.
     report, calls = _reserve_stop()
