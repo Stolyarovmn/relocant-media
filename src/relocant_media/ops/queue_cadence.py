@@ -1116,10 +1116,17 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
                 or len(comparisons) != 1 or comparisons[0].get("provider") != "gemini"
                 or comparisons[0].get("status") != ("failed" if failed_order else "completed")):
             return "reserve_unconfirmed"
-        if format_id is not None and not any(
-                row["raw_item_id"] == format_id and row.get("lifecycle_state") == "blocked"
-                and _assigned_decision(row, tasks) for row in materials):
-            return "material_error"
+        if format_id is not None:
+            resolved = next((row for row in materials if row["raw_item_id"] == format_id), None)
+            if resolved is None or not _assigned_decision(resolved, tasks):
+                return "material_error"
+            # Черновик остаётся на согласовании. Разрешить проверку других
+            # тем можно только после полного разбора этой группы резервом.
+            if resolved.get("lifecycle_state") != "blocked" and not (
+                    _complete_reserve(hosted, tasks)
+                    and tasks[format_id] == ["rank", "claims", "verify", "draft"]
+                    and all(_assigned_decision(row, tasks) for row in materials)):
+                return "material_error"
     failures: list[str] = []
     audit_failures = 0
     for call in calls:

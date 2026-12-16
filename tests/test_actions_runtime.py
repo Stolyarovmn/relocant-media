@@ -1628,6 +1628,57 @@ def _busy_report(count=30):
             "remaining_eligible_count": count, "gpt_deferred_count": 0}
 
 
+def test_recheck_other_topics_after_format_error_transferred_to_owner(tmp_path):
+    # №23197. Два отказа 5xx и ошибка формата при независимой проверке фактов.
+    report = _busy_report(53)
+    errors = [{"raw_item_id": i, "error_type": "GeminiWorkerError", "scope": "gemini_5xx",
+               "error_phase": "http_error_5xx"} for i in (1, 3)]
+    errors.insert(1, {"raw_item_id": 2, "error_type": "StructuredOutputError",
+                      "scope": "material_format"})
+    rows = [{"raw_item_id": i, "status": "human_review", "reason": "policy_requires_human_review",
+             "lifecycle_state": "waiting",
+             "lifecycle_reason": "waiting_for_owner_review_preparation",
+             "call_offset": pos * 4, "call_count": 4} for pos, i in enumerate((2, 1, 3))]
+    rows[2].update(lifecycle_state="blocked",
+                   lifecycle_reason="separate_publication_approval_required")
+    rows.append({"raw_item_id": 4, "status": "skipped", "reason": "ranking_rejected",
+                 "lifecycle_state": "blocked", "lifecycle_reason": "fallback_editorial_rejection",
+                 "call_offset": 12, "call_count": 1})
+    hosted = {"status": "processed", "packet_sizes": [4], "model_calls": 13, "materials": rows}
+    report.update(batch_preselection={"status": "ranked", "submitted_count": 29},
+                  processed_raw_item_ids=list(range(4, 11)), first_attempts={"started": 8},
+                  hosted_gpt_fallback=hosted, processing_errors=errors)
+    calls = [{"provider": "gemini", "task": task, "status": "completed"}
+             for task in ("batch_preselect", "rank", "independent_facts", "claims", "rank")]
+    for pos in (1, 3):
+        calls[pos].update(status="failed", error_phase="http_error_5xx")
+    calls.extend({"provider": "openai", "status": "completed", "task": task}
+                 for task in ["rank", "claims", "verify", "draft"] * 3 + ["rank"])
+    gate = runtime.queue_cadence.can_recheck
+    assert gate(report, calls, None)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert ready["queue_series"]["kind"] == "recheck"
+    assert not gate(report, calls, {"reports": []})
+    assert not gate(report, calls[:-1], None)
+    for change in ({"omitted": {"5": "reserve_stopped"}}, {"packet_sizes": [3]},
+                   {"stop_reason": "time_budget"}, {"not_started_count": 1}):
+        assert not gate({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls, None)
+    for change in ({"raw_item_id": 12}, {"call_offset": 1}, {"reason": "selection_brief_missing"},
+                   {"lifecycle_reason": "processing_error"}, {"lifecycle_state": "blocked"}):
+        altered = {**hosted, "materials": [{**rows[0], **change}, *rows[1:]]}
+        assert not gate({**report, "hosted_gpt_fallback": altered}, calls, None)
+    other = {**rows[-1], "lifecycle_state": "waiting", "lifecycle_reason": "processing_error"}
+    altered = {**hosted, "materials": [*rows[:-1], other]}
+    assert not gate({**report, "hosted_gpt_fallback": altered}, calls, None)
+    for pos in range(5, 9):
+        altered_calls = calls.copy()
+        altered_calls[pos] = {**calls[pos], "task": "repair_draft"}
+        assert not gate(report, altered_calls, None)
+
+
 def _queue_worker(monkeypatch, report, calls):
     commands = []
 
