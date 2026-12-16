@@ -1393,10 +1393,15 @@ def refresh_unstarted_media(
         return False
     data = record.details
     now = _now(now)
+    # Предложение без захвата оставляет первую попытку нетронутой. Начатый
+    # резерв связан с предыдущим текстом даже при возврате счётчика попыток.
+    initial = (data.get("next_action") == "prepare"
+               and data.get("reason") == "awaiting_first_attempt")
     if (not _validate(data) or data.get("raw_item_id") != raw.id
             or data.get("state") != "waiting"
-            or data.get("next_action") != "prepare"
-            or data.get("reason") != "awaiting_first_attempt"
+            or not (initial or unstarted_quota_media(data, raw.id, source))
+            or any(data.get(k) is not None for k in (
+                "attempt_kind", "fallback_reply_lease", "fallback_deadline_at"))
             or data.get("replacement_raw_item_id") is not None or data.get("lifecycle_root_raw_id")
             or any(data.get(k) != 0 for k in ("attempts", "fallback_attempts", "audit_attempts",
                                              "delivery_attempts", "rejection_audits"))
