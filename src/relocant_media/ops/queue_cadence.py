@@ -41,10 +41,9 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
         return False
     done = series.get("done")
     kind = series.get("kind")
-    recovery = kind in ("urgent_after_recheck", "reserve_after_recheck")
+    recovery = kind in ("urgent_after_recheck", "reserve_after_recheck", "large_after_recheck")
     if (type(done) is not int or not 0 <= done < MAX_EXTRA_PASSES
-            or kind not in ("backlog", "recheck", "reserve", "after_recheck",
-                            "urgent_after_recheck", "reserve_after_recheck")
+            or (not recovery and kind not in ("backlog", "recheck", "reserve", "after_recheck"))
             or (kind in ("recheck", "reserve") and done)
             or ((recovery or kind == "after_recheck") and done != 1)
             or (kind in ("reserve", "reserve_after_recheck")

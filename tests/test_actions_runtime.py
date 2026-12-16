@@ -1920,6 +1920,56 @@ def test_urgent_first_attempts_after_owner_handoff(context, tmp_path, monkeypatc
     assert store.state["last_editorial_at"] == full.isoformat()
 
 
+def test_busy_mixed_recheck_still_fits_after_intake(context, tmp_path, monkeypatch):
+    # №23196. Проверка десяти тем, один сбой оценки с подтверждённым решением GPT.
+    store, _ = context
+    report, calls = _owner_handoff_after_recheck()
+    report.update(remaining_eligible_count=42, remaining_media_30m_count=0,
+                  remaining_gpt_event_count=0, gpt_deferred_count=0)
+    hosted = report["hosted_gpt_fallback"]
+    hosted.update(model_calls=1)
+    hosted["materials"][0].update(status="skipped", reason="ranking_rejected",
+        lifecycle_state="blocked", lifecycle_reason="fallback_editorial_rejection", call_count=1)
+    calls = calls[:-3]
+    full = datetime.now(UTC) - timedelta(minutes=23, seconds=36)
+    finish = full + timedelta(minutes=14, seconds=49)
+    intake = full + timedelta(minutes=19, seconds=37)
+
+    def scheduled(**change):
+        state = {"last_editorial_at": full.isoformat(), "finished_at": finish.isoformat(),
+                 "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+        (tmp_path / "server-report.json").write_text(json.dumps({**report, **change}))
+        assert runtime._schedule_queue(state, tmp_path, queue_only=True, calls=calls,
+                                       quota=None) == (True, "queue_after_recovery")
+        return state
+
+    state = scheduled()
+    due = runtime.queue_cadence.series_due
+    series = state["queue_series"]
+    assert due(series, full, intake, full + timedelta(minutes=24, seconds=59))
+    threshold = scheduled(remaining_eligible_count=20, remaining_media_30m_count=4)
+    assert due(threshold["queue_series"], full, intake, full + timedelta(minutes=24))
+    assert not due(series, full, intake, full + timedelta(minutes=25))
+    assert not due(series, full, finish, full + timedelta(minutes=24))
+    assert not due(series, full, finish + timedelta(minutes=1), finish + timedelta(minutes=3))
+    for change in ({"done": 0}, {"done": 2}, {"last": full.isoformat()},
+                   {"last": (full + timedelta(minutes=18)).isoformat()}):
+        assert not due({**series, **change}, full, intake, full + timedelta(minutes=24))
+    for change in ({"remaining_eligible_count": 19},
+                   {"remaining_eligible_count": 20, "gpt_deferred_count": 1,
+                    "remaining_gpt_event_count": 1}, {"remaining_media_30m_count": None}):
+        normal = scheduled(**change)["queue_series"]
+        assert not due(normal, full, intake, full + timedelta(minutes=22))
+    store.state.update(**state, queue_pass_pending=True, last_intake_ok_at=intake.isoformat())
+    commands = _queue_worker(monkeypatch, _busy_report(), [
+        {"provider": "gemini", "status": "completed", "task": "rank"}])
+    assert execute(context, tmp_path / "extra", monkeypatch, mode="auto") == 0
+    cmd = commands[-1]
+    assert cmd[cmd.index("--queue-only"):] == ["--queue-only"]
+    assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+    assert store.state["last_editorial_at"] == full.isoformat()
+
+
 def test_recheck_owner_handoff_needs_one_complete_decision(tmp_path):
     full = datetime.now(UTC)
     report, calls = _owner_handoff_after_recheck()
