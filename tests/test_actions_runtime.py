@@ -2302,7 +2302,10 @@ def test_complete_reserve_with_a_translation_hold_can_check_other_topics(tmp_pat
     assert not gate(report, calls, None)
 
 
-def test_only_local_budget_stop_with_released_primary_retry_allows_other_topics(tmp_path):
+@pytest.mark.parametrize("translation_blocked", [False, True])
+def test_only_local_budget_stop_with_released_primary_retry_allows_other_topics(
+    tmp_path, translation_blocked,
+):
     # №22724. Вызов №25 остановлен до отправки, одна карточка требует перевода.
     report = _busy_report(119)
     errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
@@ -2330,6 +2333,9 @@ def test_only_local_budget_stop_with_released_primary_retry_allows_other_topics(
             {"raw_item_id": 3, "status": "waiting", "reason": "cycle_budget_exhausted",
              "lifecycle_state": "waiting", "lifecycle_reason": "processing_error",
              "call_offset": 18, "call_count": 6, "retry_released": True}]
+    if translation_blocked:
+        # №23113. Прежнее решение о переводе уже закрыто контролем текста.
+        rows[1].update(lifecycle_state="blocked", lifecycle_reason="draft_coverage_unsupported")
     reserve = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
                "materials": rows, "model_calls": 24, "not_started_count": 6,
                "packet_sizes": [5, 4], "omitted": {
@@ -2351,6 +2357,7 @@ def test_only_local_budget_stop_with_released_primary_retry_allows_other_topics(
         (rows[-1], "retry_released", False), (rows[-1], "lifecycle_state", "processing"),
         (rows[-1], "call_offset", 17), (rows[-1], "raw_item_id", 9),
         (rows[1], "reason", "other"), (calls[-1], "status", "completed"),
+        (rows[1], "lifecycle_reason", "unconfirmed"), (rows[1], "lifecycle_state", "processing"),
         (calls[-1], "provider", "gemini"), (calls[-2], "status", "failed"),
         (reserve, "model_calls", 23), (reserve, "stop_reason", "time_budget"),
         (reserve, "omitted", {}), (errors[2]["lifecycle_at_error"], "fallback_attempts", 1),
@@ -2568,6 +2575,50 @@ def test_separate_reserve_once_after_intake(context, tmp_path, monkeypatch, caps
         "--queue-only", "--queue-reserve", "213", "5", "6", "7", "8", "9", "10"]
     assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
     assert '"reserve_only_count": 6' in capsys.readouterr().out
+
+
+def test_recheck_with_closed_citation_failures_moves_to_other_media(tmp_path):
+    # №23157. Из десяти тем три прерваны на разных этапах. Все три закрыты
+    # резервом после повторной проверки цитат. Следующая десятка не пересекается.
+    full = datetime.now(UTC)
+    report = _busy_report(41)
+    errors = [{"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx"} for i in (1, 3, 8)]
+    rows = [{"raw_item_id": e["raw_item_id"], "status": "blocked",
+             "reason": "ungrounded_citation", "lifecycle_state": "blocked",
+             "lifecycle_reason": "fallback_editorial_rejection",
+             "call_offset": i * 3, "call_count": 3} for i, e in enumerate(errors)]
+    report.update(queue_only=True, queue_first=True, scope_limited=True, recheck_source_id=212,
+        recheck_spare_ids=list(range(11, 21)), first_attempts={"started": 10},
+        batch_preselection={"status": "ranked", "full_review_ids": list(range(1, 11))},
+        processed_raw_item_ids=[2, 4, 5, 6, 7, 9, 10], processing_errors=errors,
+        hosted_gpt_fallback={"status": "processed", "packet_sizes": [3], "model_calls": 9,
+                             "materials": rows})
+    tasks = ("batch_preselect rank claims! rank claims verify draft rank claims verify draft "
+             "independent_facts! rank rank rank rank rank! rank rank").split()
+    calls = [{"provider": "gemini", "task": task.rstrip("!"), **(
+        {"status": "failed", "error_phase": "http_error_5xx"} if task.endswith("!")
+        else {"status": "completed"})} for task in tasks]
+    calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                 for task in ["rank", "claims", "claims"] * 3)
+    state = {"last_editorial_at": full.isoformat(),
+             "finished_at": (full + timedelta(minutes=15)).isoformat(),
+             "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._schedule_queue(state, tmp_path, queue_only=True, calls=calls, quota=None) == (
+        True, "reserve_after_recheck")
+    assert state["queue_series"]["target"] == [213, *range(11, 21)]
+    for obj, key, wrong in (
+        (calls[2], "error_phase", "http_error_429"), (calls[11], "task", "audit_rejection"),
+        (calls[-1], "task", "verify"), (calls[-1], "status", "failed"),
+        (rows[0], "lifecycle_state", "waiting"), (rows[1], "reason", "other"),
+        (rows[2], "lifecycle_reason", "attempt_budget_exhausted"),
+        (rows[1], "call_offset", 2), (rows[1], "raw_item_id", 11),
+    ):
+        original = obj[key]
+        obj[key] = wrong
+        assert not runtime.queue_cadence.verified_recheck_spares(report, calls)
+        obj[key] = original
 
 
 def test_reserve_after_recheck_never_runs_another_probe(context, tmp_path, monkeypatch):

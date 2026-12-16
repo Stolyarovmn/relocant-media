@@ -35,7 +35,7 @@ from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PAS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
 from relocant_media.services.gpt_fallback import renew_quota_media
-from relocant_media.services.material_lifecycle import _read_record
+from relocant_media.services.material_lifecycle import AUDIT_ATTEMPTS, _read_record
 from relocant_media.storage.models import EditorialRun, RawItem, Source, SourceRevision
 from relocant_media.storage.primary_lock import primary_lock
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
@@ -60,6 +60,29 @@ def _can_defer_rejection_audit(session: Session, raw_id: int, now: datetime) -> 
         return aware_datetime(data.get("deadline_at", "")) > now + timedelta(hours=2)
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _exhausted_audit_fallback(raw_id: int, result: dict[str, Any]) -> bool:
+    """Сбой последней перепроверки передан резерву в этом же переходе."""
+    data = result.get("lifecycle")
+    if (result.get("status") != "waiting_fallback"
+            or result.get("reason") != "rejection_audit_budget_exhausted"
+            or not isinstance(data, dict) or type(data.get("raw_item_id")) is not int
+            or data["raw_item_id"] != raw_id or data.get("state") != result["status"]
+            or data.get("reason") != result["reason"] or data.get("next_action") != "fallback"
+            or data.get("last_error_type") != "GeminiWorkerError"
+            or data.get("unconfirmed_rejection_fallback") is not True
+            or data.get("rejection_justified") is not None
+            or type(data.get("audit_attempts")) is not int
+            or data["audit_attempts"] != AUDIT_ATTEMPTS
+            or type(data.get("fallback_attempts")) is not int or data["fallback_attempts"] != 0):
+        return False
+    history = data.get("rejection_review_history")
+    return bool(isinstance(history, list) and history and isinstance(data.get("updated_at"), str)
+                and history[-1] == {
+                    "decision": "audit_error", "error_type": "GeminiWorkerError",
+                    "reviewed_at": data["updated_at"], "audit_attempt": AUDIT_ATTEMPTS,
+                })
 
 
 def _scheduled_audit_retry(raw_id: int, result: dict[str, Any]) -> bool:
@@ -888,8 +911,9 @@ def run_cycle(
                     continue
                 # Ошибку проверки отказа жизненный цикл может сам передать GPT.
                 # Это отдельный маршрут, не исключение в processing_errors.
-                if (result.get("status") == "waiting_fallback"
-                        and result.get("reason") == "rejection_audit_model_unavailable"):
+                if ((result.get("status") == "waiting_fallback"
+                     and result.get("reason") == "rejection_audit_model_unavailable")
+                        or _exhausted_audit_fallback(raw_id, result)):
                     heartbeat.setdefault("deferred_audit_ids", []).append(raw_id)
                 elif _scheduled_audit_retry(raw_id, result):
                     heartbeat.setdefault("scheduled_audit_retry_ids", []).append(raw_id)

@@ -365,9 +365,12 @@ def test_changed_stored_evidence_uses_bounded_error_without_model(engine):
     assert result["lifecycle"]["audit_attempts"] == 1
 
 
-def test_audit_failure_is_bounded_retry_without_confirming_rejection(engine):
+@pytest.mark.parametrize("error_type", [TimeoutError, GeminiWorkerError])
+def test_audit_failure_is_bounded_retry_without_confirming_rejection(engine, error_type):
+    from relocant_media.ops.primary_cycle import _exhausted_audit_fallback
+
     rejected(engine)
-    provider = Provider(engine, error=TimeoutError("секретная причина"))
+    provider = Provider(engine, error=error_type("секретная причина"))
     runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, NOW)
     first = runtime.process(1, lambda _: pytest.fail("Ошибка не даёт разрешение"))
     assert first["lifecycle"]["next_action"] == "audit_rejection"
@@ -382,6 +385,13 @@ def test_audit_failure_is_bounded_retry_without_confirming_rejection(engine):
     state = ledger(engine)
     assert state["rejection_justified"] is None and state["fallback_attempts"] == 0
     assert state["audit_attempts"] == 2
+    assert not _exhausted_audit_fallback(1, first)
+    assert _exhausted_audit_fallback(1, final) == (error_type is GeminiWorkerError)
+    assert not _exhausted_audit_fallback(2, final)
+    for change in ({"audit_attempts": 1}, {"fallback_attempts": 1}, {"next_action": "repair"},
+                   {"unconfirmed_rejection_fallback": False}, {"rejection_justified": True},
+                   {"updated_at": NOW.isoformat()}, {"rejection_review_history": []}):
+        assert not _exhausted_audit_fallback(1, {**final, "lifecycle": {**state, **change}})
 
 
 @pytest.mark.parametrize("change", ["expired", "risk", "source_changed"])

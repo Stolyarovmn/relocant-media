@@ -321,8 +321,14 @@ def verified_recheck_spares(report: dict[str, Any], calls: list[Any]) -> list[in
     if (not _complete_reserve(hosted, tasks)
             or set(tasks) != {e["raw_item_id"] for e in errors}):
         return None
-    # В №23112 одна оценка потребовала уточнения. Оба вызова уже сверены.
-    if not all(_assigned_decision(row, tasks, allow_rank_retry=True) for row in rows):
+    # №23157. Отказ из-за неподтверждённой цитаты завершает только свою
+    # тему. Требуем все три вызова именно для неё и окончательную блокировку.
+    if not all(_assigned_decision(row, tasks, allow_rank_retry=True)
+               or (row.get("status") == row.get("lifecycle_state") == "blocked"
+                   and row.get("lifecycle_reason") == "fallback_editorial_rejection"
+                   and row.get("reason") == "ungrounded_citation"
+                   and tasks[row["raw_item_id"]] == ["rank", "claims", "claims"])
+               for row in rows):
         return None
     primary = calls[:-hosted["model_calls"]]
     if (not primary or not all(isinstance(c, dict) and c.get("provider") == "gemini"
@@ -335,8 +341,10 @@ def verified_recheck_spares(report: dict[str, Any], calls: list[Any]) -> list[in
                    for c in primary[1:])):
         return None
     failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
+    # Этап сбоя не определяет готовность следующей группы. Типы операций
+    # ограничены выше, все сбойные номера уже сверены с решениями резерва.
     return target if len(failed) == len(errors) and all(
-        c.get("task") == "rank" and c.get("status") == "failed"
+        c.get("status") == "failed"
         and c.get("error_phase") == "http_error_5xx" for c in failed
     ) else None
 
@@ -698,9 +706,14 @@ def _released_retry(hosted: dict[str, Any], calls: list[Any]) -> int | None:
 
 def _translation_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
     sequence = tasks.get(row["raw_item_id"], [])
-    return (row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting"
-            and row.get("reason") == row.get("lifecycle_reason")
-            == "draft_requires_russian_translation"
+    if (row.get("lifecycle_state") == "blocked"
+            and set(sequence[-2:]) != {"independent_facts", "independent_utility"}):
+        return False
+    return (row.get("status") == "human_review"
+            and row.get("reason") == "draft_requires_russian_translation"
+            and (row.get("lifecycle_state"), row.get("lifecycle_reason")) in (
+                ("waiting", "draft_requires_russian_translation"),
+                ("blocked", "draft_coverage_unsupported"))
             and sequence[:1] == ["rank"] and {"verify", "draft", "independent_facts",
                                               "independent_utility"} <= set(sequence))
 
