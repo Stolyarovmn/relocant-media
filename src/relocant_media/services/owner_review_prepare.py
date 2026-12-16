@@ -393,7 +393,12 @@ class _OwnerReviewAttempt:
         if not isinstance(error, GeminiWorkerError) or self.interruption is not error:
             return False
         if error.phase == "http_error_5xx":
-            return error.transient_http is True and not error.server_delay and not error.quota
+            if error.quota:
+                return False
+            if error.server_delay:
+                return (error.server_delay is True and error.delay_within_30m is True
+                        and error.transient_http is False)
+            return error.transient_http is True
         quota = safe_quota(error.quota)
         return (error.phase == "http_error_429" and 0 < quota.get("retry_seconds", 0) <= 600
                 and all(limit["period"] == "minute" and limit.get("limit") != 0
@@ -404,6 +409,8 @@ def _worker_detail(error: GeminiWorkerError) -> str:
     """В сводке оставляем только известные коды, без ответа провайдера."""
     if error.phase == "http_error_5xx":
         if error.server_delay is True:
+            if error.delay_within_30m is True:
+                return "http_error_5xx.delay_within_30m"
             return "http_error_5xx.server_delay"
         if error.transient_http is True:
             return "http_error_5xx.transient"
@@ -472,6 +479,7 @@ def prepare_owner_decision_holds(
                     defer_interrupted_owner_review(
                         session, raw_item_id, claimed_at=claimed_at,
                         failed_at=now or datetime.now(UTC), phase=error.phase,
+                        server_delay=attempt.server_delay,
                     )
             if audit is not None:
                 audit(

@@ -44,6 +44,7 @@ class GeminiWorkerError(RuntimeError):
     call_started_at: str | None = None
     transient_http = False
     server_delay = False
+    delay_within_30m = False
     claims_recovery: ClaimsRecovery | None = None
     rank_recovery: RankRecovery | None = None
     quota: dict[str, Any] = {}
@@ -124,6 +125,11 @@ class IsolatedGeminiProvider:
                 and worker_error.phase == "http_error_5xx" and isinstance(response, dict)
                 and response.get("server_delay") is True
             )
+            worker_error.delay_within_30m = (
+                worker_error.server_delay and isinstance(response, dict)
+                and response.get("delay_within_30m") is True
+                and "transient_http" not in response and response.get("quota") == {}
+            )
             worker_error.transient_http = (
                 not worker_error.server_delay and result.returncode == 1
                 and kind == "GeminiHTTPRejected"
@@ -184,6 +190,18 @@ class GeminiHTTPRejected(RuntimeError):
     quota: dict[str, Any] = {}
     transient_http = False
     server_delay = False
+    delay_within_30m = False
+
+
+def _delay_within_30m(headers: Any) -> bool:
+    """Только однозначная числовая задержка. Даты и повторные заголовки исключены."""
+    seconds = headers.get("retry-after")
+    millis = headers.get("retry-after-ms")
+    if (seconds is None) == (millis is None):
+        return False
+    value = seconds if seconds is not None else millis
+    return (isinstance(value, str) and re.fullmatch(r"[0-9]{1,7}", value) is not None
+            and int(value) <= (1800 if seconds is not None else 1_800_000))
 
 
 def _trace_response(response: Any) -> None:
@@ -193,10 +211,13 @@ def _trace_response(response: Any) -> None:
             "http_error_5xx" if status >= 500 else "http_error_4xx")
         _phase(phase)
         rejected = GeminiHTTPRejected("Gemini HTTP request rejected; automatic retry disabled")
-        # Передаём только признак. Любое указание задержки исключает повтор.
+        # Любое указание задержки исключает повтор в этом проходе.
         rejected.server_delay = "retry-after" in response.headers or (
             "retry-after-ms" in response.headers)
-        rejected.transient_http = status in (500, 502, 503, 504) and not rejected.server_delay
+        if status in (500, 502, 503, 504):
+            rejected.transient_http = not rejected.server_delay
+            if rejected.server_delay:
+                rejected.delay_within_30m = _delay_within_30m(response.headers)
         if status == 429:
             content = bytearray()
             remaining = (signal.getitimer(signal.ITIMER_REAL)[0]
@@ -271,6 +292,8 @@ def _worker_main() -> None:
                              and error.transient_http else {}),
                           **({"server_delay": True} if type(error) is GeminiHTTPRejected
                              and error.server_delay else {}),
+                          **({"delay_within_30m": True} if type(error) is GeminiHTTPRejected
+                             and error.delay_within_30m else {}),
                           "quota": safe_quota(getattr(error, "quota", None))}))
         raise SystemExit(1) from None
 

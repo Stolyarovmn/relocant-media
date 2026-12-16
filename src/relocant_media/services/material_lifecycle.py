@@ -418,8 +418,9 @@ _OWNER_PREPARE_DELAY = timedelta(minutes=30)
 
 def defer_interrupted_owner_review(
     session: Session, raw_id: int, *, claimed_at: datetime, failed_at: datetime, phase: str,
+    server_delay: bool = False,
 ) -> None:
-    """Только для второй попытки того же черновика, без возврата списанных попыток."""
+    """Сохраняем паузу от ответа сервера. Новая пара проверок только после второй попытки."""
     record = _read_record(session, raw_id)
     if record is None or phase not in _OWNER_RETRY_PHASES or failed_at < claimed_at:
         return
@@ -427,12 +428,20 @@ def defer_interrupted_owner_review(
     after = failed_at + _OWNER_PREPARE_DELAY
     if (not _validate(data) or record.status != "waiting" or data.get("state") != "waiting"
             or data.get("next_action") != "owner_prepare" or data.get("raw_item_id") != raw_id
-            or data.get("owner_prepare_attempts") != 2 or "owner_prepare_interrupted" in data
-            or data.get("owner_prepare_after") != (claimed_at + _OWNER_PREPARE_DELAY).isoformat()
-            or after >= _stamp(data["deadline_at"])):
+            or "owner_prepare_interrupted" in data
+            or data.get("owner_prepare_after") != (claimed_at + _OWNER_PREPARE_DELAY).isoformat()):
         return
-    record.details = {**data, "owner_prepare_interrupted": phase,
-                      "owner_prepare_after": after.isoformat()}
+    if server_delay:
+        if phase != "http_error_5xx":
+            return
+        after = max(after, failed_at + timedelta(minutes=30))
+    if server_delay and data.get("owner_prepare_attempts") == 1:
+        # Переносим только уже разрешённую вторую попытку. За сроком
+        # материала она не состоится, даже если сам запрос был долгим.
+        record.details = {**data, "owner_prepare_after": after.isoformat()}
+    elif data.get("owner_prepare_attempts") == 2 and after < _stamp(data["deadline_at"]):
+        record.details = {**data, "owner_prepare_interrupted": phase,
+                          "owner_prepare_after": after.isoformat()}
 
 
 def owner_preparation_due(
