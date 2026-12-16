@@ -780,6 +780,23 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
     return stopped
 
 
+def _scheduled_audits(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
+                      tasks: dict[int, list[str]], failures: int) -> bool:
+    """Несостоявшаяся проверка осталась на повторе отдельно от задач резерва."""
+    ids = report.get("scheduled_audit_retry_ids")
+    processed = report.get("processed_raw_item_ids")
+    if (not isinstance(ids, list) or not 1 <= len(ids) == failures <= 2
+            or not all(type(i) is int and i > 0 for i in ids) or len(set(ids)) != len(ids)
+            or not isinstance(processed, list) or not all(processed.count(i) == 1 for i in ids)
+            or not set(ids).isdisjoint(tasks) or report.get("deferred_audit_ids")
+            or report.get("lifecycle_fallback_ids") or report.get("quota_fallback_ids")
+            or ranking_result(report) != "ranked" or not made_progress(report, calls)
+            or not _complete_reserve(hosted, tasks)
+            or set(tasks) != {e["raw_item_id"] for e in report["processing_errors"]}):
+        return False
+    return _confirmed_batch(report, calls, hosted, tasks)
+
+
 def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: int,
                       tasks: dict[int, list[str]], stopped: set[int]) -> bool:
     ids = report.get("deferred_audit_ids")
@@ -1055,9 +1072,15 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
             audit_failures += 1
         else:
             failures.append(call["error_phase"])
-    if bool(audit_failures) != bool(report.get("deferred_audit_ids")):
+    scheduled = report.get("scheduled_audit_retry_ids")
+    if scheduled:
+        if (quota is not None or not failures or any(f != "http_error_5xx" for f in failures)
+                or not _scheduled_audits(report, calls, hosted, tasks, audit_failures)):
+            return "audit_unconfirmed"
+    elif bool(audit_failures) != bool(report.get("deferred_audit_ids")):
         return "audit_mismatch"
-    if audit_failures and not _confirmed_audits(report, materials, audit_failures, tasks, stopped):
+    elif audit_failures and not _confirmed_audits(
+            report, materials, audit_failures, tasks, stopped):
         return "audit_unconfirmed"
     if not failures or failures != expected:
         return "failure_mismatch"
@@ -1065,7 +1088,7 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
     if len(errors) <= 5 and all(kind == "http_error_5xx" for kind in failures):
         if quota is not None or report.get("quota_deferred_count"):
             return "quota_conflict"
-        manual_audit = audit_failures and any(
+        manual_audit = audit_failures and not scheduled and any(
             row.get("raw_item_id") in report["deferred_audit_ids"]
             and row.get("lifecycle_state") == "waiting" for row in materials)
         if ((require_trace or len(errors) > 2 or manual_audit or audit_failures > 1)
