@@ -617,8 +617,14 @@ def _build_requests(
         for run, failed in windows:
             requests: list[dict[str, Any]] = []
             decisions = hosted.decisions if hosted else {}
-            # Внутри одного приоритета сбои первичного разбора идут перед
-            # повторными проверками. Внешний порядок не меняется.
+            # Срок открытого резерва может закончиться до следующего сбора.
+            # Внутри одного приоритета сначала защищаем близкие сроки, затем
+            # при равенстве оставляем прежний порядок первичных ошибок.
+            deadlines = {}
+            if hosted is not None and hosted.resume_ids is None:
+                deadlines = {key: end for key in failed if key in pending
+                             and (end := response_deadline(session, key)) is not None
+                             and end <= now + FALLBACK_WAIT}
             errors = run.details.get("processing_errors")
             primary = {row["raw_item_id"] for row in errors if isinstance(row, dict)
                        and type(row.get("raw_item_id")) is int} if (
@@ -635,6 +641,7 @@ def _build_requests(
             }
             for raw_id in sorted(failed, key=lambda raw_id: (
                 raw_id not in urgent, raw_id not in flights, raw_id not in official,
+                deadlines.get(raw_id, request_end),
                 raw_id not in primary,
             )):
                 if hosted and hosted.resume_ids is not None:
@@ -653,7 +660,8 @@ def _build_requests(
                         and not can_retry_snapshot(session, raw_id, now=now)):
                     decisions[raw_id] = "snapshot_ineligible"
                     continue
-                respond_by = _candidate_respond_by(session, raw_id, request_end=request_end)
+                respond_by = (deadlines[raw_id].isoformat() if raw_id in deadlines else
+                              _candidate_respond_by(session, raw_id, request_end=request_end))
                 if cutoff is not None and datetime.fromisoformat(respond_by) < cutoff:
                     decisions[raw_id] = "deadline"
                     continue
