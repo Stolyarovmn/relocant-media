@@ -103,6 +103,30 @@ test("еженедельная дата без часов не превраща�
   assert.equal(timelineBands([incident], onDate, gap).has("road"), false);
 });
 
+test("ориентир у дома виден только в указанные дни без ложного непрерывного перекрытия", () => {
+  const first = { starts_at: "2026-12-17T00:00:00+01:00", ends_at: "2026-12-18T00:00:00+01:00" };
+  const second = { starts_at: "2027-01-14T00:00:00+01:00", ends_at: "2027-01-15T00:00:00+01:00" };
+  const [event] = readIncidents({ version: 1, incidents: [watchIncident("a", {
+    kind: "road", road_schedule: "listed_days", starts_at: first.starts_at, ends_at: second.ends_at,
+    windows: [first, second], lines: [],
+    points: [{ lat: 44.791737, lon: 20.477409, label: "Кнеза Страцимира, 1" }],
+  })] });
+  const date = Date.parse(first.starts_at);
+  const gap = Date.parse(first.ends_at);
+  assert.equal(incidentInPeriod(event, date, 1).points.length, 1);
+  assert.equal(incidentInPeriod(event, gap, 24), null);
+  assert.equal(incidentStatus(event, date), "unknown");
+  assert.equal(incidentStatus(event, gap), "between");
+  assert.equal(incidentStatus(event, Date.parse(second.ends_at)), "closed");
+  assert.equal(incidentCountdown(event, date), "Часы не указаны");
+  assert.equal(incidentTimes(event).length, 2);
+  assert.equal(timelineBands([event], date, gap).has("road"), false);
+  const calendar = buildCalendar(event, date - 1000);
+  assert.match(calendar, /DTSTART;VALUE=DATE:20261217\r\nDTEND;VALUE=DATE:20261218/);
+  assert.match(calendar, /DTSTART;VALUE=DATE:20270114\r\nDTEND;VALUE=DATE:20270115/);
+  assert.doesNotMatch(calendar, /RRULE/);
+});
+
 test("место ремонта видно до указанного срока без фиктивного начала работ", () => {
   const [repair] = readIncidents({ version: 1, incidents: [watchIncident("a", {
     repair_site: true, starts_at: null,

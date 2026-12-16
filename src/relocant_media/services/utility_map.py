@@ -115,6 +115,11 @@ def _repair_area_index(path: Path) -> AreaIndex:
     return load_area_index(path)
 
 
+def belgrade_area_index() -> AreaIndex:
+    """Один адресный индекс для коммунальных и дорожных объявлений."""
+    return _repair_area_index(_BELGRADE_AREAS)
+
+
 @lru_cache(maxsize=1)
 def _repair_address_aliases(path: Path) -> dict[tuple[str, str, str], _RepairAddressAlias]:
     try:
@@ -139,7 +144,7 @@ def _verified_repair_sites(
         return None
     ends_at, addresses = parsed
     if areas is None:
-        areas = _repair_area_index(_BELGRADE_AREAS)
+        areas = belgrade_area_index()
     aliases = _repair_address_aliases(_BELGRADE_REPAIR_ALIASES)
     sites: dict[Coordinate, dict[str, float | str | None]] = {}
     for address in addresses:

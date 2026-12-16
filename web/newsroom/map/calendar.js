@@ -27,13 +27,13 @@ export function calendarEvents(item, now) {
   const windows = item.windows?.length ? item.windows : [item];
   return windows.filter(({ start, end }) => Number.isFinite(start)
     && (Number.isFinite(end) ? end > now && end > start : start > now && !item.kind))
-    .map(({ start, end }) => item.roadSchedule === "weekly_day"
+    .map(({ start, end }) => item.roadDatesOnly
       ? { start: localDay(start), end: localDay(end), allDay: true }
       : { start: instant(start), end: Number.isFinite(end) ? instant(end) : null });
 }
 
 function eventDescription(item) {
-  return [item.reportedScope || item.venue, item.roadSchedule === "weekly_day" && "Часы работ не указаны."]
+  return [item.reportedScope || item.venue, item.roadDatesOnly && "Часы работ не указаны."]
     .filter(Boolean).join("\n");
 }
 
@@ -57,7 +57,7 @@ export function googleCalendarUrl(item, now = Date.now()) {
   const events = calendarEvents(item, now);
   if (events.length !== 1 || !events[0].end) return "";
   const [{ start, end }] = events;
-  const details = item.roadSchedule === "weekly_day" ? eventDescription(item) : item.reportedScope;
+  const details = item.roadDatesOnly ? eventDescription(item) : item.reportedScope;
   const params = new URLSearchParams({
     action: "TEMPLATE", text: item.title, dates: `${start}/${end}`,
     stz: "Europe/Belgrade", etz: "Europe/Belgrade",
