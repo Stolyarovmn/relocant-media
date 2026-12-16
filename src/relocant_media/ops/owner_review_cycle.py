@@ -73,10 +73,15 @@ async def run_cycle(
 ) -> dict[str, object]:
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     provider = _provider(engine)
+    gemini = provider.provider if provider is not None else None
     audit: list[dict[str, Any]] = []
     print("owner_review_phase=prepare", file=sys.stderr, flush=True)
     preparation: dict[str, Any] = (
-        prepare_owner_decision_holds(engine, provider, fetch_documents, audit=audit.append)
+        prepare_owner_decision_holds(
+            engine, provider, fetch_documents, audit=audit.append,
+            cooldown_remaining=(gemini.cooldown_remaining
+                                if isinstance(gemini, IsolatedGeminiProvider) else None),
+        )
         if provider is not None and pending_owner_decision_holds(engine)
         else {"prepared": 0, "blocked": 0}
     )

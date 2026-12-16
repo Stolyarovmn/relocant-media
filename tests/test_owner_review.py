@@ -13,6 +13,7 @@ from test_editorial_pipeline import FakeProvider, _claims, _ranking, _verificati
 from test_water_outage_scope import CITY_BODY, CITY_URL
 
 from relocant_media.ai.channel_style import CHANNEL_STYLE_VERSION
+from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.models import EvidenceDocument, RussianDraft, SelectionBrief
 from relocant_media.ai.package import EditorialPackage, canonical_json, draft_sha256
 from relocant_media.ai.pipeline import EditorialPipeline
@@ -485,6 +486,78 @@ def test_sensitive_draft_from_media_cannot_reach_owner_without_official_source(e
     with Session(engine) as session:
         assert "_package" not in session.get(EditorialRun, raw_id).outcome
         assert not before_delivery_attempt(session, raw_id, now=NOW)
+
+
+def test_owner_cooldown_does_not_spend_a_review_attempt(engine):
+    raw_id = _manual_draft(engine, "policy_requires_human_review")
+    with Session(engine) as session:
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
+        session.commit()
+    provider = ReviewProvider()
+    assert prepare_owner_decision_holds(
+        engine, provider, _live, now=NOW, cooldown_remaining=lambda: 30,
+    ) == {"prepared": 0, "blocked": 0}
+    assert provider.calls == []
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=NOW)
+        assert not state.get("owner_prepare_attempts") and not state.get("owner_prepare_after")
+        assert "_package" not in session.get(EditorialRun, raw_id).outcome
+    later = NOW + timedelta(minutes=5)
+    assert prepare_owner_decision_holds(
+        engine, provider, _live, now=later, cooldown_remaining=lambda: 0,
+    ) == {"prepared": 1, "blocked": 0}
+    assert provider.calls == ["independent_facts", "independent_utility"]
+    with Session(engine) as session:
+        assert lifecycle_state(session, raw_id, now=later)["owner_prepare_attempts"] == 1
+        assert session.get(EditorialRun, raw_id).outcome["status"] == "human_review"
+        assert session.scalar(select(func.count()).select_from(Submission)) == 0
+
+
+@pytest.mark.parametrize("delay", [0, 60])
+def test_owner_preparation_checks_remaining_delay_between_drafts(engine, delay):
+    first = _manual_draft(engine, "policy_requires_human_review")
+    with Session(engine) as session:
+        row = session.get(RawItem, first)
+        run = session.get(EditorialRun, first)
+        post = session.get(Post, run.post_id)
+        another = RawItem(source_id=row.source_id, external_id="another", url=row.url + "?v=2",
+                          title="Другой район", body=row.body, published_at=NOW)
+        draft = Post(city=post.city, category=post.category, status=post.status,
+                     title=post.title, body=post.body, confidence=post.confidence)
+        session.add_all([another, draft])
+        session.flush()
+        second = another.id
+        session.add(EditorialRun(raw_item_id=second, outcome=run.outcome, evidence=run.evidence,
+                                 post_id=draft.id))
+        session.flush()
+        for raw_id in (first, second):
+            assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
+        session.commit()
+    assert pending_owner_decision_holds(engine, now=NOW) == [first, second]
+
+    class Limited(ReviewProvider):
+        remaining = 0
+
+        def generate_json(self, **kwargs):
+            if kwargs["task"] == "independent_utility":
+                self.remaining = delay
+                error = GeminiWorkerError("GeminiHTTPRejected")
+                error.phase = "http_error_429"
+                raise error
+            return super().generate_json(**kwargs)
+
+    provider = Limited()
+    result = prepare_owner_decision_holds(
+        engine, provider, _live, now=NOW, cooldown_remaining=lambda: provider.remaining,
+    )
+    assert provider.remaining == delay
+    assert result == {"prepared": 0, "blocked": 1 if delay else 2}
+    with Session(engine) as session:
+        assert lifecycle_state(session, first, now=NOW)["owner_prepare_attempts"] == 1
+        state = lifecycle_state(session, second, now=NOW)
+        assert state.get("owner_prepare_attempts", 0) == (0 if delay else 1)
+        assert bool(state.get("owner_prepare_after")) == (not delay)
+    assert pending_owner_decision_holds(engine, now=NOW) == ([second] if delay else [])
 
 
 def test_manual_draft_failed_reviews_have_a_separate_bounded_budget(engine):

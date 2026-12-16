@@ -362,11 +362,16 @@ def prepare_owner_decision_holds(
     limit: int = 5,
     now: datetime | None = None,
     audit: Callable[[dict[str, Any]], None] | None = None,
+    cooldown_remaining: Callable[[], float] | None = None,
 ) -> dict[str, int]:
     """Attach two fresh independent reviews while preserving final HUMAN_REVIEW status."""
     prepared = 0
     blocked = 0
     for raw_item_id in pending_owner_decision_holds(engine, now=now)[:limit]:
+        # Один клиент обслуживает весь проход. Пока сервер требует паузу,
+        # следующий черновик нельзя проверять или списывать его попытку.
+        if cooldown_remaining is not None and cooldown_remaining() > 0:
+            break
         try:
             with Session(engine) as session:
                 if not owner_preparation_due(
