@@ -46,6 +46,7 @@ from relocant_media.services.secretariat_location import RoadSite, secretariat_s
 from relocant_media.services.secretariat_scheme import StreetScheme, scheme_bounds, street_scheme
 from relocant_media.services.transport_map import MAP_MODE, SOURCE_ID, matches_transport_notice
 from relocant_media.services.transport_map_source import extract_transport_map
+from relocant_media.services.transport_works import INDEX_URL, TransportWork, matching_work
 from relocant_media.services.utility_geography import _name as geography_name
 from relocant_media.services.utility_map import (
     BVK_NEWS_SOURCE,
@@ -705,7 +706,7 @@ def _road(
 
 def _road_lines(geometry: dict[str, Any] | None) -> list[Line]:
     raw_line = geometry.get("line") if geometry is not None else None
-    line = (_line(raw_line, "Участок по карте транспортного секретариата")
+    line = (_line(raw_line, "Участок работ по схеме BG Prevoz")
             if isinstance(raw_line, list) else None)
     return [line] if line is not None else []
 
@@ -792,6 +793,7 @@ def _scheme_incident(
 def _secretariat_road(
     document: EvidenceDocument, title: str | None, streets: StreetIndex, areas: AreaIndex | None,
     html: str | None = None,
+    works: dict[str, TransportWork] | None = None,
 ) -> Incident | None:
     if site := secretariat_site(document, streets, areas):
         return _road_site(document, title, site)
@@ -824,7 +826,20 @@ def _secretariat_road(
         windows.append(window)
     if not lines:
         scheme = street_scheme(document, html, streets)
-        return _scheme_incident(document, title, scheme) if scheme else None
+        if not scheme:
+            return None
+        fallback_incident = _scheme_incident(document, title, scheme)
+        work = matching_work(document, scheme, works, streets) if works else None
+        if work and (confirmed := _road_lines(work.geometry)):
+            # Даты и адрес новости остаются у исходного ведомства. Прямоугольник
+            # геопортала и ориентир нельзя показывать в качестве границ работ.
+            return _incident(
+                document, "road", fallback_incident.title, fallback_incident.windows,
+                starts_on=fallback_incident.starts_on, ends_on=fallback_incident.ends_on,
+                reported_scope=fallback_incident.reported_scope, lines=tuple(confirmed),
+                source_map_url=work.notice.url,
+            )
+        return fallback_incident
     return _incident(document, "road", title or f"{fallback} · {street}", tuple(windows),
                      source_map_url=document.url, lines=tuple(lines),
                      starts_on=dates.get("starts_on"), ends_on=dates.get("ends_on"))
@@ -929,15 +944,37 @@ def _published_road(
     return archived.model_copy(update={"published_at": post.published_at or document.published_at})
 
 
+def _available_works(
+    session: Session, observed_at: datetime, works: dict[str, TransportWork] | None,
+) -> dict[str, TransportWork]:
+    if not works:
+        return {}
+    source = session.get(Source, SOURCE_ID)
+    if (source is None or not source.enabled or source.ownership != "official"
+            or source.city != "belgrade" or source.url != INDEX_URL):
+        return {}
+    # До сопоставления исключаем приостановки независимо от порядка загрузки новостей.
+    blocked = {
+        item.url for item in session.scalars(select(RawItem).where(
+            RawItem.source_id == SOURCE_ID, RawItem.url.in_(works.keys()),
+        )) if _transport_suspended(session, item, observed_at)
+    }
+    today = observed_at.astimezone(_ZONE).date()
+    return {url: work for url, work in works.items()
+            if url not in blocked and work.end >= today and _road_lines(work.geometry)}
+
+
 def export_map(
     session: Session, *, observed_at: datetime, streets: StreetIndex | None = None,
     areas: AreaIndex | None = None,
+    transport_works: dict[str, TransportWork] | None = None,
 ) -> MapFeed:
     if observed_at.tzinfo is None:
         raise ValueError("snapshot timestamp requires a timezone")
     published = (EditorialRun.delivery_status == "sent") & (Post.telegram_message_id.is_not(None))
     cutoff = observed_at - timedelta(days=21)
     archive_cutoff = observed_at.astimezone(UTC) - MAP_ARCHIVE_AGE
+    works = _available_works(session, observed_at, transport_works)
     recent = Source.enabled.is_(True) & or_(
         RawItem.ingested_at >= cutoff, RawItem.source_id.in_((SOURCE_ID, SECRETARIAT_SOURCE_ID)),
     )
@@ -967,6 +1004,9 @@ def export_map(
         sent = run is not None and run.delivery_status == "sent" and post is not None
         title = post.title if sent and post is not None and post.telegram_message_id else None
         if item.source_id == SOURCE_ID:
+            if item.url in works:
+                # Свежие работы со сводки добавляются ниже одним проходом.
+                continue
             if _transport_suspended(session, item, observed_at):
                 continue
             geometry = extract_transport_map(document, _source_html(session, item)[0])
@@ -978,7 +1018,7 @@ def export_map(
                 title = None
             # У текстовой правки нет собственного снимка HTML со ссылкой на схему.
             html = _source_html(session, item)[0] if revised is None else None
-            incident = (_secretariat_road(document, title, streets or {}, areas, html)
+            incident = (_secretariat_road(document, title, streets or {}, areas, html, works)
                         if not transport_notice_suspended(document.body) else None)
         else:
             html, geography = _source_html(session, item)
@@ -1006,6 +1046,7 @@ def export_map(
         if end is not None and end < archive_cutoff:
             continue
         if (incident.kind == "road" and not incident.archived and incident.source_map_url
+                and item.source_id != SECRETARIAT_SOURCE_ID
                 and incident.source_map_url != incident.source_url):
             road_aliases.add(incident.source_map_url)
         if incident.kind == "water" and title is not None:
@@ -1013,6 +1054,14 @@ def export_map(
         incidents.setdefault(incident.id, incident)
         if len(incidents) >= _MAX_INCIDENTS:
             break
+    # Срок действия сообщения о транспорте может быть шире срока перекрытия.
+    # Обе исходные ссылки должны по-прежнему открываться по своим идентификаторам.
+    for work in works.values():
+        if len(incidents) >= _MAX_INCIDENTS:
+            break
+        road = _road(work.notice, work.notice, work.geometry, None, streets or {})
+        if road and road.lines:
+            incidents.setdefault(road.id, road)
     visible = tuple(
         value for value in incidents.values() if value.source_url not in road_aliases
     )
@@ -1024,6 +1073,7 @@ def export_map(
 def export_map_snapshot(
     database: Path, output: Path, observed_at: str, *, street_index: Path | None = None,
     area_index: Path | None = None,
+    transport_works: dict[str, TransportWork] | None = None,
 ) -> None:
     streets = load_street_index(street_index) if street_index is not None else None
     areas = load_area_index(area_index) if area_index is not None else None
@@ -1031,7 +1081,7 @@ def export_map_snapshot(
     try:
         with Session(engine) as session:
             feed = export_map(session, observed_at=datetime.fromisoformat(observed_at),
-                              streets=streets, areas=areas)
+                              streets=streets, areas=areas, transport_works=transport_works)
         write_map_feed(output, feed)
     finally:
         engine.dispose()
