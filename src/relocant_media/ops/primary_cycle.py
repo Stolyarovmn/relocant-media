@@ -61,6 +61,26 @@ def _can_defer_rejection_audit(session: Session, raw_id: int, now: datetime) -> 
         return False
 
 
+def _scheduled_audit_retry(raw_id: int, result: dict[str, Any]) -> bool:
+    """Первый сбой перепроверки сохранён, повтор назначен до истечения материала."""
+    data = result.get("lifecycle")
+    if (result.get("status") != "waiting" or result.get("reason") != "rejection_audit_error"
+            or not isinstance(data, dict) or type(data.get("raw_item_id")) is not int
+            or data["raw_item_id"] != raw_id or data.get("state") != "waiting"
+            or data.get("reason") != "rejection_audit_error"
+            or data.get("next_action") != "audit_rejection"
+            or data.get("last_error_type") != "GeminiWorkerError"
+            or type(data.get("audit_attempts")) is not int or data["audit_attempts"] != 1
+            or data.get("retry_authorized") is not False):
+        return False
+    try:
+        return (aware_datetime(data.get("updated_at", ""))
+                < aware_datetime(data.get("next_attempt_at", ""))
+                < aware_datetime(data.get("deadline_at", "")))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _reserve_early_media(
     protected: list[dict[str, Any]], pool: list[dict[str, Any]], *,
     queue_only: bool, deadlines: dict[int, datetime], until: datetime,
@@ -868,6 +888,8 @@ def run_cycle(
                 if (result.get("status") == "waiting_fallback"
                         and result.get("reason") == "rejection_audit_model_unavailable"):
                     heartbeat.setdefault("deferred_audit_ids", []).append(raw_id)
+                elif _scheduled_audit_retry(raw_id, result):
+                    heartbeat.setdefault("scheduled_audit_retry_ids", []).append(raw_id)
                 (output / f"editorial-{raw_id}.json").write_text(
                     json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
                 if result.get("replaced_unavailable_raw_item_id") == raw_id:
