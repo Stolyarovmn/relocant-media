@@ -41,6 +41,7 @@ from relocant_media.services.material_lifecycle import (
     is_terminal_blocked,
     lifecycle_state,
     rejection_reviewed,
+    release_fallback_attempt,
     sweep_materials,
 )
 from relocant_media.sources.registry import load_source_file
@@ -794,12 +795,26 @@ def test_orphan_alias_cannot_bypass_read_only_guard(session):
     assert not can_retry_snapshot(session, 1, now=NOW)
 
 
+@pytest.mark.parametrize("change,deferred", [
+    ("body", "primary_quota_cooldown"), ("title", "comparison_unavailable"),
+    ("reserve", "primary_5xx_pause"),
+])
+def test_collected_media_text_after_offer(session, change, deferred):
+    _collect_changed_media(session, change, deferred)
+
+
+@pytest.mark.parametrize("deferred", [None, "primary_5xx_pause"])
 @pytest.mark.parametrize("change", [
     "body", "title", "url", "published_at", "stale_hash", "after_attempt", "expired",
     "disabled", "foreign", "direct", "reviewed",
 ])
-def test_collected_media_text_can_change_before_first_attempt(session, change):
+def test_collected_media_text_can_change_before_first_attempt(session, change, deferred):
+    _collect_changed_media(session, change, deferred)
+
+
+def _collect_changed_media(session, change, deferred):
     from relocant_media.collectors.base import RawItem as Collected
+    from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
     from relocant_media.storage.models import SourceRevision
 
     media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
@@ -816,7 +831,25 @@ def test_collected_media_text_can_change_before_first_attempt(session, change):
     key = row.id
     old = lifecycle_state(session, key, now=start)
     assert old["next_action"] == "prepare"
-    if change == "after_attempt":
+    if deferred:
+        session.commit()
+        runtime = MaterialLifecycleRuntime(session.get_bind(), "belgrade", None, start,
+                                           fallback_enabled=True, cooldown_remaining=lambda _: 600)
+        if change == "foreign":
+            assert not runtime.offer_waiting_media(key, primary_failed=True)
+            return
+        assert runtime.offer_waiting_media(
+            key, primary_failed=deferred == "primary_5xx_pause",
+            comparison_failed=deferred == "comparison_unavailable",
+        )
+        old = lifecycle_state(session, key, now=start)
+        assert old["reason"] == deferred
+    if change == "reserve":
+        assert adopt_fallback_request(session, key, now=now)
+        assert before_attempt(session, key, now=now, channel="fallback")
+        release_fallback_attempt(session, key, now=now, cycle_budget=True)
+        assert lifecycle_state(session, key, now=now)["fallback_attempts"] == 0
+    elif change == "after_attempt":
         assert before_attempt(session, key, now=now)
         after_error(session, key, "ProviderTimeout", now=now)
     elif change == "stale_hash":
@@ -852,10 +885,15 @@ def test_collected_media_text_can_change_before_first_attempt(session, change):
     if change not in ("title", "body"):
         assert state["state"] == "blocked" and not state.get("evidence_refreshes")
         return
-    assert state["state"] == "waiting" and state["next_action"] == "prepare"
+    assert state["state"] == "waiting" and state["next_action"] == old["next_action"]
+    assert state["reason"] == old["reason"]
+    assert state["next_attempt_at"] == old["next_attempt_at"]
     assert state["attempts"] == state["fallback_attempts"] == 0
     assert state["evidence_refreshes"][0]["previous_sha256"] == old["fingerprints"][str(key)]
     assert state["fingerprints"][str(key)] != old["fingerprints"][str(key)]
+    if deferred == "primary_quota_cooldown":
+        assert not before_attempt(session, key, now=checked)
+        checked = datetime.fromisoformat(old["next_attempt_at"])
     assert before_attempt(session, key, now=checked)
     assert lifecycle_state(session, key, now=checked)["attempts"] == 1
 

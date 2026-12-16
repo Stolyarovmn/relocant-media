@@ -513,8 +513,7 @@ def test_owner_cooldown_does_not_spend_a_review_attempt(engine):
         assert session.scalar(select(func.count()).select_from(Submission)) == 0
 
 
-@pytest.mark.parametrize("delay", [0, 60])
-def test_owner_preparation_checks_remaining_delay_between_drafts(engine, delay):
+def _two_owner_drafts(engine):
     first = _manual_draft(engine, "policy_requires_human_review")
     with Session(engine) as session:
         row = session.get(RawItem, first)
@@ -534,6 +533,12 @@ def test_owner_preparation_checks_remaining_delay_between_drafts(engine, delay):
             assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
         session.commit()
     assert pending_owner_decision_holds(engine, now=NOW) == [first, second]
+    return first, second
+
+
+@pytest.mark.parametrize("delay", [0, 60])
+def test_owner_preparation_checks_remaining_delay_between_drafts(engine, delay):
+    first, second = _two_owner_drafts(engine)
 
     class Limited(ReviewProvider):
         remaining = 0
@@ -573,6 +578,37 @@ class InterruptedReview(ReviewProvider):
         if self.reject:
             data["verdict"] = "reject"
         return json.dumps(data)
+
+
+@pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])
+@pytest.mark.parametrize("pause", [False, True])
+def test_owner_review_preserves_next_draft_only_on_explicit_5xx_delay(engine, task, pause):
+    from relocant_media.services.owner_review_prepare import summarize_preparation_audit
+
+    first, second = _two_owner_drafts(engine)
+    error = GeminiWorkerError("PRIVATE RESPONSE")
+    error.phase = "http_error_5xx"
+    error.server_delay = pause
+    error.transient_http = not pause
+    interrupted = InterruptedReview(task, error)
+    audit = []
+    result = prepare_owner_decision_holds(
+        engine, interrupted, _live, now=NOW, cooldown_remaining=lambda: 0, audit=audit.append,
+    )
+    assert result == {"prepared": 0, "blocked": 1 if pause else 2}
+    with Session(engine) as session:
+        assert lifecycle_state(session, first, now=NOW)["owner_prepare_attempts"] == 1
+        other = lifecycle_state(session, second, now=NOW)
+        assert other.get("owner_prepare_attempts", 0) == (0 if pause else 1)
+        assert ("owner_prepare_after" in other) is not pause
+    assert pending_owner_decision_holds(engine, now=NOW) == ([second] if pause else [])
+    details = summarize_preparation_audit(audit)
+    assert details[0]["error_detail"] == (
+        "http_error_5xx.server_delay" if pause else "http_error_5xx.transient"
+    )
+    assert "PRIVATE" not in str(details)
+    if pause:
+        assert interrupted.calls.count(task) == 1 and len(details) == 1
 
 
 @pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])

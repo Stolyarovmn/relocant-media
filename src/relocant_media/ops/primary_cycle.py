@@ -30,12 +30,12 @@ from relocant_media.ops.material_errors import (
     lifecycle_at_error,
     material_failure,
 )
-from relocant_media.ops.queue_cadence import ranked_deferred_media
+from relocant_media.ops.queue_cadence import verified_deferred_media
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
 from relocant_media.services.gpt_fallback import renew_quota_media
-from relocant_media.services.material_lifecycle import _read_record
+from relocant_media.services.material_lifecycle import AUDIT_ATTEMPTS, _read_record
 from relocant_media.storage.models import EditorialRun, RawItem, Source, SourceRevision
 from relocant_media.storage.primary_lock import primary_lock
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
@@ -60,6 +60,29 @@ def _can_defer_rejection_audit(session: Session, raw_id: int, now: datetime) -> 
         return aware_datetime(data.get("deadline_at", "")) > now + timedelta(hours=2)
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _exhausted_audit_fallback(raw_id: int, result: dict[str, Any]) -> bool:
+    """Сбой последней перепроверки передан резерву в этом же переходе."""
+    data = result.get("lifecycle")
+    if (result.get("status") != "waiting_fallback"
+            or result.get("reason") != "rejection_audit_budget_exhausted"
+            or not isinstance(data, dict) or type(data.get("raw_item_id")) is not int
+            or data["raw_item_id"] != raw_id or data.get("state") != result["status"]
+            or data.get("reason") != result["reason"] or data.get("next_action") != "fallback"
+            or data.get("last_error_type") != "GeminiWorkerError"
+            or data.get("unconfirmed_rejection_fallback") is not True
+            or data.get("rejection_justified") is not None
+            or type(data.get("audit_attempts")) is not int
+            or data["audit_attempts"] != AUDIT_ATTEMPTS
+            or type(data.get("fallback_attempts")) is not int or data["fallback_attempts"] != 0):
+        return False
+    history = data.get("rejection_review_history")
+    return bool(isinstance(history, list) and history and isinstance(data.get("updated_at"), str)
+                and history[-1] == {
+                    "decision": "audit_error", "error_type": "GeminiWorkerError",
+                    "reviewed_at": data["updated_at"], "audit_attempt": AUDIT_ATTEMPTS,
+                })
 
 
 def _scheduled_audit_retry(raw_id: int, result: dict[str, Any]) -> bool:
@@ -115,6 +138,13 @@ def _media_extension(
     if not isinstance(deferred, list) or not all(type(i) is int for i in deferred):
         return []
     available = set(deferred) - occupied
+    # При 5xx сравнения остаётся проверенный исходный список. До двух мест
+    # заполняем по сроку только после сверки всего состава и занятой восьмёрки.
+    fill_older = bool(older_media) and (
+        audit.get("status") == "ranked" or (
+            _error_tail_order(audit, pool) and len(occupied) == MIXED_PASS
+            and bool(audit["selected_ids"]) and set(audit["selected_ids"]) <= occupied
+            and not audit.get("media_extension_ids")))
     # Сбор и сравнение уже закончились. Закладываем длительность разбора
     # до отсечки и полный запас на старт GPT к концу прохода.
     review_end = review_at + review_budget
@@ -128,7 +158,7 @@ def _media_extension(
          and (deadline := deadlines.get(row["raw_item_id"])) is not None
          and deadline >= earliest and (
              deadline <= next_reserve or early_count >= SMALL_PASS
-             or (older_media and audit.get("status") == "ranked"))),
+             or fill_older)),
         key=lambda row: (deadlines[row["raw_item_id"]], row["raw_item_id"]),
     )
     # Хотя бы одну тему начинаем до последних 30 минут, даже когда текущая
@@ -139,8 +169,8 @@ def _media_extension(
         viable.remove(early)
         viable.insert(0, early)
     slots = MAX_PRIMARY_ITEMS - MIXED_PASS
-    if older_media and audit.get("status") == "ranked" and len(viable) < slots:
-        # Только уже сравнённые дополнительные темы. Приоритеты первых восьми
+    if older_media and fill_older and len(viable) < slots:
+        # Только темы из исходной группы сравнения. Приоритеты первых восьми
         # и обеих групп со сроком до 90 минут остаются без изменений.
         spare = {row["raw_item_id"]: row for row in pool if row["raw_item_id"] in available
                  and _public_media(row)
@@ -888,8 +918,9 @@ def run_cycle(
                     continue
                 # Ошибку проверки отказа жизненный цикл может сам передать GPT.
                 # Это отдельный маршрут, не исключение в processing_errors.
-                if (result.get("status") == "waiting_fallback"
-                        and result.get("reason") == "rejection_audit_model_unavailable"):
+                if ((result.get("status") == "waiting_fallback"
+                     and result.get("reason") == "rejection_audit_model_unavailable")
+                        or _exhausted_audit_fallback(raw_id, result)):
                     heartbeat.setdefault("deferred_audit_ids", []).append(raw_id)
                 elif _scheduled_audit_retry(raw_id, result):
                     heartbeat.setdefault("scheduled_audit_retry_ids", []).append(raw_id)
@@ -1014,13 +1045,17 @@ def run_cycle(
             fallback_ids = ordered[:limit + len(extra_ids)]
             # Проверочное сравнение остаётся коротким. Из прошлого полного сбора
             # запоминаем только ещё доступные темы, не захватывая их для GPT.
+            paused = heartbeat.get("queue_recovery_paused") is True
             if (queue_check and recovery_pool and offer_error_media and deadlines
-                    and previous and ranked_deferred_media(previous)
-                    and 2 <= len(processing_errors) <= SMALL_PASS
-                    and all(e.get("scope") == "gemini_5xx" for e in processing_errors)
+                    and previous and verified_deferred_media(previous, paused=paused)
                     and not quota_deferred and "extension_stop" not in heartbeat
-                    and heartbeat["batch_preselection"].get("status") == "ranked"):
+                    and ((paused
+                          and heartbeat.get("comparison_fallback_count") == MAX_PRIMARY_ITEMS)
+                         or (2 <= len(processing_errors) <= SMALL_PASS
+                             and all(e.get("scope") == "gemini_5xx" for e in processing_errors)
+                             and heartbeat["batch_preselection"].get("status") == "ranked"))):
                 excluded = set(heartbeat["batch_preselection"]["full_review_ids"])
+                excluded.update(heartbeat.get("lifecycle_fallback_ids", []))
                 spares = _outage_media(
                     recovery_pool, previous["batch_preselection"], deadlines,
                     excluded.union(processed, fallback_ids, gpt_deferred, isolated),

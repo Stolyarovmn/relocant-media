@@ -1232,7 +1232,8 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         # Новую пробу не назначаем. Если восстановление доказано, допустим
         # один обычный смешанный разбор в оставшееся время прежнего окна.
         if previous.get("kind") == "recheck":
-            if report.get("queue_recovery_paused"):
+            spares = queue_cadence.verified_recheck_spares(report, calls) if quota is None else None
+            if report.get("queue_recovery_paused") and not spares:
                 return False, "gemini_recheck_paused"
             start = ready.get("last_editorial_at")
             finished = ready.get("finished_at")
@@ -1240,7 +1241,7 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
                     or not isinstance(start, str) or previous.get("full") != start
                     or not isinstance(finished, str)):
                 return False, "queue_pass_complete"
-            if spares := queue_cadence.verified_recheck_spares(report, calls):
+            if spares:
                 if not queue_cadence.has_time_for_extra(start, finished):
                     return False, "queue_window_closed"
                 ready["queue_series"] = {"kind": "reserve_after_recheck", "full": start,
@@ -1269,6 +1270,11 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
             available = queue_cadence.available_events(report) or 0
             first_only = type(urgent) is int and 5 <= urgent <= available
             kind = "urgent_after_recheck" if first_only else "after_recheck"
+            # После обязательного приёма и двух таймеров окно обычного
+            # смешанного прохода может закрыться, как в №23196.
+            if (type(urgent) is int and 0 <= urgent < 5
+                    and available >= 2 * queue_cadence.LARGE_QUEUE):
+                kind = "large_after_recheck"
             ready["queue_series"] = {"kind": kind, "full": start, "done": 1, "last": finished}
             return True, "urgent_after_recovery" if first_only else "queue_after_recovery"
         if previous.get("kind") != "backlog":

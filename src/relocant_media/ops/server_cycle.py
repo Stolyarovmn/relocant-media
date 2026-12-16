@@ -127,10 +127,10 @@ from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.ops.primary_cycle import run_cycle
 from relocant_media.ops.queue_cadence import (
     outage_media_target,
-    ranked_deferred_media,
     ranked_quota_target,
     recheck_spares,
     valid_reserve_target,
+    verified_deferred_media,
 )
 from relocant_media.ops.sqlite_backup_cli import create_snapshot
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, primary_limit
@@ -1842,7 +1842,8 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
             if (not group or group != target or offer_outage is None or prior is None
                     or prior.status != "partial" or prior.id != details.get("recheck_source_id")
                     or prior.details.get("run_id") != prior.id or group[0] != origin
-                    or not set(group[1:]) <= ranked_deferred_media(prior.details)):
+                    or not set(group[1:]) <= verified_deferred_media(
+                        prior.details, paused=details.get("queue_recovery_paused") is True)):
                 raise ValueError("Изменились отложенные темы после проверочного прохода")
             outage = group
         if "outage_media_ids" in details and (
