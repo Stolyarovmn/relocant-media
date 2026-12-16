@@ -796,6 +796,7 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
     failed = {e["raw_item_id"] for e in errors}
     group = failed.union(pending)
     stopped = group.difference(tasks)
+    late: set[int] = set()
     if released is not None:
         if (released not in failed or tasks.get(released, [])[:1] != ["rank"]
                 or not any(e["raw_item_id"] == released
@@ -811,13 +812,18 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
         batch = report.get("batch_preselection")
         full = batch.get("full_review_ids") if isinstance(batch, dict) else None
         processed = report.get("processed_raw_item_ids")
+        # Перепроверка с истекающим сроком отсеивается до формирования
+        # пакетов. В not_started_count входят только места из самих пакетов.
+        if (isinstance(processed, list) and len(processed) == 1 and type(processed[0]) is int
+                and processed[0] in stopped and report.get("deferred_audit_ids") == processed):
+            late.add(processed[0])
         if (len(failed) != 5 or report.get("extension_stop") != "errors"
                 or ranking_result(report) not in ("ranked", "http_error_5xx")
                 or not isinstance(tail, list) or not all(type(i) is int and i > 0 for i in tail)
                 or len(tail) != len(set(tail))
                 or type(report.get("error_media_tail_count")) is not int
                 or len(tail) != report["error_media_tail_count"]
-                or not stopped <= set(tail) <= set(pending)
+                or not stopped - late <= set(tail) <= set(pending)
                 or not isinstance(processed, list) or not isinstance(full, list)
                 or not all(type(i) is int and i > 0 for i in processed + full)
                 or not len(set(full)) == len(full) <= MAX_PRIMARY_ITEMS
@@ -825,8 +831,17 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
                 or set(full[:len(processed) + 5]) != failed.union(processed)
                 or not set(tail) <= set(full[len(processed) + 5:])):
             return set()
-    if (not tasks.keys() <= group or len(stopped) != left
-            or hosted.get("omitted") != {str(i): "reserve_stopped" for i in stopped}
+        if late:
+            offered = len(group - late)
+            if (report.get("quota_fallback_ids") or report.get("scheduled_audit_retry_ids")
+                    or ranking_result(report) != "ranked" or set(full) != group
+                    or set(tail) != group - failed - late
+                    or sizes != [min(5, offered - i) for i in range(0, offered, 5)]
+                    or not all(_assigned_decision(row, tasks) for row in hosted["materials"])):
+                return set()
+    expected = {str(i): "deadline" if i in late else "reserve_stopped" for i in stopped}
+    if (not tasks.keys() <= group or len(stopped - late) != left
+            or hosted.get("omitted") != expected
             or not all(row["raw_item_id"] == released or _assigned_decision(row, tasks)
                        or _claim_blocked(row, tasks) or _evidence_held(row, tasks)
                        or _translation_held(row, tasks)

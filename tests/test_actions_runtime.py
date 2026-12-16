@@ -1934,6 +1934,63 @@ def test_only_audit_too_late_for_reserve_does_not_stop_other_topics(tmp_path):
         assert not gate({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls, None)
 
 
+def test_late_audit_and_one_unstarted_tail_after_five_failures(tmp_path):
+    # №23264. Одна перепроверка не прошла по времени до формирования пакетов.
+    # Из девяти остальных тем восемь получили решения, одна не была захвачена.
+    report = _busy_report(79)
+    errors = [{"raw_item_id": i, "error_type": "GeminiWorkerError", "scope": "gemini_5xx",
+               "error_phase": "http_error_5xx"} for i in range(1, 6)]
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "task": task, "status": "failed",
+                  "error_phase": "http_error_5xx"}
+                 for task in ("rank", "audit_rejection", "rank", "rank", "rank", "rank"))
+    rows = []
+    draft = ["rank", "claims", "verify", "draft"]
+    for i, tasks in ((5, draft), (1, ["rank"]), (2, ["rank"]), (3, ["rank", "rank"]),
+                     (4, draft), (7, ["rank", "rank"]), (8, draft),
+                     (9, ["rank", "claims", *draft[1:]])):
+        skipped, waiting = i in (1, 2), i in (5, 8, 9)
+        reason = "selection_ungrounded_evidence" if i in (3, 7) else "policy_requires_human_review"
+        rows.append({"raw_item_id": i, "call_offset": len(calls) - 7, "call_count": len(tasks),
+                     "status": "skipped" if skipped else "human_review",
+                     "reason": "ranking_rejected" if skipped else reason,
+                     "lifecycle_state": "waiting" if waiting else "blocked",
+                     "lifecycle_reason": ("waiting_for_owner_review_preparation" if waiting
+                                          else "separate_publication_approval_required")})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+    hosted = {"status": "budget_or_provider_unavailable", "model_calls": 23, "materials": rows,
+              "packet_sizes": [5, 4], "omitted": {"6": "deadline", "10": "reserve_stopped"},
+              "stop_reason": "call_budget", "not_started_count": 1}
+    report.update(processing_errors=errors, first_attempts={"started": 4},
+                  processed_raw_item_ids=[6], deferred_audit_ids=[6], extension_stop="errors",
+                  lifecycle_fallback_ids=[6, 1, 7, 8, 9, 10], hosted_gpt_fallback=hosted,
+                  error_media_tail_ids=[7, 8, 9, 10], error_media_tail_count=4,
+                  batch_preselection={"status": "ranked", "submitted_count": 28,
+                                      "full_review_ids": [1, 6, 2, 3, 4, 5, 9, 10, 7, 8]})
+    before = json.dumps(report)
+    (tmp_path / "server-report.json").write_text(before)
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert ready["queue_series"]["kind"] == "recheck" and "target" not in ready["queue_series"]
+    gate = runtime.queue_cadence.can_recheck
+    assert gate(report, calls, None) and json.dumps(report) == before
+    assert not gate(report, calls, {"reports": []})
+    assert not gate(report, calls[:-1], None)
+    for change in ({"deferred_audit_ids": [1]}, {"processed_raw_item_ids": [5]},
+                   {"error_media_tail_ids": [6, 7, 8, 9]}, {"quota_fallback_ids": [9]},
+                   {"lifecycle_fallback_ids": [1, 7, 8, 9, 10]}, {"scheduled_audit_retry_ids": [6]},
+                   {"error_media_tail_count": 3}, {"extension_stop": "time"}):
+        assert not gate({**report, **change}, calls, None)
+    for change in ({"stop_reason": "time_budget"}, {"packet_sizes": [5, 5]},
+                   {"packet_sizes": [4, 5]}, {"not_started_count": 2},
+                   {"omitted": {"6": "not_pending", "10": "reserve_stopped"}},
+                   {"omitted": {"6": "reserve_stopped", "10": "deadline"}},
+                   {"omitted": {"6": "deadline", "11": "reserve_stopped"}},
+                   {"omitted": {"6": "deadline"}}, {"materials": rows[:-1]}):
+        assert not gate({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls, None)
+
+
 def test_audit_held_without_selection_brief_keeps_other_first_attempts(tmp_path):
     # №22901. Два первичных отказа провайдера и один сбой проверки отказа.
     report = _busy_report(152)
