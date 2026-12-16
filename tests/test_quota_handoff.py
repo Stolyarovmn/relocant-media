@@ -343,6 +343,38 @@ def test_large_queue_fills_only_free_slots_with_older_media():
     assert not primary_cycle._media_extension(pool, audit, deadlines, **args)
 
 
+def test_open_media_fill_last_slots_after_failed_comparison():
+    # №23158. Восемь позиций уже заняты, включая два повтора и одну
+    # защищённую тему. Сравнение остальных 29 завершилось ошибкой 5xx.
+    source = {"ownership": "media", "type": "news_media",
+              "auto_publish": True, "high_risk": False}
+    pool = [{"raw_item_id": i, "source": source} for i in range(1, 30)]
+    deadlines = {i: NOW + timedelta(minutes=220 - i) for i in range(1, 30)}
+    pool[-1]["source"] = {**source, "high_risk": True}
+    pool[-2]["source"] = {**source, "auto_publish": False}
+    pool[-3]["source"] = {**source, "ownership": "official"}
+    args = dict(occupied={101, 102, 103, 1, 2, 3, 4, 5}, review_at=NOW,
+                review_budget=timedelta(minutes=5), early_count=0,
+                older_media=primary_cycle._older_media(pool, deadlines, NOW))
+    audit = {"status": "fallback", "error_stage": "provider", "error_type": "GeminiWorkerError",
+             "error_phase": "http_error_5xx", "submitted_count": 29,
+             "selected_ids": [1, 2, 3, 4, 5], "deferred_ids": list(range(6, 30))}
+    extra = primary_cycle._media_extension(pool, audit, deadlines, **args)
+    assert [r["raw_item_id"] for r in extra] == [26, 25]
+    for change in ({"occupied": {101, 102, 103, 1, 2, 3, 4, 6}},
+                   {"occupied": {101, 102, 1, 2, 3, 4, 5}}, {"older_media": []}):
+        assert not primary_cycle._media_extension(pool, audit, deadlines, **{**args, **change})
+    for change in ({"error_phase": "http_error_429"}, {"error_phase": "quota_cooldown"},
+                   {"error_type": "ValueError"}, {"retry_reason": "http_error_5xx"},
+                   {"submitted_count": 28}, {"selected_ids": [1, 2, 3, 4, 6]},
+                   {"deferred_ids": [31, *range(7, 30)]}, {"error_stage": "validation"}):
+        assert not primary_cycle._media_extension(pool, {**audit, **change}, deadlines, **args)
+    deadlines[8] = NOW + timedelta(minutes=25)
+    pool[7]["urgent_media"] = True
+    extra = primary_cycle._media_extension(pool, audit, deadlines, **args)
+    assert [r["raw_item_id"] for r in extra] == [8, 26]
+
+
 def test_quota_tail_order_and_budget():
     order = []
     media = {"type": "news_media", "ownership": "media"}
