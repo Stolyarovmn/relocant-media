@@ -18,6 +18,7 @@ from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.models import EditorialOutcome, EvidenceDocument, PublicationStatus
 from relocant_media.ai.package import EditorialPackage, canonical_json, evaluate_package
 from relocant_media.ai.provider import StructuredAIProvider
+from relocant_media.ai.quota_diagnostics import safe_quota
 from relocant_media.ai.review_repair import review_with_repairs
 from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.dedup import event_key
@@ -42,7 +43,10 @@ from relocant_media.services.editorial_products import (
     present_draft,
     verify_stored_presentation,
 )
-from relocant_media.services.material_lifecycle import owner_preparation_due
+from relocant_media.services.material_lifecycle import (
+    defer_interrupted_owner_review,
+    owner_preparation_due,
+)
 from relocant_media.services.native_map import bind_native_map_draft
 from relocant_media.storage.locks import lock_editorial_city
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
@@ -354,6 +358,46 @@ def _live_fetcher(
     return live
 
 
+class _OwnerReviewAttempt:
+    """Учитываем только сбой запроса первичной пары, до правок и повторов ответа."""
+
+    def __init__(self, provider: StructuredAIProvider,
+                 audit: Callable[[dict[str, Any]], None] | None) -> None:
+        self.provider = provider
+        self.audit = audit
+        self.tasks: list[str] = []
+        self.facts_approved = False
+        self.interruption: GeminiWorkerError | None = None
+
+    def record(self, entry: dict[str, Any]) -> None:
+        self.facts_approved = (
+            entry.get("role") == "facts" and entry.get("verdict") == "approve"
+            and entry.get("flags") == [] and entry.get("computed_score", 0) >= 75
+        )
+        if self.audit is not None:
+            self.audit(entry)
+
+    def generate_json(self, *, task: str, **kwargs: Any) -> str:
+        self.tasks.append(task)
+        try:
+            return self.provider.generate_json(task=task, **kwargs)
+        except GeminiWorkerError as error:
+            if (self.tasks == ["independent_facts"] or self.facts_approved
+                    and self.tasks == ["independent_facts", "independent_utility"]):
+                self.interruption = error
+            raise
+
+    def can_retry(self, error: Exception) -> bool:
+        if not isinstance(error, GeminiWorkerError) or self.interruption is not error:
+            return False
+        if error.phase == "http_error_5xx":
+            return error.transient_http is True and not error.server_delay and not error.quota
+        quota = safe_quota(error.quota)
+        return (error.phase == "http_error_429" and 0 < quota.get("retry_seconds", 0) <= 600
+                and all(limit["period"] == "minute" and limit.get("limit") != 0
+                        for limit in quota.get("limits", [])))
+
+
 def prepare_owner_decision_holds(
     engine: Engine,
     provider: StructuredAIProvider,
@@ -372,19 +416,21 @@ def prepare_owner_decision_holds(
         # следующий черновик нельзя проверять или списывать его попытку.
         if cooldown_remaining is not None and cooldown_remaining() > 0:
             break
+        claimed_at = now or datetime.now(UTC)
+        attempt = _OwnerReviewAttempt(provider, audit)
         try:
             with Session(engine) as session:
                 if not owner_preparation_due(
-                    session, raw_item_id, now=now or datetime.now(UTC), claim=True,
+                    session, raw_item_id, now=claimed_at, claim=True,
                 ):
                     continue
                 session.commit()
                 package = _build_package(session, raw_item_id)
             package = review_with_repairs(
                 package,
-                provider,
+                attempt,
                 _live_fetcher(package, live_documents),
-                audit=audit,
+                audit=attempt.record,
             )
             evaluated = evaluate_package(package)
             if (
@@ -406,6 +452,12 @@ def prepare_owner_decision_holds(
             prepared += 1
         except Exception as error:
             blocked += 1
+            if isinstance(error, GeminiWorkerError) and attempt.can_retry(error):
+                with Session(engine) as session, session.begin():
+                    defer_interrupted_owner_review(
+                        session, raw_item_id, claimed_at=claimed_at,
+                        failed_at=now or datetime.now(UTC), phase=error.phase,
+                    )
             if audit is not None:
                 audit(
                     {

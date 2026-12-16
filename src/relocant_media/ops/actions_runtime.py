@@ -1240,6 +1240,14 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
                     or not isinstance(start, str) or previous.get("full") != start
                     or not isinstance(finished, str)):
                 return False, "queue_pass_complete"
+            if spares := queue_cadence.verified_recheck_spares(report, calls):
+                if not queue_cadence.has_time_for_extra(start, finished):
+                    return False, "queue_window_closed"
+                ready["queue_series"] = {"kind": "reserve_after_recheck", "full": start,
+                                         "done": 1, "last": finished, "target": spares}
+                if diagnostics is not None:
+                    diagnostics["reserve_pending_count"] = len(spares) - 1
+                return True, "reserve_after_recheck"
             # Сверяем только один повтор. Исходный журнал сохраняет обе строки.
             comparison = recovered_comparison(report, calls)
             if "recovered_rank_at" in report and recovered is None:
@@ -1456,7 +1464,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             if "queue_series" in state:
                 series = state["queue_series"]
                 queue_check = series["kind"] == "recheck"
-                if series["kind"] == "reserve":
+                if series["kind"] in ("reserve", "reserve_after_recheck"):
                     reserve_target = series["target"]
                 else:
                     queue_first = (series["done"] in (0, 2)

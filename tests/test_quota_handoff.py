@@ -184,6 +184,136 @@ def test_reserve_requires_complete_first_packet_and_exact_unstarted_tail():
     assert not check(report, rows, [8, 9, 10], 21)
 
 
+def test_five_interrupted_ranks_leave_a_single_reserve_for_other_media(
+        database, tmp_path, monkeypatch):
+    """№23112. Обычный сбор сравнил больше тем, чем проверочный проход."""
+    from relocant_media.ops.actions_runtime import _schedule_queue, queue_pass_due
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    full = NOW - timedelta(minutes=15)
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for key in range(2, 26):
+            at = full - timedelta(minutes=40-key)
+            session.add(RawItem(id=key, source_id=media.id, external_id=f"item-{key}",
+                title=f"Vest broj {key}", url=f"https://nova.rs/test/{key}/",
+                body=f"Detalji sektora {key}", published_at=at, published_at_precision="instant",
+                ingested_at=at))
+            session.flush()
+            lifecycle_state(session, key, now=at)
+        first = primary_cycle.begin_window(session, city="belgrade", now=full)
+        first.status = "partial"
+        first.details = {**first.details, "run_id": first.id, "status": "PRIMARY_PARTIAL",
+            "batch_preselection": {"status": "ranked", "submitted_count": 24,
+                "selected_ids": [101, 102], "full_review_ids": [100, 101, 102],
+                "deferred_ids": list(range(2, 24))}}
+        session.commit()
+        origin = first.id
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW,
+        fallback_enabled=True, cooldown_remaining=lambda task: 0)
+    attempts = []
+    failed = []
+
+    def prepare(key):
+        attempts.append(key)
+        if 2 <= len(attempts) <= 6:
+            return {"status": "skipped"}
+        failed.append(key)
+        error = worker.GeminiWorkerError()
+        error.call_started_at = NOW.isoformat()
+        error.phase = "http_error_5xx"
+        raise error
+
+    def choose(pool, n):
+        ids = [row["raw_item_id"] for row in pool]
+        assert len(ids) == 10
+        return pool[:n], {"status": "ranked", "submitted_count": len(ids),
+                          "selected_ids": ids[:n], "deferred_ids": ids[n:]}
+
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "recheck", now=NOW,
+        ingest=lambda: {"failures": 0, "queue_only": True, "queue_first": True,
+                        "queue_check": True},
+        process=lambda key: runtime.process(key, prepare), limit=8, continue_on_error=True,
+        close_window=False, refresh_until=True, extend_media=True, preselect=choose,
+        freshness_timezone="Europe/Belgrade", lifecycle_due=lambda: ([], {1}),
+        first_attempt_deadlines=lambda: {i: NOW + timedelta(minutes=300+i) for i in range(2, 26)},
+        offer_error_media=lambda key: pytest.fail("Рано предлагать материал"),
+    )
+    assert report["status"] == "PRIMARY_PARTIAL", report
+    assert len(attempts) == 10 and len(failed) == 5
+    assert report["first_attempts"]["started"] == 10
+    assert report["recheck_source_id"] == origin
+    group = sorted(set(range(2, 24)).difference(attempts))[:10]
+    assert report["recheck_spare_ids"] == group
+    gemini = {"provider": "gemini", "task": "rank", "status": "completed"}
+    calls = [{**gemini, "task": "batch_preselect"}, gemini, gemini]
+    calls.extend({**gemini, "status": "failed", "error_phase": "http_error_5xx"}
+                 if i in failed else gemini for i in attempts)
+    calls.extend({**gemini, "provider": "openai"} for _ in range(6))
+    rows = [{"raw_item_id": key, "call_offset": i, "call_count": 2 if i == 4 else 1,
+             "status": "skipped", "reason": "ranking_rejected", "lifecycle_state": "blocked",
+             "lifecycle_reason": "fallback_editorial_rejection"} for i, key in enumerate(failed)]
+    hosted = {"materials": rows, "model_calls": 6, "status": "processed", "packet_sizes": [5]}
+    report["hosted_gpt_fallback"] = hosted
+
+    def schedule(data, trace, *, minutes=15, quota=None):
+        state = {"last_editorial_at": full.isoformat(),
+                 "finished_at": (full + timedelta(minutes=minutes)).isoformat(),
+                 "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+        (tmp_path / "server-report.json").write_text(json.dumps(data))
+        result = _schedule_queue(state, tmp_path, queue_only=True, calls=trace, quota=quota)
+        return result, state
+
+    for change in ({"recheck_spare_ids": [attempts[0]]}, {"recheck_spare_ids": [1, 1]},
+                   {"queue_first": False}, {"remaining_eligible_count": 9},
+                   {"extension_stop": "time"},
+                   {"processing_errors": report["processing_errors"][:-1]},
+                   {"hosted_gpt_fallback": {**hosted, "omitted": {"10": "reserve_stopped"}}},
+                   {"hosted_gpt_fallback": {**hosted, "materials": rows[:-1]}}):
+        assert not schedule({**report, **change}, calls)[0][0]
+    assert not schedule(report, calls, quota={"reports": []})[0][0]
+    assert not schedule(report, calls, minutes=18)[0][0]
+    assert not schedule(report, calls[:-1])[0][0]
+    assert not schedule(report, [*calls[:-1], {**calls[-1], "status": "failed"}])[0][0]
+    assert not schedule(report, [*calls[:-1], {**calls[-1], "task": "draft"}])[0][0]
+    held = {**rows[-1], "status": "human_review", "reason": "policy_requires_human_review",
+            "lifecycle_state": "waiting", "call_count": 4,
+            "lifecycle_reason": "waiting_for_owner_review_preparation"}
+    mixed = {**hosted, "materials": [*rows[:-1], held], "model_calls": 8}
+    trace = [*calls[:-1], *({**calls[-1], "task": t} for t in ("claims", "verify", "draft"))]
+    assert schedule({**report, "hosted_gpt_fallback": mixed}, trace)[0][0]
+    assert not schedule({**report, "hosted_gpt_fallback": mixed},
+                        [*trace[:-2], {**trace[-2], "task": "claims"}, trace[-1]])[0][0]
+    result, state = schedule(report, calls)
+    assert result == (True, "reserve_after_recheck")
+    target = state["queue_series"]["target"]
+    assert target == [report["run_id"], *group]
+    state.update(queue_pass_pending=True, last_intake_ok_at=NOW.isoformat())
+    assert not queue_pass_due(state, full + timedelta(minutes=21))
+    state["last_intake_ok_at"] = (NOW + timedelta(minutes=2)).isoformat()
+    assert not queue_pass_due(state, NOW + timedelta(minutes=3))
+    assert queue_pass_due(state, full + timedelta(minutes=24))
+    assert not queue_pass_due(state, full + timedelta(minutes=25))
+    assert not _schedule_queue(state, tmp_path, queue_only=True, calls=calls, quota=None)[0]
+    claimed = []
+    with pytest.raises(ValueError):
+        server_cycle._reserve_window(database, tmp_path, target[0],
+            target=[target[0], 24], offer_outage=claimed.append)
+    assert claimed == []
+    result = server_cycle._reserve_window(
+        database, tmp_path / "reserve", target[0], target=target,
+        offer_outage=lambda key: runtime.offer_waiting_media(key, primary_failed=True))
+    assert result["reserve_from_outage"] and result["lifecycle_fallback_ids"] == group
+    assert result["processed_raw_item_ids"] == []
+
+
 def test_large_queue_fills_only_free_slots_with_older_media():
     source = {"ownership": "media", "type": "news_media",
               "auto_publish": True, "high_risk": False}

@@ -1768,6 +1768,66 @@ def test_one_mixed_pass_after_productive_recheck(tmp_path, isolated):
         assert not schedule(state(), report, calls)[0]
 
 
+def test_scheduled_audit_does_not_prevent_recheck_of_other_news(tmp_path):
+    # №23051. Отказ по третьей статье остался на повторе, две другие ошибки закрыл GPT.
+    from relocant_media.ops.primary_cycle import _scheduled_audit_retry
+
+    ledger = {"raw_item_id": 3, "state": "waiting", "next_action": "audit_rejection",
+              "reason": "rejection_audit_error", "audit_attempts": 1, "retry_authorized": False,
+              "last_error_type": "GeminiWorkerError", "updated_at": "2026-12-16T08:04:47Z",
+              "next_attempt_at": "2026-12-16T08:09:47Z", "deadline_at": "2026-12-16T12:46:54Z"}
+    outcome = {"status": "waiting", "reason": "rejection_audit_error", "lifecycle": ledger}
+    assert _scheduled_audit_retry(3, outcome)
+    for field, value in (("raw_item_id", 9), ("state", "blocked"), ("next_action", "prepare"),
+                         ("audit_attempts", 2), ("audit_attempts", True),
+                         ("retry_authorized", True),
+                         ("last_error_type", "ValueError"), ("next_attempt_at", None),
+                         ("next_attempt_at", ledger["deadline_at"]), ("deadline_at", "invalid")):
+        assert not _scheduled_audit_retry(3, {**outcome, "lifecycle": {**ledger, field: value}})
+    calls = []
+    for task in ("batch_preselect", "-audit_rejection", "rank", "rank", "-rank", "rank",
+                 "rank", "claims", "-verify", "rank", "rank", "rank", "rank"):
+        calls.append({"provider": "gemini", "status": "completed", "task": task.lstrip("-")})
+        if task.startswith("-"):
+            calls[-1].update(status="failed", error_phase="http_error_5xx")
+    calls.extend({"provider": "openai", "status": "completed", "task": task}
+                 for task in ("rank", "rank", "rank", "claims", "verify", "draft", "draft"))
+    rows = [{"raw_item_id": key, "call_offset": offset, "call_count": size,
+             "status": "human_review", "reason": reason, "lifecycle_state": "blocked",
+             "lifecycle_reason": "separate_publication_approval_required"}
+            for key, offset, size, reason in ((1, 0, 2, "selection_ungrounded_evidence"),
+                                               (2, 2, 5, "policy_requires_human_review"))]
+    hosted = {"status": "processed", "materials": rows, "model_calls": 7, "packet_sizes": [2]}
+    report = _busy_report(20)
+    report.update(processing_errors=[
+        {"raw_item_id": i, "scope": "gemini_5xx", "error_type": "GeminiWorkerError",
+         "error_phase": "http_error_5xx"} for i in (1, 2)],
+        first_attempts={"started": 9}, processed_raw_item_ids=list(range(3, 11)),
+        batch_preselection={"status": "ranked", "submitted_count": 28},
+        hosted_gpt_fallback=hosted)
+    assert runtime.queue_cadence.recheck_gate(report, calls, None) == "audit_mismatch"
+    report["scheduled_audit_retry_ids"] = [3]
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert ready["queue_series"]["kind"] == "recheck"
+    gate = runtime.queue_cadence.can_recheck
+    for ids in ([1], [3, 3], [3, 4], [11], [True], "3"):
+        assert not gate({**report, "scheduled_audit_retry_ids": ids}, calls, None)
+    for change in ({"lifecycle_fallback_ids": [3]}, {"deferred_audit_ids": [3]},
+                   {"first_attempts": {"started": 0}}, {"quota_deferred_count": 1},
+                   {"hosted_gpt_fallback": {**hosted, "materials": rows[:1]}}):
+        assert not gate({**report, **change}, calls, None)
+    assert not gate(report, calls, {"reports": []})
+    assert not gate(report, calls[:-1], None)
+    for index, change in ((1, {"error_phase": "http_error_429"}), (1, {"task": "rank"}),
+                          (1, {"status": "completed"}), (-1, {"status": "failed"})):
+        altered = calls.copy()
+        altered[index] = {**calls[index], **change}
+        assert not gate(report, altered, None)
+
+
 def test_audit_held_without_selection_brief_keeps_other_first_attempts(tmp_path):
     # №22901. Два первичных отказа провайдера и один сбой проверки отказа.
     report = _busy_report(152)
@@ -2508,6 +2568,24 @@ def test_separate_reserve_once_after_intake(context, tmp_path, monkeypatch, caps
         "--queue-only", "--queue-reserve", "213", "5", "6", "7", "8", "9", "10"]
     assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
     assert '"reserve_only_count": 6' in capsys.readouterr().out
+
+
+def test_reserve_after_recheck_never_runs_another_probe(context, tmp_path, monkeypatch):
+    store, _ = context
+    now = datetime.now(UTC)
+    full = (now - timedelta(minutes=23)).isoformat()
+    series = {"kind": "reserve_after_recheck", "done": 1, "full": full,
+              "last": (now - timedelta(minutes=8)).isoformat(), "target": [301, 71, 74]}
+    store.state.update(last_editorial_at=full, queue_series=series, queue_pass_pending=True,
+                       last_intake_ok_at=(now - timedelta(minutes=3)).isoformat())
+    report, calls = _reserve_stop()
+    commands = _queue_worker(monkeypatch, report, calls)
+    assert execute(context, tmp_path / "reserve", monkeypatch, mode="auto") == 0
+    cmd = commands[-1]
+    assert cmd[cmd.index("--queue-only"):] == [
+        "--queue-only", "--queue-reserve", "301", "71", "74"]
+    assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+    assert store.state["last_editorial_at"] == full
 
 
 def test_completed_quota_group_can_drain_one_older_group(tmp_path):

@@ -412,6 +412,29 @@ def _manual_draft_route(
     return True
 
 
+_OWNER_RETRY_PHASES = ("http_error_429", "http_error_5xx")
+_OWNER_PREPARE_DELAY = timedelta(minutes=30)
+
+
+def defer_interrupted_owner_review(
+    session: Session, raw_id: int, *, claimed_at: datetime, failed_at: datetime, phase: str,
+) -> None:
+    """Только для второй попытки того же черновика, без возврата списанных попыток."""
+    record = _read_record(session, raw_id)
+    if record is None or phase not in _OWNER_RETRY_PHASES or failed_at < claimed_at:
+        return
+    data = record.details
+    after = failed_at + _OWNER_PREPARE_DELAY
+    if (not _validate(data) or record.status != "waiting" or data.get("state") != "waiting"
+            or data.get("next_action") != "owner_prepare" or data.get("raw_item_id") != raw_id
+            or data.get("owner_prepare_attempts") != 2 or "owner_prepare_interrupted" in data
+            or data.get("owner_prepare_after") != (claimed_at + _OWNER_PREPARE_DELAY).isoformat()
+            or after >= _stamp(data["deadline_at"])):
+        return
+    record.details = {**data, "owner_prepare_interrupted": phase,
+                      "owner_prepare_after": after.isoformat()}
+
+
 def owner_preparation_due(
     session: Session, raw_id: int, *, now: datetime, claim: bool = False,
 ) -> bool:
@@ -423,7 +446,9 @@ def owner_preparation_due(
         return True  # Existing owner workflows outside the manual draft route.
     data = record.details
     attempts = data.get("owner_prepare_attempts", 0)
-    if type(attempts) is not int or not 0 <= attempts < 2:
+    retry = (data.get("owner_prepare_interrupted") in _OWNER_RETRY_PHASES
+             and data.get("raw_item_id") == raw_id and data.get("state") == "waiting")
+    if type(attempts) is not int or not 0 <= attempts < (3 if retry else 2):
         return False
     if attempts:
         try:
@@ -433,7 +458,7 @@ def owner_preparation_due(
             return False
     if claim:
         record.details = {**data, "owner_prepare_attempts": attempts+1,
-                          "owner_prepare_after": (now+timedelta(minutes=30)).isoformat()}
+                          "owner_prepare_after": (now + _OWNER_PREPARE_DELAY).isoformat()}
     return True
 
 
