@@ -560,6 +560,94 @@ def test_owner_preparation_checks_remaining_delay_between_drafts(engine, delay):
     assert pending_owner_decision_holds(engine, now=NOW) == ([second] if delay else [])
 
 
+class InterruptedReview(ReviewProvider):
+    def __init__(self, task, error, *, reject=False):
+        super().__init__()
+        self.task, self.error, self.reject = task, error, reject
+
+    def generate_json(self, **kwargs):
+        if kwargs["task"] == self.task:
+            self.calls.append(self.task)
+            raise self.error
+        data = json.loads(super().generate_json(**kwargs))
+        if self.reject:
+            data["verdict"] = "reject"
+        return json.dumps(data)
+
+
+@pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])
+@pytest.mark.parametrize("phase", ["http_error_429", "http_error_5xx"])
+def test_last_owner_review_interruption_allows_one_fresh_pair(engine, task, phase):
+    raw_id = _manual_draft(engine, "policy_requires_human_review", ownership="media")
+    with Session(engine) as session:
+        lifecycle_state(session, raw_id, now=NOW)
+        session.commit()
+    error = GeminiWorkerError("HTTP")
+    error.phase = phase
+    if phase == "http_error_429":
+        error.quota = {"retry_seconds": 45, "limits": [
+            {"metric": "generate_content_requests", "period": "minute", "limit": 10}]}
+    else:
+        error.transient_http = True
+    interrupted = InterruptedReview(task, error)
+    for minute in (0, 30):
+        assert prepare_owner_decision_holds(
+            engine, interrupted, _live, now=NOW + timedelta(minutes=minute),
+        ) == {"prepared": 0, "blocked": 1}
+    assert pending_owner_decision_holds(engine, now=NOW + timedelta(minutes=59)) == []
+    later = NOW + timedelta(hours=1)
+    assert pending_owner_decision_holds(engine, now=later) == [raw_id]
+    assert pending_owner_decision_holds(engine, now=NOW + timedelta(hours=7)) == []
+    restored = ReviewProvider()
+    assert prepare_owner_decision_holds(engine, restored, _live, now=later) == {
+        "prepared": 1, "blocked": 0,
+    }
+    assert restored.calls == ["independent_facts", "independent_utility"]
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=later)
+        assert state["owner_prepare_attempts"] == 3
+        assert state["attempts"] == state["fallback_attempts"] == 0
+        run = session.get(EditorialRun, raw_id)
+        assert run.outcome["status"] == "human_review" and "_package" in run.outcome
+        assert session.scalar(select(func.count()).select_from(Submission)) == 0
+
+
+@pytest.mark.parametrize("case", [
+    "third_failure", "day", "unknown", "zero", "no_delay", "delay", "server_delay",
+    "unconfirmed", "rejected_facts", "live_fetch", "first_only",
+])
+def test_owner_provider_recovery_is_bounded_and_only_for_interrupted_reviews(engine, case):
+    raw_id = _manual_draft(engine, "policy_requires_human_review", ownership="media")
+    with Session(engine) as session:
+        lifecycle_state(session, raw_id, now=NOW)
+        session.commit()
+    error = GeminiWorkerError("HTTP")
+    error.phase = "http_error_5xx"
+    error.transient_http = case != "unconfirmed"
+    error.server_delay = case == "server_delay"
+    if case in {"day", "unknown", "zero", "no_delay", "delay"}:
+        error.phase = "http_error_429"
+        error.quota = {"retry_seconds": {"no_delay": 0, "delay": 3600}.get(case, 30),
+                       "limits": [{"metric": "generate_content_requests",
+                                   "period": case if case in {"day", "unknown"} else "minute",
+                                   "limit": 0 if case == "zero" else 10}]}
+
+    def unavailable(_):
+        raise error
+
+    broken = InterruptedReview("independent_utility", error, reject=case == "rejected_facts")
+    for minute in (0, 30, 60, 90):
+        live = unavailable if case == "live_fetch" or case == "first_only" and minute else _live
+        result = prepare_owner_decision_holds(
+            engine, broken, live, now=NOW + timedelta(minutes=minute),
+        )
+        expected = minute < 60 or (minute == 60 and case == "third_failure")
+        assert result == {"prepared": 0, "blocked": int(expected)}
+    with Session(engine) as session:
+        assert "_package" not in session.get(EditorialRun, raw_id).outcome
+        assert session.scalar(select(func.count()).select_from(Submission)) == 0
+
+
 def test_manual_draft_failed_reviews_have_a_separate_bounded_budget(engine):
     raw_id = _manual_draft(engine, "policy_requires_human_review")
     with Session(engine) as session:

@@ -41,22 +41,23 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
         return False
     done = series.get("done")
     kind = series.get("kind")
-    urgent = kind == "urgent_after_recheck"
+    recovery = kind in ("urgent_after_recheck", "reserve_after_recheck")
     if (type(done) is not int or not 0 <= done < MAX_EXTRA_PASSES
             or kind not in ("backlog", "recheck", "reserve", "after_recheck",
-                            "urgent_after_recheck")
+                            "urgent_after_recheck", "reserve_after_recheck")
             or (kind in ("recheck", "reserve") and done)
-            or ((urgent or kind == "after_recheck") and done != 1)
-            or (kind == "reserve" and not valid_reserve_target(series.get("target")))):
+            or ((recovery or kind == "after_recheck") and done != 1)
+            or (kind in ("reserve", "reserve_after_recheck")
+                and not valid_reserve_target(series.get("target")))):
         return False
     try:
         last = datetime.fromisoformat(series["last"])
     except (KeyError, ValueError, TypeError):
         return False
     delay = timedelta(minutes=10) if kind == "recheck" else PASS_DELAY
-    window = URGENT_RECOVERY_WINDOW if urgent else SERIES_WINDOW
+    window = URGENT_RECOVERY_WINDOW if recovery else SERIES_WINDOW
     return (last.tzinfo is not None and full <= last < intake <= now
-            and (not urgent or timedelta(minutes=10) <= last - full < SERIES_WINDOW - PASS_DELAY)
+            and (not recovery or timedelta(minutes=10) <= last - full < SERIES_WINDOW - PASS_DELAY)
             and now - last >= delay and now - full < window)
 
 
@@ -249,6 +250,95 @@ def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
         return None
     target = [report.get("run_id"), *order[:MAX_PRIMARY_ITEMS]]
     return target if valid_reserve_target(target) else None
+
+
+def ranked_deferred_media(previous: dict[str, Any]) -> set[int]:
+    """Сверить границы предыдущего успешного сравнения при полном сборе."""
+    batch = previous.get("batch_preselection")
+    if (previous.get("status") != "PRIMARY_PARTIAL" or previous.get("queue_only")
+            or previous.get("submissions_only") or previous.get("scope_limited")
+            or type(previous.get("run_id")) is not int or previous["run_id"] <= 0
+            or not isinstance(batch, dict) or batch.get("status") != "ranked"):
+        return set()
+    selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
+    full, extra = batch.get("full_review_ids"), batch.get("media_extension_ids", [])
+    if not all(isinstance(ids, list) and all(type(i) is int and i > 0 for i in ids)
+               for ids in (selected, deferred, full, extra)):
+        return set()
+    assert isinstance(selected, list) and isinstance(deferred, list) and isinstance(full, list)
+    compared = selected + deferred + extra
+    if (not selected or not 0 < len(full) == len(set(full)) <= MAX_PRIMARY_ITEMS
+            or not set(selected + extra) <= set(full) or set(full).intersection(deferred)
+            or type(batch.get("submitted_count")) is not int
+            or not len(compared) == len(set(compared)) == batch["submitted_count"] <= 30):
+        return set()
+    return set(deferred)
+
+
+def recheck_spares(report: dict[str, Any]) -> list[int] | None:
+    """Текущая десятка завершена. Повторы, пропуски и пересечения запрещены."""
+    spare = report.get("recheck_spare_ids")
+    source, origin = report.get("recheck_source_id"), report.get("run_id")
+    errors, done = report.get("processing_errors"), report.get("processed_raw_item_ids")
+    batch, attempts = report.get("batch_preselection"), report.get("first_attempts")
+    if (type(origin) is not int or not isinstance(spare, list)
+            or not valid_reserve_target([origin, *spare])
+            or type(source) is not int or not 0 < source < origin
+            or report.get("queue_only") is not True or report.get("queue_first") is not True
+            or report.get("scope_limited") is not True or report.get("submissions_only")
+            or report.get("status") != "PRIMARY_PARTIAL" or report.get("extension_stop")
+            or any(report.get(k) for k in ("quota_deferred_count", "quota_fallback_ids",
+                "lifecycle_fallback_ids", "deferred_audit_ids", "flight_review_ids"))
+            or (available_events(report) or 0) < LARGE_QUEUE
+            or not isinstance(batch, dict) or batch.get("status") != "ranked"
+            or not isinstance(attempts, dict) or attempts.get("started") != MAX_PRIMARY_ITEMS
+            or not isinstance(errors, list) or not 2 <= len(errors) <= 5
+            or not isinstance(done, list)):
+        return None
+    failed = [e.get("raw_item_id") for e in errors if isinstance(e, dict)
+              and e.get("error_type") == "GeminiWorkerError" and e.get("scope") == "gemini_5xx"
+              and e.get("error_phase") == "http_error_5xx"]
+    full = batch.get("full_review_ids")
+    if (len(failed) != len(errors) or not isinstance(full, list)
+            or not all(type(i) is int and i > 0 for i in full + done + failed)
+            or not len(full) == len(done + failed) == len(set(full)) == MAX_PRIMARY_ITEMS
+            or set(done + failed) != set(full) or not set(full).isdisjoint(spare)):
+        return None
+    return [origin, *spare]
+
+
+def verified_recheck_spares(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
+    """После нескольких 5xx на оценке нужен полный, непрерывный журнал решений GPT."""
+    target = recheck_spares(report)
+    hosted = report.get("hosted_gpt_fallback")
+    if not target or not isinstance(hosted, dict) or not 1 < len(calls) < 200:
+        return None
+    rows = hosted.get("materials")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return None
+    tasks = _reserve_tasks(hosted, calls)
+    errors = report["processing_errors"]
+    if (not _complete_reserve(hosted, tasks)
+            or set(tasks) != {e["raw_item_id"] for e in errors}):
+        return None
+    # В №23112 одна оценка потребовала уточнения. Оба вызова уже сверены.
+    if not all(_assigned_decision(row, tasks, allow_rank_retry=True) for row in rows):
+        return None
+    primary = calls[:-hosted["model_calls"]]
+    if (not primary or not all(isinstance(c, dict) and c.get("provider") == "gemini"
+                               for c in primary) or primary[0].get("task") != "batch_preselect"
+            or primary[0].get("status") != "completed" or primary[0].get("error_phase")
+            or not MAX_PRIMARY_ITEMS <= sum(c.get("task") == "rank" for c in primary)
+            <= 2 * MAX_PRIMARY_ITEMS
+            or any(c.get("task") not in ("rank", "claims", "verify", "draft", "repair_draft",
+                                         "independent_facts", "independent_utility")
+                   for c in primary[1:])):
+        return None
+    failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
+    return target if len(failed) == len(errors) and all(
+        c.get("task") == "rank" and c.get("status") == "failed"
+        and c.get("error_phase") == "http_error_5xx" for c in failed
+    ) else None
 
 
 def outage_media_target(report: dict[str, Any]) -> list[int] | None:
@@ -547,7 +637,8 @@ def _claim_blocked(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
             and sequence[:1] == ["rank"] and "claims" in sequence and sequence[-1] == "verify")
 
 
-def _assigned_decision(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+def _assigned_decision(row: dict[str, Any], tasks: dict[int, list[str]], *,
+                       allow_rank_retry: bool = False) -> bool:
     """Решение только для проверки других тем. Ожидание владельца не снимается."""
     sequence = tasks.get(row["raw_item_id"], [])
     outcome = (row.get("status"), row.get("reason"),
@@ -555,7 +646,7 @@ def _assigned_decision(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool
     if (outcome[:3] == ("skipped", "ranking_rejected", "blocked")
             and outcome[3] in ("separate_publication_approval_required",
                                "fallback_editorial_rejection")):
-        return sequence == ["rank"]
+        return sequence == ["rank"] or (allow_rank_retry and sequence == ["rank", "rank"])
     if (outcome[0] == "human_review"
             and outcome[2:] == ("blocked", "separate_publication_approval_required")):
         return sequence[:1] == ["rank"]
@@ -687,6 +778,23 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
                     ("waiting_fallback", "primary_attempt_budget_exhausted"))):
             return set()
     return stopped
+
+
+def _scheduled_audits(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
+                      tasks: dict[int, list[str]], failures: int) -> bool:
+    """Несостоявшаяся проверка осталась на повторе отдельно от задач резерва."""
+    ids = report.get("scheduled_audit_retry_ids")
+    processed = report.get("processed_raw_item_ids")
+    if (not isinstance(ids, list) or not 1 <= len(ids) == failures <= 2
+            or not all(type(i) is int and i > 0 for i in ids) or len(set(ids)) != len(ids)
+            or not isinstance(processed, list) or not all(processed.count(i) == 1 for i in ids)
+            or not set(ids).isdisjoint(tasks) or report.get("deferred_audit_ids")
+            or report.get("lifecycle_fallback_ids") or report.get("quota_fallback_ids")
+            or ranking_result(report) != "ranked" or not made_progress(report, calls)
+            or not _complete_reserve(hosted, tasks)
+            or set(tasks) != {e["raw_item_id"] for e in report["processing_errors"]}):
+        return False
+    return _confirmed_batch(report, calls, hosted, tasks)
 
 
 def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: int,
@@ -964,9 +1072,15 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
             audit_failures += 1
         else:
             failures.append(call["error_phase"])
-    if bool(audit_failures) != bool(report.get("deferred_audit_ids")):
+    scheduled = report.get("scheduled_audit_retry_ids")
+    if scheduled:
+        if (quota is not None or not failures or any(f != "http_error_5xx" for f in failures)
+                or not _scheduled_audits(report, calls, hosted, tasks, audit_failures)):
+            return "audit_unconfirmed"
+    elif bool(audit_failures) != bool(report.get("deferred_audit_ids")):
         return "audit_mismatch"
-    if audit_failures and not _confirmed_audits(report, materials, audit_failures, tasks, stopped):
+    elif audit_failures and not _confirmed_audits(
+            report, materials, audit_failures, tasks, stopped):
         return "audit_unconfirmed"
     if not failures or failures != expected:
         return "failure_mismatch"
@@ -974,7 +1088,7 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
     if len(errors) <= 5 and all(kind == "http_error_5xx" for kind in failures):
         if quota is not None or report.get("quota_deferred_count"):
             return "quota_conflict"
-        manual_audit = audit_failures and any(
+        manual_audit = audit_failures and not scheduled and any(
             row.get("raw_item_id") in report["deferred_audit_ids"]
             and row.get("lifecycle_state") == "waiting" for row in materials)
         if ((require_trace or len(errors) > 2 or manual_audit or audit_failures > 1)

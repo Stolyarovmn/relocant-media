@@ -179,6 +179,8 @@ def test_confirmed_rejection_never_calls_delegate(engine):
 def test_first_technical_audit_failure_uses_existing_gpt_window(
     engine, monkeypatch, enabled, ownership, registered, error_type, handoff,
 ):
+    from relocant_media.ops.primary_cycle import _scheduled_audit_retry
+
     profile = _registry()["city_beograd_news"].model_copy(update={
         "id": "official", "ownership": "media" if ownership == "media" else "official",
     })
@@ -202,6 +204,7 @@ def test_first_technical_audit_failure_uses_existing_gpt_window(
     assert state["audit_attempts"] == 1 and state["fallback_attempts"] == 0
     assert [call["task"] for call in provider.calls] == ["audit_rejection"]
     assert state["rejection_review_history"][-1]["error_type"] == error_type.__name__
+    assert _scheduled_audit_retry(1, result) == (not handoff and error_type is GeminiWorkerError)
     if handoff:
         assert state["reason"] == "rejection_audit_model_unavailable"
         assert state["rejection_justified"] is None and state["unconfirmed_rejection_fallback"]
