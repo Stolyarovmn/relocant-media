@@ -1879,6 +1879,60 @@ def test_scheduled_audit_does_not_prevent_recheck_of_other_news(tmp_path):
         assert not gate(report, altered, None)
 
 
+@pytest.mark.parametrize("reason", ["selection_rubric_mismatch", "selection_brief_missing"])
+def test_completed_rank_corrections_leave_only_their_own_selection_on_hold(tmp_path, reason):
+    # №23274. Сравнение и четыре первичных вызова вернули 5xx.
+    report = _busy_report(86)
+    errors = [{"raw_item_id": i, "error_type": "GeminiWorkerError", "scope": "gemini_5xx",
+               "error_phase": "http_error_5xx"} for i in range(1, 5)]
+    calls = [{"provider": "gemini", "task": task, "status": "failed" if fail else "completed",
+              **({"error_phase": "http_error_5xx"} if fail else {})}
+             for task, fail in [("batch_preselect", True), *[("rank", False)] * 3,
+                                *[("rank", True)] * 3, *[("rank", False)] * 2, ("claims", True),
+                                *[("rank", False)] * 2]]
+    calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                 for task in ["rank", "rank", "claims", "verify", "draft", *(["rank"] * 6)])
+    rows = [{"raw_item_id": 1, "call_offset": 0, "call_count": 5, "status": "human_review",
+             "reason": "policy_requires_human_review", "lifecycle_state": "waiting",
+             "lifecycle_reason": "waiting_for_owner_review_preparation"}]
+    for i, block in ((2, "fallback_editorial_rejection"),
+                     (3, "separate_publication_approval_required")):
+        rows.append({"raw_item_id": i, "call_offset": 5 if i == 2 else 7, "call_count": 2,
+                     "status": "skipped", "reason": "ranking_rejected",
+                     "lifecycle_state": "blocked", "lifecycle_reason": block})
+    rows.append({"raw_item_id": 4, "call_offset": 9, "call_count": 2, "status": "human_review",
+                 "reason": reason, "lifecycle_state": "waiting", "lifecycle_reason": reason})
+    hosted = {"status": "processed", "materials": rows, "model_calls": 11, "packet_sizes": [4]}
+    batch = {"status": "fallback", "error_stage": "provider", "error_type": "GeminiWorkerError",
+             "error_phase": "http_error_5xx", "submitted_count": 28, "selected_ids": [1, 2, 3, 4],
+             "full_review_ids": [5, 6, 7, 8, 1, 2, 3, 4, 9, 10]}
+    report.update(processing_errors=errors, batch_preselection=batch, hosted_gpt_fallback=hosted,
+                  processed_raw_item_ids=list(range(5, 11)), first_attempts={"started": 8})
+    before = json.dumps(report)
+    (tmp_path / "server-report.json").write_text(before)
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "gemini_recheck")
+    assert ready["queue_series"]["kind"] == "recheck" and "target" not in ready["queue_series"]
+    gate = runtime.queue_cadence.can_recheck
+    assert gate(report, calls, None) and json.dumps(report) == before
+    assert not gate(report, calls[:-1], None)
+    assert not gate(report, calls, {"reports": []})
+    assert not gate(report, [*calls[:-1], {**calls[-1], "task": "claims"}], None)
+    assert not gate({**report, "batch_preselection": {**batch, "full_review_ids": [1, 2, 3, 4]}},
+                    calls, None)
+    for change in ({"status": "skipped"}, {"lifecycle_state": "blocked"},
+                   {"lifecycle_reason": "processing_error"}, {"call_offset": 8},
+                   {"reason": "selection_profile_mismatch",
+                    "lifecycle_reason": "selection_profile_mismatch"}):
+        altered = [*rows[:-1], {**rows[-1], **change}]
+        assert not gate({**report, "hosted_gpt_fallback": {**hosted, "materials": altered}},
+                        calls, None)
+    for change in ({"packet_sizes": [3]}, {"omitted": {"4": "not_pending"}},
+                   {"not_started_count": 1}, {"stop_reason": "time_budget"}):
+        assert not gate({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls, None)
+
+
 def test_only_audit_too_late_for_reserve_does_not_stop_other_topics(tmp_path):
     # №23242. Проверке отказа осталось 4:02 при минимуме резерва в пять минут.
     report = _busy_report(74)

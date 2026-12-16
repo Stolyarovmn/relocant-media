@@ -961,6 +961,14 @@ def _expired_retry(error: dict[str, Any], hosted: dict[str, Any],
             and type(before.get("fallback_attempts")) is int and before["fallback_attempts"] == 0)
 
 
+def _selection_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+    """Обе оценки состоялись, но обоснование не пригодно для публикации."""
+    return (row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting"
+            and row.get("reason") == row.get("lifecycle_reason")
+            and row.get("reason") in ("selection_rubric_mismatch", "selection_brief_missing")
+            and tasks.get(row["raw_item_id"]) == ["rank", "rank"])
+
+
 def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
                      tasks: dict[int, list[str]], stopped: set[int] | None = None) -> bool:
     """При массовом сбое проверяем каждое решение резерва до разрешения пробы."""
@@ -976,6 +984,18 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
     reserved = [row.get("raw_item_id") for row in materials]
     complete = _complete_reserve(hosted, tasks)
     released = bool(stopped) and hosted.get("status") == "budget_or_provider_unavailable"
+    # Отдельная перепроверка оценки может закончиться отказом или ожиданием.
+    # Для продолжения сверяем весь исходный отбор и точный состав резерва.
+    batch = report.get("batch_preselection")
+    full = batch.get("full_review_ids") if isinstance(batch, dict) else None
+    checked_ranks = (complete and not stopped and not report.get("lifecycle_fallback_ids")
+                     and not report.get("quota_fallback_ids") and not report.get("queue_only")
+                     and ranking_result(report) in ("ranked", "http_error_5xx")
+                     and made_progress(report, calls) and set(tasks) == set(failed)
+                     and all(error.get("scope") == "gemini_5xx" for error in errors)
+                     and isinstance(full, list) and all(type(i) is int for i in full)
+                     and len(full) == len(processed) + len(failed)
+                     and set(full) == set(processed + failed))
     return (len(set(processed + failed)) == len(processed) + len(failed)
             and all(type(i) is int and i > 0 for i in reserved)
             and len(set(reserved)) == len(reserved)
@@ -985,7 +1005,8 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                     or any(row["raw_item_id"] == error["raw_item_id"] and (
                         ((complete or released) and _evidence_held(row, tasks))
                         or ((complete or released) and _claim_blocked(row, tasks))
-                        or _assigned_decision(row, tasks)
+                        or _assigned_decision(row, tasks, allow_rank_retry=checked_ranks)
+                        or (checked_ranks and _selection_held(row, tasks))
                         or ((complete or released) and _translation_held(row, tasks))
                         or (hosted.get("status") == "processed"
                             and _closed_after_last_attempt(error, row, tasks)))
