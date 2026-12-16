@@ -851,6 +851,65 @@ def test_cooldown_never_spends_primary_attempt_or_exports_unregistered_material(
         assert session.get(EditorialRun, 1).delivery_status == "pending"
 
 
+def test_claims_quota_after_selection_keeps_only_untouched_topics(tmp_path):
+    # №23031. Номера заменены, сохранены порядок и исходы 22 вызовов резерва.
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    calls = [{"provider": "gemini", "task": task, "status": "completed"}
+             for task in ("batch_preselect", "rank", "rank")]
+    calls.append({"provider": "gemini", "task": "claims", "status": "failed",
+                  "error_phase": "http_error_429"})
+    rows = []
+    for key in (2, 3, 4, 5, 9, 10, 7):
+        manual = key not in (9, 10)
+        tasks = ["rank", "claims", "verify", "draft"] if manual else ["rank"]
+        rows.append({"raw_item_id": key, "call_offset": len(calls) - 4,
+                     "call_count": len(tasks), "lifecycle_state": "blocked",
+                     "status": "human_review" if manual else "skipped",
+                     "reason": "policy_requires_human_review" if manual else "ranking_rejected",
+                     "lifecycle_reason": "separate_publication_approval_required" if key != 10
+                     else "fallback_editorial_rejection"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in tasks)
+    hosted = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "materials": rows, "model_calls": 22, "packet_sizes": [5, 4],
+              "not_started_count": 2, "omitted": {"6": "reserve_stopped", "8": "reserve_stopped"}}
+    error = {"raw_item_id": 2, "error_type": "GeminiWorkerError",
+             "error_phase": "http_error_429"}
+    report = {"run_id": 23031, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 10,
+              "gpt_deferred_count": 0, "remaining_gpt_event_count": 0,
+              "processed_raw_item_ids": [1], "processing_errors": [error],
+              "quota_fallback_ids": [3, 4, 5, 9, 10, 7, 8, 6], "quota_deferred_count": 8,
+              "quota_fallback_count": 8, "hosted_gpt_fallback": hosted,
+              "batch_preselection": {"status": "ranked", "submitted_count": 18,
+                  "selected_ids": [3, 4, 5, 6, 7, 8], "media_extension_ids": [9, 10],
+                  "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 21))}}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": NOW.isoformat()}
+    assert _schedule_queue(state, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    assert state["queue_series"]["target"] == [23031, *range(11, 21)]
+    assert "settled_reserve" not in state["queue_series"]
+    assert not _schedule_queue({}, tmp_path, queue_only=True, calls=calls, quota=None)[0]
+    for index, change in ((2, {"task": "verify"}), (3, {"error_phase": "http_error_5xx"}),
+                          (3, {"task": "draft"}), (5, {"task": "rank"}),
+                          (6, {"status": "failed"}), (7, {"task": "repair_draft"})):
+        changed = calls.copy()
+        changed[index] = {**calls[index], **change}
+        assert not reserve_target(report, changed)
+    for change in ({"stop_reason": "time_budget"}, {"not_started_count": 1},
+                   {"omitted": {"2": "reserve_stopped", "8": "reserve_stopped"}},
+                   {"model_calls": 23}, {"materials": rows[1:]}):
+        assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    for change in ({"deferred_audit_ids": [1]}, {"remaining_eligible_count": 9},
+                   {"processing_errors": [{**error, "raw_item_id": 21}]},
+                   {"processing_errors": [{**error, "error_phase": "http_error_5xx"}, error]}):
+        assert not reserve_target({**report, **change}, calls)
+    rows[0]["reason"] = "selection_brief_missing"
+    assert not reserve_target(report, calls)
+
+
 def test_ranked_quota_balance_bound_to_full_cycle_and_complete_records(tmp_path):
     # №22985. Один 429, 13 вызовов на семь решений. В запасе 11 из 24.
     from relocant_media.ops.actions_runtime import _schedule_queue
