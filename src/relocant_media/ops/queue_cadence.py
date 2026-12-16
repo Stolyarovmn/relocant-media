@@ -133,7 +133,7 @@ def settled_reserve(report: dict[str, Any], calls: list[Any]) -> list[int] | Non
 def ranked_reserve_balance(
     report: dict[str, Any], calls: list[Any], target: list[int],
 ) -> list[int] | None:
-    """Один 429 при ранжировании, полностью завершённый резерв и второй пакет."""
+    """Один 429 после сравнения, полностью завершённый резерв и второй пакет."""
     hosted = report.get("hosted_gpt_fallback")
     if (len(target) <= 6 or target != ranked_quota_target(report)
             or len(report["processing_errors"]) != 1 or report.get("deferred_audit_ids")
@@ -209,7 +209,7 @@ def _quota_group(report: dict[str, Any], primary: list[Any], offered: list[int],
 
 
 def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
-    """Только нетронутые темы успешного сравнения, когда оценка упёрлась в 429."""
+    """Только нетронутые темы успешного сравнения, когда разбор упёрся в 429."""
     batch = report.get("batch_preselection")
     errors = report.get("processing_errors")
     processed = report.get("processed_raw_item_ids")
@@ -371,9 +371,25 @@ def _venue_review_held(row: dict[str, Any], sequence: list[str]) -> bool:
     return reviews == {"independent_facts", "independent_utility"}
 
 
+def _claims_quota_resolved(primary: list[Any], errors: list[Any],
+                           rows: list[Any], tasks: dict[int, list[str]]) -> bool:
+    """Единственный 429 после оценки. GPT закончил тот же черновик до согласования."""
+    if (len(errors) != 1 or len(primary) < 3 or primary[-1].get("task") != "claims"
+            or primary[-1].get("error_phase") != "http_error_429"
+            or primary[-2].get("task") != "rank"
+            or any(c.get("status") != "completed" or c.get("error_phase") for c in primary[:-1])):
+        return False
+    key = errors[0]["raw_item_id"]
+    if tasks.get(key) != ["rank", "claims", "verify", "draft"]:
+        return False
+    return any(row["raw_item_id"] == key and row.get("status") == "human_review"
+               and row.get("reason") == "policy_requires_human_review"
+               and _assigned_decision(row, tasks) for row in rows)
+
+
 def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                            hosted: dict[str, Any]) -> bool:
-    """Gemini остановился на оценке. Резерв ответил, незавершённых захватов нет."""
+    """Сверить ответы резерва и остаток без захвата после отказа Gemini."""
     rows = hosted.get("materials")
     if (not isinstance(rows, list) or not rows or len(calls) >= 200
             or not all(isinstance(row, dict) for row in rows)):
@@ -419,7 +435,10 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
             or primary[0].get("task") != "batch_preselect"
             or primary[0].get("status") != "completed"
             or sum(c.get("task") == "batch_preselect" for c in primary) != 1
-            or primary[-1].get("task") != "rank" or primary[-1].get("status") != "failed"):
+            or primary[-1].get("status") != "failed"):
+        return False
+    if (primary[-1].get("task") != "rank"
+            and not _claims_quota_resolved(primary, errors, rows, tasks)):
         return False
     failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
     if any(c.get("status") != "failed" or not c.get("task") for c in failed):
