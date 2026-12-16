@@ -368,6 +368,7 @@ class _OwnerReviewAttempt:
         self.tasks: list[str] = []
         self.facts_approved = False
         self.interruption: GeminiWorkerError | None = None
+        self.server_delay = False
 
     def record(self, entry: dict[str, Any]) -> None:
         self.facts_approved = (
@@ -382,6 +383,7 @@ class _OwnerReviewAttempt:
         try:
             return self.provider.generate_json(task=task, **kwargs)
         except GeminiWorkerError as error:
+            self.server_delay = error.phase == "http_error_5xx" and error.server_delay is True
             if (self.tasks == ["independent_facts"] or self.facts_approved
                     and self.tasks == ["independent_facts", "independent_utility"]):
                 self.interruption = error
@@ -396,6 +398,19 @@ class _OwnerReviewAttempt:
         return (error.phase == "http_error_429" and 0 < quota.get("retry_seconds", 0) <= 600
                 and all(limit["period"] == "minute" and limit.get("limit") != 0
                         for limit in quota.get("limits", [])))
+
+
+def _worker_detail(error: GeminiWorkerError) -> str:
+    """В сводке оставляем только известные коды, без ответа провайдера."""
+    if error.phase == "http_error_5xx":
+        if error.server_delay is True:
+            return "http_error_5xx.server_delay"
+        if error.transient_http is True:
+            return "http_error_5xx.transient"
+        return "http_error_5xx"
+    if error.phase in ("http_error_429", "http_error_4xx", "quota_cooldown"):
+        return error.phase
+    return "gemini_worker_error"
 
 
 def prepare_owner_decision_holds(
@@ -465,9 +480,12 @@ def prepare_owner_decision_holds(
                         "raw_item_id": raw_item_id,
                         "status": "blocked",
                         "error_type": type(error).__name__,
-                        # Fixed texts of our own worker errors only (class names, no values).
-                        **({"error_detail": str(error)[:100]}
+                        **({"error_detail": _worker_detail(error)}
                            if isinstance(error, GeminiWorkerError) else {}),
                     }
                 )
+            # Для 5xx с Retry-After клиент передаёт только признак, без
+            # обратного отсчёта. Не занимаем попытку следующего черновика.
+            if attempt.server_delay:
+                break
     return {"prepared": prepared, "blocked": blocked}
