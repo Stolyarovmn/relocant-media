@@ -1270,6 +1270,11 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
             available = queue_cadence.available_events(report) or 0
             first_only = type(urgent) is int and 5 <= urgent <= available
             kind = "urgent_after_recheck" if first_only else "after_recheck"
+            # После обязательного приёма и двух таймеров окно обычного
+            # смешанного прохода может закрыться, как в №23196.
+            if (type(urgent) is int and 0 <= urgent < 5
+                    and available >= 2 * queue_cadence.LARGE_QUEUE):
+                kind = "large_after_recheck"
             ready["queue_series"] = {"kind": kind, "full": start, "done": 1, "last": finished}
             return True, "urgent_after_recovery" if first_only else "queue_after_recovery"
         if previous.get("kind") != "backlog":
