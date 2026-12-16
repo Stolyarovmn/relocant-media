@@ -79,4 +79,6 @@ jobs:
           cp .env.example .env
           docker compose --profile staging config >/dev/null
       - name: Build staging API image
-        run: docker build -t relocant-media:ci .
+        run: >-
+          docker build -t relocant-media:ci
+          --build-arg PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.12-slim .
