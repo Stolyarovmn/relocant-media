@@ -230,6 +230,7 @@ jobs:
           WORKER_MODE: ${{ steps.mode.outputs.value }}
           CLOUD_DISCOVERY_BATCH: ${{ inputs.discovery_batch }}
           RELOCANT_MAP_TELEGRAM_APP: ${{ vars.RELOCANT_MAP_TELEGRAM_APP }}
+          MAP_BG_PREVOZ_INDEX: "true"
           DIGEST_PREVIEW_AT: ${{ inputs.digest_preview_at }}
           MAP_BACKFILL_TARGETS: ${{ inputs.map_targets }}
           MAP_REPUBLICATION_REQUEST: ${{ inputs.map_republication }}

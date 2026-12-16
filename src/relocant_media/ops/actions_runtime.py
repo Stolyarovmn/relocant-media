@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 from relocant_media.ai.batch_preselection import CHECK_RETRY_REASONS, provider_handoff
 from relocant_media.ai.package import EditorialPackage, canonical_json
 from relocant_media.ai.quota_diagnostics import safe_quota
+from relocant_media.collectors.bgprevoz_changes import MAX_LIST_BYTES
 from relocant_media.ops import queue_cadence
 from relocant_media.ops.belgrade_digests import (
     DIGEST_ATTEMPT_KEYS,
@@ -84,6 +85,11 @@ from relocant_media.ops.vercel_inbox import acknowledge_inbox, ingress_config, s
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
 from relocant_media.services.cloud_discovery import batch_receipt, ingest_batch, parse_batch
 from relocant_media.services.material_lifecycle import can_admit_queued_fallback, sweep_materials
+from relocant_media.services.transport_works import (
+    INDEX_URL,
+    TransportWork,
+    current_works,
+)
 
 REPO = "Stolyarovmn/relocant-media"
 STATE_BRANCH = "editorial-state"
@@ -1389,6 +1395,28 @@ def private_quota_observation(directory: Path) -> dict[str, Any] | None:
             if entries else None)
 
 
+def _map_works(environment: Mapping[str, str]) -> dict[str, TransportWork]:
+    """Не задерживаем сохранение состояния. Сбой сводки оставляет штатный экспорт."""
+    if (environment.get("GITHUB_ACTIONS") != "true"
+            or environment.get("MAP_BG_PREVOZ_INDEX") != "true"):
+        return {}
+    try:
+        with httpx.stream("GET", INDEX_URL, timeout=5, follow_redirects=False,
+                          trust_env=False, headers={"Accept-Encoding": "identity"}) as response:
+            response.raise_for_status()
+            data = bytearray()
+            for chunk in response.iter_bytes():
+                if len(data) + len(chunk) > MAX_LIST_BYTES:
+                    raise ValueError("oversized transport index")
+                data.extend(chunk)
+        works = current_works(data.decode("utf-8"))
+        print(json.dumps({"bgprevoz_map_lines": len(works)}), flush=True)
+        return works
+    except Exception as exc:
+        print(json.dumps({"bgprevoz_index_error": type(exc).__name__}), file=sys.stderr)
+        return {}
+
+
 def _busy_state(state: dict[str, Any], environment: Mapping[str, str]) -> dict[str, Any]:
     return {**state, "status": "busy", "attempt": uuid.uuid4().hex,
             "run_id": environment.get("GITHUB_RUN_ID"),
@@ -1929,6 +1957,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
                 work / "saved" / "editorial.sqlite3", map_output, manifest["created_at"],
                 street_index=BELGRADE_STREETS if BELGRADE_STREETS.is_file() else None,
                 area_index=BELGRADE_AREAS if BELGRADE_AREAS.is_file() else None,
+                transport_works=_map_works(environment),
             )
         except Exception as error:
             print(json.dumps({"map_projection_error_type": type(error).__name__}),

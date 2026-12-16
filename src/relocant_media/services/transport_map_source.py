@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import json
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
 from relocant_media.ai.models import EvidenceDocument
+from relocant_media.collectors.bgprevoz_changes import MAX_DETAIL_BYTES, MAX_LIST_BYTES, MAX_NOTICES
 
-MAX_HTML_BYTES = 2_000_000
-MAX_JSON_BYTES = 1_000_000
+# Полные описания маршрутов увеличивают объявление, но не саму линию работ.
+MAX_HTML_BYTES = MAX_DETAIL_BYTES
+MAX_JSON_BYTES = 2_000_000
+MAX_ZONE_BYTES = 1_000_000
 MAX_LINE_POINTS = 1_000
 _HOSTS = {"bgprevoz.rs", "www.bgprevoz.rs"}
 _NOTICE_PATH = re.compile(r"/linije/aktuelne-izmene/([1-9][0-9]{0,11})\Z")
-_DECLARATION = re.compile(r"\A\s*const\s+izmena\s*=\s*")
+_DECLARATION = re.compile(r"\A\s*(?:const\s+(izmena)|let\s+(izmene))\s*=\s*")
+_REDECLARED = re.compile(r"[;\n}][^\S\n]*(?:const|let|var)\s+izmen[ae]\s*=")
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,20})?\Z")
 _HIDDEN_STYLE = re.compile(
     r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
@@ -47,7 +51,10 @@ def _decoder() -> json.JSONDecoder:
 def _notice_id(document: EvidenceDocument) -> int | None:
     if document.source_id != "bgprevoz_changes":
         return None
-    url = document.url
+    return _url_id(document.url)
+
+
+def _url_id(url: str) -> int | None:
     if any(ord(char) <= 32 or ord(char) == 127 for char in url):
         return None
     parsed = urlsplit(url)
@@ -96,9 +103,11 @@ def _coordinate(value: object, limit: int) -> str:
 def _line(value: object) -> list[list[str]]:
     if value is None:
         return []
-    if not isinstance(value, str) or len(value.encode("utf-8")) > MAX_JSON_BYTES:
+    if not isinstance(value, str) or len(value.encode("utf-8")) > MAX_ZONE_BYTES:
         raise ValueError("invalid transport map line encoding")
     zone = _decoder().decode(value)
+    if isinstance(zone, dict) and zone.get("circles") == []:
+        del zone["circles"]
     if not isinstance(zone, dict) or set(zone) != {"coordinates"}:
         raise ValueError("unknown transport map line format")
     points = zone["coordinates"]
@@ -114,6 +123,94 @@ def _line(value: object) -> list[list[str]]:
     return result
 
 
+def _declarations(soup: BeautifulSoup) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for script in soup.find_all("script"):
+        # Не читаем внешние скрипты, JSON-LD, шаблоны и строки внутри другого кода.
+        if script.has_attr("src") or script.get("type", "") not in (
+            "", "text/javascript", "application/javascript",
+        ):
+            continue
+        if any(parent.name in {"template", "noscript"} for parent in script.parents):
+            continue
+        text = script.get_text()
+        match = _DECLARATION.match(text)
+        if not match:
+            continue
+        name = match[1] or match[2]
+        if name in result:
+            raise ValueError("duplicate transport map declaration")
+        start = match.end()
+        data, end = _decoder().raw_decode(text[start:start + MAX_JSON_BYTES + 1])
+        if len(text[start:start + end].encode("utf-8")) > MAX_JSON_BYTES:
+            raise ValueError("oversized transport map declaration")
+        tail = text[start + end:].lstrip()
+        if not tail.startswith(";") or _REDECLARED.search(tail):
+            raise ValueError("ambiguous transport map declaration")
+        result[name] = data
+    return result
+
+
+def _geometry(data: dict[str, Any]) -> dict[str, Any]:
+    if type(data.get("mapa_izmene")) is not int or data["mapa_izmene"] != 1:
+        raise ValueError("inactive transport map")
+    return {
+        "latitude": _coordinate(data.get("lokacija_sirina"), 90),
+        "longitude": _coordinate(data.get("lokacija_duzina"), 180),
+        "line": _line(data.get("zona_radova")),
+    }
+
+
+def _index_rows(data: object) -> dict[int, dict[str, Any]]:
+    if not isinstance(data, list) or len(data) > MAX_NOTICES:
+        raise ValueError("invalid transport index")
+    result: dict[int, dict[str, Any]] = {}
+    for row in data:
+        if not isinstance(row, dict) or type(row.get("id")) is not int:
+            raise ValueError("invalid transport index row")
+        if row["id"] in result:
+            raise ValueError("duplicate transport index id")
+        result[row["id"]] = row
+    return result
+
+
+def _works(row: dict[str, Any]) -> bool:
+    return type(row.get("tip_izmene_id")) is int and row["tip_izmene_id"] == 1
+
+
+def _visible_map(tags: list[Tag]) -> bool:
+    return len(tags) == 1 and tags[0].name == "div" and _visible(tags[0])
+
+
+def transport_index_entries(html: str) -> dict[int, tuple[dict[str, Any], dict[str, Any]]]:
+    """Кандидаты из общей карты работ. Перед использованием сверяем с объявлением."""
+    try:
+        if len(html.encode("utf-8")) > MAX_LIST_BYTES:
+            return {}
+        soup = BeautifulSoup(html, "html.parser")
+        if not _visible_map(soup.find_all(id="gmap")):
+            return {}
+        rows = _index_rows(_declarations(soup).get("izmene"))
+        result: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+        for link in soup.find_all("a", href=True):
+            href = str(link["href"])
+            if href.startswith("/linije/"):
+                href = "https://www.bgprevoz.rs" + href
+            try:
+                key = _url_id(href)
+                if key is None or key not in rows or key in result or not _visible(link):
+                    continue
+                if _works(rows[key]):
+                    geometry = _geometry(rows[key])
+                    if geometry["line"]:
+                        result[key] = rows[key], geometry
+            except (ValueError, TypeError, RecursionError, InvalidOperation):
+                continue
+        return result
+    except (ValueError, TypeError, RecursionError, InvalidOperation):
+        return {}
+
+
 def extract_transport_map(document: EvidenceDocument, html: str) -> dict[str, Any] | None:
     """Возвращаем точную точку и исходную полилинию либо None при любой неоднозначности.
 
@@ -127,37 +224,23 @@ def extract_transport_map(document: EvidenceDocument, html: str) -> dict[str, An
             return None
         soup = BeautifulSoup(html, "html.parser")
         containers = soup.find_all(id="gmap-r")
-        if len(containers) != 1 or containers[0].name != "div" or not _visible(containers[0]):
+        if containers and not _visible_map(containers):
             return None
-        candidates: list[str] = []
-        for script in soup.find_all("script"):
-            # Не читаем внешние скрипты, JSON-LD, шаблоны и строки внутри другого кода.
-            if script.has_attr("src") or script.get("type", "") not in (
-                "", "text/javascript", "application/javascript",
-            ):
-                continue
-            if any(parent.name in {"template", "noscript"} for parent in script.parents):
-                continue
-            text = script.get_text()
-            match = _DECLARATION.match(text)
-            if match:
-                candidates.append(text[match.end():])
-        if len(candidates) != 1:
+        declarations = _declarations(soup)
+        data = declarations.get("izmena")
+        if not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] != notice_id:
             return None
-        candidate = candidates[0]
-        data, end = _decoder().raw_decode(candidate[:MAX_JSON_BYTES + 1])
-        if len(candidate[:end].encode("utf-8")) > MAX_JSON_BYTES:
+        geometry = _geometry(data)
+        row = _index_rows(declarations.get("izmene", [])).get(notice_id)
+        if row is not None and _geometry(row) != geometry:
             return None
-        if not candidate[end:].lstrip().startswith(";") or not isinstance(data, dict):
-            return None
-        if type(data.get("id")) is not int or data["id"] != notice_id:
-            return None
-        if type(data.get("mapa_izmene")) is not int or data["mapa_izmene"] != 1:
-            return None
-        return {
-            "latitude": _coordinate(data.get("lokacija_sirina"), 90),
-            "longitude": _coordinate(data.get("lokacija_duzina"), 180),
-            "line": _line(data.get("zona_radova")),
-        }
-    except (ValueError, TypeError, RecursionError, UnicodeError):
+        if not containers:
+            # На части страниц отображается лишь общая карта. Разрешаем только
+            # подтверждённую двумя записями линию работ под тем же номером.
+            if row is None or not _works(row) or not _works(data) or not geometry["line"]:
+                return None
+            if not _visible_map(soup.find_all(id="gmap")):
+                return None
+        return geometry
+    except (ValueError, TypeError, RecursionError, InvalidOperation):
         return None
