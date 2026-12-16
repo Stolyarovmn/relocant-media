@@ -32,6 +32,7 @@ from relocant_media.services.local_street_geometry import StreetIndex, load_stre
 from relocant_media.services.media_review_packet import _valid_snapshot
 from relocant_media.services.notice_banner import render_notice_banner
 from relocant_media.services.road_scope import resolve_secretariat_stretches
+from relocant_media.services.secretariat_location import secretariat_site
 from relocant_media.services.transport_map import (
     MAP_MODE,
     build_transport_map,
@@ -203,6 +204,10 @@ def _secretariat_point(document: EvidenceDocument) -> dict[str, Any] | None:
         streets = _secretariat_street_index(_BELGRADE_STREETS)
     except (OSError, ValueError):
         return None
+    if site := secretariat_site(document, streets):
+        return {"mode": SECRETARIAT_MAP_MODE, "source_id": document.source_id,
+                "source_url": document.url, "document_sha256": utility_document_sha256(document),
+                "road_site": site.review()}
     phases = [
         {"starts_on": start.isoformat(), "ends_on": end.isoformat(),
          "segment": geometry["segment"], "geometry_sha256": _digest(canonical_json(geometry)),

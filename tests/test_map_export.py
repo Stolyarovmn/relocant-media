@@ -68,6 +68,7 @@ from relocant_media.services.road_scope import (
     resolve_secretariat_stretches,
     secretariat_weekly_schedule,
 )
+from relocant_media.services.secretariat_location import secretariat_site
 from relocant_media.services.transport_map import build_transport_map
 from relocant_media.services.utility_geography import _municipality, _name
 from relocant_media.services.utility_map import build_utility_point
@@ -314,6 +315,146 @@ def test_unconfirmed_recurrence_does_not_become_a_continuous_closure(body):
     notice = _listed_document(body)
     assert secretariat_weekly_schedule(notice) is None
     assert not resolve_secretariat_stretches(notice, {})
+
+
+_HOUSE_DATES = (
+    "17. 12. 2026, 31. 12. 2026, 14. 1. 2027, 28. 1. 2027, 11. 2. 2027. и 25. 2. 2027."
+)
+_HOUSE_NOTICE = (
+    "Доћи ће до обуставе саобраћаја и заузећа коловоза у ул. Кнеза Страцимира испред бр. 1 , "
+    "у Београду, на територији градске општине Врачар, данима: " + _HOUSE_DATES
+    + " године.\n\nМапа заузећа"
+)
+
+
+def _street_notice(body=_HOUSE_NOTICE):
+    return EvidenceDocument(
+        source_id="bgsaobracaj_notices",
+        url="https://www.bgsaobracaj.rs/vest/5468/obustava-saobraca%D1%98a-u-ul-kneza-stracimira",
+        title="Обустава саобраћаја у ул. Кнеза Страцимира", body=body,
+    )
+
+
+def test_house_road_button_and_feed_share_one_pin_and_exact_dates(monkeypatch):
+    document = _street_notice()
+    source = load_source_file(Path("cities/belgrade/sources/bgsaobracaj_notices.yaml"))
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        sync_source(session, "belgrade", source)
+        capture_collected_batch(session, [
+            CollectedItem(**document.model_dump(), external_id="5468", source_html="<article/>"),
+        ])
+        session.commit()
+        observed = datetime(2026, 12, 16, 16, tzinfo=UTC)
+        feed = export_map(session, observed_at=observed)
+        (event,) = read_map_feed(encode_map_feed(feed)).incidents
+        assert event.road_schedule == "listed_days"
+        assert not event.lines and not event.areas and not event.starts_on
+        (pin,) = event.points
+        assert (pin.lat, pin.lon) == (44.791737, 20.477409)
+        assert "Кнеза Страцимира, 1" in pin.label and "Врачар" in pin.label
+        days = ["2026-12-17", "2026-12-31", "2027-01-14", "2027-01-28",
+                "2027-02-11", "2027-02-25"]
+        assert [w.starts_at for w in event.windows] == [
+            datetime.fromisoformat(day + "T00:00:00+01:00") for day in days
+        ]
+        assert all(w.ends_at - w.starts_at == timedelta(days=1) for w in event.windows)
+        presentation = build_presentation(
+            session, 1, (document,), document_ids=[1], profile=load_city_profile("belgrade"),
+            rubric_id="city_changes",
+        )
+        draft = present_draft(
+            RussianDraft(title="У дома 1 на Кнеза Страцимира ограничат движение",
+                         body="Работы запланированы на шесть отдельных дней.",
+                         claim_ids=("street",)),
+            presentation, category="transport",
+        )
+        presentation = bind_native_map_draft(presentation, draft)
+        verify_stored_presentation(session, 1, (document,), document_ids=[1],
+                                   presentation=presentation)
+        native = presentation.native_map
+        site = native["point"]["road_site"]
+        assert site["dates_only"] and site["label"] == pin.label
+        assert site["periods"] == [{"starts_on": day, "ends_on": day} for day in days]
+        assert site["geometry"]["lat"] == pin.lat and site["geometry"]["lon"] == pin.lon
+        monkeypatch.setenv("RELOCANT_MAP_TELEGRAM_APP", "https://t.me/relocant_media_belgrade_bot")
+        package = SimpleNamespace(presentation=presentation, outcome=SimpleNamespace(draft=draft))
+        publisher = SimpleNamespace(bot=SimpleNamespace(send_notice_message=lambda *args: None))
+        _, prepared = prepare_native_transport(
+            package, publisher, None,
+            editorial_text=f"{draft.title}\n\n{draft.body}\n\nИсточник: {document.url}",
+        )
+        assert prepared.map_url == f"https://t.me/relocant_media_belgrade_bot?startapp={event.id}"
+        verify_live_native_map(native, document, None)
+        with pytest.raises(ValueError, match="road map changed"):
+            changed = _street_notice(_HOUSE_NOTICE.replace("17.", "18."))
+            verify_live_native_map(native, changed, None)
+        site["geometry"]["lat"] += 0.001
+        with pytest.raises(ValueError, match="road map changed"):
+            verify_live_native_map(native, document, None)
+    engine.dispose()
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("бр. 1", "бр. 1-3"), ("бр. 1", "КП 123/4"), ("бр. 1", "бр. 12345"),
+    ("Врачар", "Земун"), ("17. 12.", "32. 12."), ("17. 12.", "31. 12."),
+    ("31. 12. 2026", "31. 12."), ("31. 12.", "10. 12."),
+    ("године.", "године од 7 до 12 часова."), ("године.", "године. И у ул. Другој."),
+    ("данима:", "сваког дана:"), ("обуставе", "одлагања"),
+])
+def test_house_rejects_uncertain_address_partial_calendar_and_extra_scope(before, after):
+    assert secretariat_site(_street_notice(_HOUSE_NOTICE.replace(before, after)), {}) is None
+
+
+def test_house_no_substitution_and_calendar_is_belgrade_local():
+    assert secretariat_site(_street_notice(), {}, AreaIndex({}, {})) is None
+    ambiguous = _street_notice(
+        "Заузет део коловоза (крајња десна саобраћајна трака) у ул. Саве Машковића бр. 3 "
+        "(испред КП 7736/1 КО Вождовац), на територији општине Вождовац, у временском периоду "
+        "од 14. 11. 2026. до 5. 12. 2026. (сваке суботе)."
+    )
+    assert secretariat_site(ambiguous, {}) is None
+    sat = _street_notice(
+        "Заузет део коловоза (крајња десна саобраћајна трака) у ул. Кнеза Страцимира бр. 1 "
+        "(испред КП 100/1 КО Врачар), на територији општине Врачар, у временском периоду "
+        "од 14. 11. 2026. до 5. 12. 2026. (сваке суботе)."
+    )
+    result = secretariat_site(sat, {})
+    assert [first.isoformat() for first, _ in result.periods] == [
+        "2026-11-14", "2026-11-21", "2026-11-28", "2026-12-05",
+    ]
+    assert secretariat_site(sat.model_copy(update={"source_id": "other"}), {}) is None
+    single = _HOUSE_NOTICE.replace(_HOUSE_DATES, "29. 3. 2026.").replace("данима:", "дана")
+    assert secretariat_site(_street_notice(single), {}).dates_only
+
+
+def test_secretariat_closure_and_junction_require_confirmed_geometry():
+    streets = load_street_index(Path("cities/belgrade/map/roads.json.gz"))
+    junction = _street_notice(
+        "Обуставе саобраћаја, заузећа и раскопавања коловоза у ул. Новоградској код "
+        "раскрснице са ул. Теодора Херцла, фаза 1, на територији Градске општине Земун, "
+        "у временском периоду од 17. 12. 2026. до 27. 12. 2026. године."
+    )
+    assert secretariat_site(junction, {}) is None
+    ambiguous = {"земун": {
+        "новоградска": [[1, "Новоградска", [[10, 44.8, 20.4], [11, 44.9, 20.5]]]],
+        "теодора херцла": [[2, "Теодора Херцла", [[11, 44.9, 20.5], [10, 44.8, 20.4]]]],
+    }}
+    assert secretariat_site(junction, ambiguous) is None
+    assert secretariat_site(junction, streets).geometry["node"] == 269267242
+    for bounds, suffix in [
+        ("Данијелове до ул. Кумодрашке", " ( Фаза 1)."),
+        ("Војводе Скопљанца до ул. Данијелове", ", ф аза 2."),
+    ]:
+        text = (
+            "Обуставе саобраћаја, заузећа и раскопавања коловоза у ул. Војводе Ђуровића , "
+            f"од ул. {bounds}, на територији Градске општине Вождовац, "
+            f"у временском периоду од 14. 12. 2026. до 28. 12. 2026. године{suffix}"
+        )
+        site = secretariat_site(_street_notice(text), streets)
+        assert len(site.geometry["coordinates"]) >= 2 and not site.dates_only
+        assert secretariat_site(_street_notice(text + " Фаза 3."), streets) is None
 
 
 def test_traffic_change_connects_named_crossings_and_binds_the_post_button(monkeypatch):

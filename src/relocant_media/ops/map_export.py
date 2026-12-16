@@ -41,6 +41,7 @@ from relocant_media.services.road_scope import (
     resolve_secretariat_stretches,
     secretariat_weekly_schedule,
 )
+from relocant_media.services.secretariat_location import RoadSite, secretariat_site
 from relocant_media.services.transport_map import MAP_MODE, SOURCE_ID, matches_transport_notice
 from relocant_media.services.transport_map_source import extract_transport_map
 from relocant_media.services.utility_geography import _name as geography_name
@@ -218,7 +219,7 @@ class Incident(PublicModel):
     published_at: datetime | None = None
     archived: bool = False
     repair_site: Literal[True] | None = None
-    road_schedule: Literal["weekly_day", "weekly_hours"] | None = None
+    road_schedule: Literal["weekly_day", "weekly_hours", "listed_days"] | None = None
     points: Annotated[tuple[Pin, ...], Field(max_length=_MAX_HOUSES)] = ()
     lines: Annotated[tuple[Line, ...], Field(max_length=16)] = ()
     areas: Annotated[tuple[Area, ...], Field(max_length=_MAX_AREAS)] = ()
@@ -257,7 +258,7 @@ class Incident(PublicModel):
             self.kind != "road" or not self.windows or len(self.lines) > 1
             or any(line.starts_at is not None for line in self.lines)
         ):
-            raise ValueError("weekly road schedule requires shared windows for one section")
+            raise ValueError("road schedule requires shared windows for one location")
         if self.repair_site and (self.kind != "water" or self.ends_at is None
                                  or self.ends_at.tzinfo is None or self.starts_at is not None
                                  or not self.points or any(point.address for point in self.points)
@@ -716,9 +717,36 @@ def _weekly_secretariat_road(
     )
 
 
+def _road_site(document: EvidenceDocument, title: str | None, site: RoadSite) -> Incident | None:
+    windows = tuple(Window(
+        starts_at=datetime.combine(first, time.min, tzinfo=_ZONE),
+        ends_at=datetime.combine(last + timedelta(days=1), time.min, tzinfo=_ZONE),
+    ) for first, last in site.periods)
+    geometry = site.geometry
+    points: tuple[Pin, ...] = ()
+    lines: tuple[Line, ...] = ()
+    if "segment" in geometry:
+        line = _line(geometry["coordinates"], site.label)
+        if line is None:
+            return None
+        lines = (line,)
+    else:
+        points = (Pin(lat=geometry["lat"], lon=geometry["lon"], label=site.label,
+                      coordinate_source="rgz" if geometry.get("source_id") else None),)
+    return _incident(
+        document, "road", title or f"Ограничение движения · {site.label}", windows,
+        source_map_url=document.url, points=points, lines=lines, reported_scope=site.label,
+        road_schedule="listed_days" if site.dates_only else None,
+        starts_on=None if site.dates_only else site.periods[0][0],
+        ends_on=None if site.dates_only else site.periods[0][1],
+    )
+
+
 def _secretariat_road(
-    document: EvidenceDocument, title: str | None, streets: StreetIndex,
+    document: EvidenceDocument, title: str | None, streets: StreetIndex, areas: AreaIndex | None,
 ) -> Incident | None:
+    if site := secretariat_site(document, streets, areas):
+        return _road_site(document, title, site)
     if schedule := secretariat_weekly_schedule(document):
         return _weekly_secretariat_road(document, title, streets, schedule)
     lines = []
@@ -899,7 +927,7 @@ def export_map(
             if revised is not None:
                 document = revised
                 title = None
-            incident = (_secretariat_road(document, title, streets or {})
+            incident = (_secretariat_road(document, title, streets or {}, areas)
                         if not transport_notice_suspended(document.body) else None)
         else:
             html, geography = _source_html(session, item)

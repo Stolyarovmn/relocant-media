@@ -367,7 +367,7 @@ function eventCard(incident, now) {
   card.dataset.id = incident.id;
   card.dataset.selected = String(state.selected === incident.id);
   const status = incidentStatus(incident, now);
-  const dateOnly = incident.roadSchedule === "weekly_day";
+  const dateOnly = incident.roadDatesOnly;
   const meta = make("div", "event-meta");
   const category = make("span", "event-type");
   const dot = make("i", "", kinds[incident.kind].icon);
