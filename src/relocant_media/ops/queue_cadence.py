@@ -479,10 +479,24 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
     if (hosted.get("stop_reason") != "call_budget"
             or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS):
         return None
-    pending = [i for i in offered if i not in tasks]
+    # Не смешиваем пропуск по времени с остановкой по числу вызовов.
+    # В повтор идут только незахваченные позиции из подтверждённого остатка.
+    omitted = hosted.get("omitted")
+    if not isinstance(omitted, dict):
+        return None
+    expired = {i for i in offered if i not in tasks and omitted.get(str(i)) == "deadline"}
+    if expired:
+        sizes = [min(5, len(group) - pos) for pos in range(0, len(group), 5)]
+        if (type(report.get("quota_deferred_count")) is not int
+                or report["quota_deferred_count"] != len(offered)
+                or hosted.get("packet_sizes") != sizes):
+            return None
+    pending = [i for i in offered if i not in tasks and i not in expired]
     target = [report.get("run_id", 0), *pending]
+    expected = {str(i): "reserve_stopped" for i in pending}
+    expected.update({str(i): "deadline" for i in expired})
     if (not valid_reserve_target(target)
-            or hosted.get("omitted") != {str(i): "reserve_stopped" for i in pending}
+            or omitted != expected
             or type(hosted.get("not_started_count")) is not int
             or hosted["not_started_count"] != len(pending)):
         return None

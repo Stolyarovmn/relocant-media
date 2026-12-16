@@ -2582,6 +2582,81 @@ def test_stop_after_first_rank_requires_decision_on_failed_material(tmp_path):
     assert target(report, calls) is None
 
 
+def test_quota_budget_resumes_only_open_tail_after_deadline(tmp_path, capsys):
+    # №23000. Сравнение и 429 на оценке. Шесть ответов, два близких срока
+    # в ходе работы и две темы, до которых не дошли из-за лимита.
+    report, _ = _reserve_stop()
+    error = {"raw_item_id": 1, "error_type": "GeminiWorkerError",
+             "error_phase": "http_error_429", "lifecycle_at_error": {
+                 "attempts": 1, "fallback_attempts": 0, "audit_attempts": 0,
+                 "state": "waiting", "reason": "processing_error"}}
+    report.update(processing_errors=[error], quota_fallback_ids=list(range(2, 11)),
+                  quota_deferred_count=9, quota_fallback_count=9, first_attempts={"started": 1},
+                  batch_preselection={"status": "ranked", "submitted_count": 22})
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"},
+             {"provider": "gemini", "task": "rank", "status": "failed",
+              "error_phase": "http_error_429"}]
+    rows = []
+    for key, tasks in (
+        (1, ["rank"]), (2, ["rank"]),
+        (3, ["rank", "rank", "claims", "claims", "verify", "draft", "draft",
+             "independent_facts", "independent_utility", "repair_draft",
+             "independent_facts", "independent_utility"]),
+        (6, ["rank"]), (7, ["rank"]), (8, ["rank", "rank", "claims", "verify", "draft"]),
+    ):
+        row = {"raw_item_id": key, "call_offset": len(calls) - 2, "call_count": len(tasks),
+               "status": "skipped", "reason": "ranking_rejected", "lifecycle_state": "blocked",
+               "lifecycle_reason": "fallback_editorial_rejection"}
+        if key == 3:
+            row.update(status="ready", reason="package_independently_reviewed",
+                       lifecycle_state="ready", lifecycle_reason="reviewed_ready")
+        elif key == 8:
+            row.update(status="human_review", reason="policy_requires_human_review",
+                       lifecycle_state="waiting",
+                       lifecycle_reason="waiting_for_owner_review_preparation")
+        rows.append(row)
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+    skipped = {"4": "deadline", "5": "deadline", "9": "reserve_stopped", "10": "reserve_stopped"}
+    hosted = report["hosted_gpt_fallback"]
+    hosted.update(materials=rows, model_calls=21, not_started_count=2, omitted=skipped)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota={"retry_seconds": 55}) == (True, "reserve_call_budget")
+    assert ready["queue_series"]["target"] == [213, 9, 10]
+    runtime._report_hosted_gpt(tmp_path)
+    summary = json.loads(capsys.readouterr().out)["hosted_gpt_fallback"]
+    assert summary["quota_omitted_counts"] == {"deadline": 2, "reserve_stopped": 2}
+    assert summary["quota_matched_count"] == 5
+    target = runtime.queue_cadence.reserve_target
+    for change in ({"not_started_count": 4}, {"packet_sizes": [5, 3]},
+                   {"omitted": {**skipped, "11": "deadline"}},
+                   {"omitted": {**skipped, "1": "deadline"}},
+                   {"omitted": {**skipped, "4": "validation_or_claim"}},
+                   {"omitted": {**skipped, "4": "not_claimed"}},
+                   {"omitted": {**skipped, "4": "reserve_stopped"}},
+                   {"stop_reason": "time_budget"}):
+        assert target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls) is None
+    assert target(report, calls[:-1]) is None
+    assert target({**report, "quota_deferred_count": 8}, calls) is None
+    assert target({**report, "queue_only": True}, calls) is None
+
+
+def test_quota_omission_counters_hide_unknown_codes_and_unrelated_items(tmp_path, capsys):
+    (tmp_path / "server-report.json").write_text(json.dumps({
+        "quota_fallback_ids": [12111, 12112, 12113],
+        "hosted_gpt_fallback": {
+            "status": "processed", "materials": [],
+            "omitted": {"12111": "PRIVATE", "12112": "validation_or_claim",
+                        "12113": "deadline", "12114": "deadline"},
+        },
+    }))
+    runtime._report_hosted_gpt(tmp_path)
+    summary = json.loads(capsys.readouterr().out)["hosted_gpt_fallback"]
+    assert summary["quota_omitted_counts"] == {"validation_or_claim": 1, "deadline": 1}
+    assert "PRIVATE" not in str(summary) and "1211" not in str(summary)
+
+
 def test_reserve_requires_complete_call_and_outcome_evidence():
     report, calls = _reserve_stop()
     target = runtime.queue_cadence.reserve_target

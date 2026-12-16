@@ -882,6 +882,11 @@ def _report_hosted_gpt(run_dir: Path) -> None:
         summary["packet_sizes"] = sizes
     # Показываем только причины для уже видимых ошибок первичного разбора.
     # Номера старых заданий, частные сведения и текст исключения не выводим.
+    omission_codes = (
+        "isolated", "not_pending", "linked_flight", "snapshot_ineligible", "deadline",
+        "capacity", "already_reviewed", "candidate_invalid", "packet_invalid",
+        "validation_or_claim", "not_claimed", "source_replaced", "reserve_stopped",
+    )
     rejected = result.get("omitted")
     errors = value.get("processing_errors")
     if isinstance(errors, list) and isinstance(rejected, dict):
@@ -891,10 +896,7 @@ def _report_hosted_gpt(run_dir: Path) -> None:
             if type(key) is not int or key <= 0:
                 continue
             cause = rejected.get(str(key))
-            if cause in ("isolated", "not_pending", "linked_flight", "snapshot_ineligible",
-                         "deadline", "capacity", "already_reviewed", "candidate_invalid",
-                         "packet_invalid", "validation_or_claim", "not_claimed", "source_replaced",
-                         "reserve_stopped"):
+            if cause in omission_codes:
                 omitted.append({"raw_item_id": key, "reason": cause})
         if omitted:
             summary["primary_omitted"] = omitted
@@ -906,6 +908,15 @@ def _report_hosted_gpt(run_dir: Path) -> None:
             and len(set(offered)) == len(offered)):
         summary["quota_matched_count"] = len(set(offered).intersection(
             row["raw_item_id"] for row in rows))
+        if isinstance(rejected, dict):
+            missing = set(offered).difference(row["raw_item_id"] for row in rows)
+            causes: dict[str, int] = {}
+            for key in sorted(missing):
+                code = rejected.get(str(key))
+                if code in omission_codes:
+                    causes[code] = causes.get(code, 0) + 1
+            if causes:
+                summary["quota_omitted_counts"] = causes
         tail = value.get("quota_media_tail_ids")
         if (isinstance(tail, list) and 0 < len(tail) <= 5
                 and all(type(key) is int and key in offered for key in tail)
