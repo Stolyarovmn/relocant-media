@@ -1010,3 +1010,175 @@ def test_ranked_media_uses_only_balance_before_claiming_second_batch(
             state = lifecycle_state(session, key, now=datetime.now(NOW.tzinfo))
             assert state["attempts"] == state["fallback_attempts"] == 0
             assert state["deadline_at"] == (now + MATERIAL_TTL).isoformat()
+
+
+def _seed_unstarted_quota(database, count=1):
+    from relocant_media.services.material_lifecycle import defer_for_quota
+
+    keys = list(range(2, 2 + count))
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for i in keys:
+            at = NOW - timedelta(minutes=22+i)
+            session.add(RawItem(id=i, source_id=media.id, external_id=f"quota-{i}",
+                title=f"Vest broj {i}", url=f"https://nova.rs/test/{i}/",
+                body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
+                ingested_at=at))
+            session.flush()
+            lifecycle_state(session, i, now=at)
+            assert defer_for_quota(session, i, now=NOW, seconds=86400, offer_fallback=True)
+        run = SchedulerRun(
+            task_key="editorial-primary:belgrade", task_type="editorial_primary",
+            city="belgrade", status="partial", scheduled_for=NOW,
+            started_at=NOW-timedelta(seconds=35), finished_at=NOW,
+            details={"quota_fallback_ids": keys, "quota_fallback_count": len(keys),
+                     "queue_only": True, "processing_errors": [],
+                     "window": {"since": (NOW-timedelta(hours=6)).isoformat(),
+                                "until": NOW.isoformat()}},
+        )
+        session.add(run)
+        session.commit()
+        return run.id
+
+
+def test_fresh_request_for_unstarted_quota_after_four_hours(database, tmp_path, monkeypatch):
+    # №22984. Пауза до конца срока, первое предложение осталось без вызова.
+    from relocant_media.services.gpt_fallback import (
+        FallbackValidationError,
+        renew_quota_media,
+        validate_fallback_candidate,
+    )
+
+    origin = _seed_unstarted_quota(database)
+    later = NOW + timedelta(hours=4, minutes=22)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return later
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, later, fallback_enabled=True)
+    args = dict(current_only=True, minimum_response_time=timedelta(minutes=5))
+    with Session(database) as session:
+        old = build_hosted_requests(session, now=NOW, cycle_id=origin,
+                                    selection=HostedSelection(), **args)[0]
+        assert not pending_gpt_ids(session, now=later)
+        assert not renew_quota_media(session, now=NOW+timedelta(hours=4), slots=1)
+        assert renew_quota_media(session, now=later, slots=1) == [2]
+        before = lifecycle_state(session, 2, now=later)
+        assert before["next_attempt_at"] == before["deadline_at"]
+
+    def sweep():
+        current = runtime.reconcile()
+        return list(current.due_ids), set(current.excluded_ids) | {1}
+
+    def run(name, enabled=True, extra=False):
+        return primary_cycle.run_cycle(
+            database, city="belgrade", output=tmp_path / name, now=later,
+            ingest=lambda: {"failures": 0, "queue_only": extra}, close_window=not extra,
+            process=lambda _: pytest.fail("Пауза Gemini ещё действует"),
+            lifecycle_due=sweep, refresh_until=True, renew_unstarted=enabled,
+        )
+
+    for report in (run("off", enabled=False), run("extra", extra=True)):
+        assert "renewed_quota_media_count" not in report
+    report = run("full")
+    assert report["status"] == "PRIMARY_PARTIAL", report
+    assert report["renewed_quota_media_count"] == 1 and report["lifecycle_fallback_ids"] == [2]
+    assert "renewed_quota_media_count" not in run("next")
+    with Session(database) as session:
+        assert lifecycle_state(session, 2, now=later) == before
+        with pytest.raises(FallbackValidationError):
+            validate_fallback_candidate(session, old, 2, now=later)
+        packets = build_hosted_requests(session, now=later, cycle_id=report["run_id"],
+                                        selection=HostedSelection(), **args)
+        assert len(packets) == 1
+        packet = packets[0]
+        assert [item["raw_item_id"] for item in packet["candidates"]] == [2]
+        assert packet["candidates"][0]["respond_by"] == before["deadline_at"]
+        validate_fallback_candidate(session, packet, 2, now=later)
+        assert hosted_gpt_fallback._claim_fallback(session, 2, now=later)
+        assert lifecycle_state(session, 2, now=later)["fallback_attempts"] == 1
+
+
+def test_quota_renewal_keeps_deadlines_source_and_limits(database):
+    from relocant_media.services.gpt_fallback import renew_quota_media
+    from relocant_media.services.material_lifecycle import _read_record
+    from relocant_media.storage.models import Source
+
+    origin = _seed_unstarted_quota(database, count=3)
+    later = NOW + timedelta(hours=5)
+    with Session(database) as session:
+        def check():
+            return renew_quota_media(session, now=later, slots=3)
+        assert check() == [4, 3, 2]
+        assert renew_quota_media(session, now=later, slots=1) == [4]
+        assert not renew_quota_media(session, now=later, slots=0)
+        assert not renew_quota_media(session, now=later+timedelta(minutes=32), slots=3)
+        record = _read_record(session, 4)
+        previous = record.details
+        for change in ({"next_attempt_at": later.isoformat()}, {"attempts": 1},
+                       {"fallback_attempts": 1}, {"audit_attempts": 1}, {"delivery_attempts": 1},
+                       {"updated_at": later.isoformat()}, {"reason": "comparison_unavailable"},
+                       {"fallback_reply_lease": "busy"}, {"replacement_raw_item_id": 2}):
+            record.details = {**previous, **change}
+            session.flush()
+            assert check() == [3, 2], change
+        record.details = previous
+        raw = session.get(RawItem, 4)
+        raw.url = "https://unregistered.example/article/"
+        session.flush()
+        assert check() == [3, 2]
+        source = session.get(Source, raw.source_id)
+        source.high_risk = True
+        session.flush()
+        assert not check()
+        source.high_risk = False
+        run = session.get(SchedulerRun, origin)
+        run.details = {**run.details, "quota_fallback_ids": [3, 2, 2]}
+        session.flush()
+        assert not check()
+
+
+def test_quota_renewal_yields_to_current_group_and_preserves_packet_cap(
+    database, tmp_path, monkeypatch,
+):
+    from relocant_media.services.gpt_fallback import _failed_ids
+
+    _seed_unstarted_quota(database, count=10)
+    later = NOW + timedelta(hours=4, minutes=22)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return later
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, later,
+        fallback_enabled=True, cooldown_remaining=lambda task: 300)
+    selected = []
+
+    def process(raw_id):
+        selected.append(raw_id)
+        return runtime.process(raw_id, lambda _: pytest.fail("Нет обращения к Gemini на паузе"))
+
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "shared", now=later,
+        ingest=lambda: {"failures": 0}, refresh_until=True,
+        process=process, renew_unstarted=True,
+        lifecycle_due=lambda: ([], set(runtime.reconcile().excluded_ids)),
+    )
+    assert selected == [1] and report["quota_fallback_ids"] == [1], report
+    assert report["renewed_quota_media_count"] == 9
+    with Session(database) as session:
+        run = session.get(SchedulerRun, report["run_id"])
+        assert _failed_ids(run, later) == [1, *range(11, 2, -1)]
+        packets = build_hosted_requests(
+            session, now=later, cycle_id=run.id, current_only=True,
+            selection=HostedSelection(), minimum_response_time=timedelta(minutes=5),
+        )
+        assert [len(p["candidates"]) for p in packets] == [5, 5]
+        keys = [r["raw_item_id"] for p in packets for r in p["candidates"]]
+        assert keys == [1, *range(11, 2, -1)]

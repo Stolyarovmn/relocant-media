@@ -2372,6 +2372,7 @@ def main() -> None:
                     lifecycle.provider_for(selected_id), args.output)),
             lifecycle_due=lifecycle_due,
             lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
+            renew_unstarted=bool(gpt_fallback_enabled and hosted_key),
             first_attempt_deadlines=lambda: first_deadlines,
             offer_waiting_media=lifecycle.offer_waiting_media if hosted_key else None,
             offer_error_media=(

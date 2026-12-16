@@ -58,8 +58,10 @@ from relocant_media.services.event_eligibility import event_content_reason
 from relocant_media.services.flight_review import flight_review_marker, flight_review_reference
 from relocant_media.services.material_lifecycle import (
     FALLBACK_WAIT,
+    MATERIAL_TTL,
     LifecycleBlockedError,
     _read_record,
+    _stamp,
     _validate,
     can_offer_fallback,
     can_retry_snapshot,
@@ -175,6 +177,12 @@ def _failed_ids(run: SchedulerRun, now: datetime) -> list[int]:
             and all(type(i) is int and i > 0 for i in deferred)
             and len(set(deferred)) == len(deferred)):
         result.extend(i for i in deferred if i not in result)
+    # Новое предложение не вытесняет уже назначенные ошибки и текущую очередь.
+    renewed = run.details.get("renewed_quota_media_count")
+    ids = run.details.get("lifecycle_fallback_ids")
+    if (type(renewed) is int and isinstance(ids, list)
+            and 0 < renewed <= len(ids) <= MAX_PRIMARY_ITEMS):
+        result.sort(key=lambda i: i in ids[-renewed:])
     return result
 
 
@@ -430,6 +438,65 @@ def _unstarted_media(session: Session, run: SchedulerRun, raw_id: int) -> bool:
     raw = session.get(RawItem, raw_id)
     source = session.get(Source, raw.source_id) if raw else None
     return source is not None and unstarted_quota_media(data, raw_id, source)
+
+
+def renew_quota_media(session: Session, *, now: datetime, slots: int) -> list[int]:
+    """Новая передача открытых СМИ, если задание GPT истекло раньше паузы Gemini."""
+    if not 0 < slots <= MAX_PRIMARY_ITEMS:
+        return []
+    now = _utc(now)
+    # Ищем именно первичное предложение, а не устаревший запрос или ответ GPT.
+    runs = session.scalars(select(SchedulerRun).where(
+        SchedulerRun.task_key == _TASK, SchedulerRun.task_type == "editorial_primary",
+        SchedulerRun.city == "belgrade", SchedulerRun.status == "partial",
+        SchedulerRun.finished_at > now - MATERIAL_TTL,
+        SchedulerRun.finished_at < now - REQUEST_TTL,
+    ).order_by(SchedulerRun.id.desc()))
+    offers: dict[int, SchedulerRun] = {}
+    for run in runs:
+        ids = run.details.get("quota_fallback_ids")
+        if (run.finished_at is None or run.started_at > run.finished_at
+                or run.details.get("submissions_only") or not isinstance(ids, list)
+                or not 1 <= len(ids) <= MAX_PRIMARY_ITEMS
+                or any(type(i) is not int or not 0 < i < 2**63 for i in ids)
+                or len(set(ids)) != len(ids)
+                or type(run.details.get("quota_fallback_count")) is not int
+                or run.details["quota_fallback_count"] != len(ids)):
+            continue
+        for raw_id in ids:
+            offers.setdefault(raw_id, run)
+    if not offers:
+        return []
+    active = {i for run in _recent_runs(session, now) for i in _failed_ids(run, now)}
+    registry = _registry()
+    candidates = []
+    for raw_id, origin in offers.items():
+        if raw_id in active or not _unstarted_media(session, origin, raw_id):
+            continue
+        record = _read_record(session, raw_id)
+        if record is None or record.status != "waiting" or not _validate(record.details):
+            continue
+        data = record.details
+        if (data["reason"] != "primary_quota_cooldown" or data.get("delivery_attempts")
+                or data.get("lifecycle_root_raw_id") or data.get("fallback_reply_lease")
+                or data.get("fallback_deadline_at") or data.get("attempt_kind")):
+            continue
+        try:
+            deferred = _stamp(data.get("updated_at"))
+            retry = _stamp(data["next_attempt_at"])
+            deadline = _stamp(data["deadline_at"])
+        except (ValueError, TypeError):
+            continue
+        if (origin.finished_at is None or not origin.started_at <= deferred <= origin.finished_at
+                or retry <= now or deadline < now + RESERVE_MIN_REMAINING):
+            continue
+        item = session.get(RawItem, raw_id)
+        source = session.get(Source, item.source_id) if item else None
+        if (item and source and source.auto_publish and not source.high_risk
+                and _registered_public(item, source, registry.get(source.id))
+                and can_offer_fallback(session, raw_id, now=now)):
+            candidates.append((deadline, raw_id))
+    return [i for _, i in sorted(candidates)[:slots]]
 
 
 def prior_quota_media(session: Session, *, now: datetime, before: int,

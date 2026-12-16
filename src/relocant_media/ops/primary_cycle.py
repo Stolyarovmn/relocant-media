@@ -33,6 +33,7 @@ from relocant_media.ops.material_errors import (
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
+from relocant_media.services.gpt_fallback import renew_quota_media
 from relocant_media.services.material_lifecycle import _read_record
 from relocant_media.storage.models import EditorialRun, RawItem, Source, SourceRevision
 from relocant_media.storage.primary_lock import primary_lock
@@ -377,6 +378,7 @@ def run_cycle(
     outside_headline_phrases: tuple[str, ...] = (),
     lifecycle_retry_slots: int = 2,
     extend_media: bool = False,
+    renew_unstarted: bool = False,
     close_window: bool = True,
 ) -> dict[str, Any]:
     if (engine.dialect.name not in {"postgresql", "sqlite"}
@@ -1014,6 +1016,23 @@ def run_cycle(
                     )
                     if fresh:
                         heartbeat["outage_media_ids"] = fresh
+            # В №22984 предложение истекло за 96 минут до возвращения Gemini.
+            # Только полный сбор, свободные места после всех текущих заданий.
+            if (renew_unstarted and city == "belgrade" and close_window and not queue_only
+                    and not submissions_only and allowed_items is None and not gpt_waiting
+                    and lifecycle_due and not heartbeat.get("outage_media_ids")
+                    and not (remaining["eligible_count"]
+                             and (processing_errors or quota_deferred))):
+                occupied = set(fallback_ids).union(quota_fallback, gpt_candidate_ids,
+                                                   (e["raw_item_id"] for e in processing_errors))
+                slots = MAX_PRIMARY_ITEMS - len(occupied)
+                if slots > 0:
+                    with Session(engine) as session:
+                        renewed = renew_quota_media(session, now=datetime.now(UTC), slots=slots)
+                    renewed = [i for i in renewed if i not in occupied and i in lifecycle_excluded]
+                    if renewed:
+                        fallback_ids.extend(renewed)
+                        heartbeat["renewed_quota_media_count"] = len(renewed)
             if quota_deferred:
                 heartbeat["quota_deferred_count"] = len(quota_deferred)
             if quota_fallback:
