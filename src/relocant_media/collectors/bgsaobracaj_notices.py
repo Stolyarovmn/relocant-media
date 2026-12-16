@@ -90,8 +90,9 @@ def parse_notice_index(html: str, source: SourceConfig) -> list[RawItem]:
     return list(entries.values())
 
 
-def parse_notice_article(html: str, source: SourceConfig, url: str) -> RawItem:
-    canonical, article_id = _article_url(url)
+def notice_content(html: str, url: str) -> tuple[str, str, datetime, Tag]:
+    """Содержимое одной статьи для сбора и проверки ссылок в том же объявлении."""
+    canonical, _ = _article_url(url)
     soup = BeautifulSoup(html, "html.parser")
     headings = soup.select(".entry-title h2")
     bodies = soup.select(".entry-content.article-editor-content")
@@ -110,6 +111,12 @@ def parse_notice_article(html: str, source: SourceConfig, url: str) -> RawItem:
     title = _text(headings[0])
     if not title or not body_text:
         raise ValueError("traffic secretariat title or full text missing")
+    return title, body_text, published, body
+
+
+def parse_notice_article(html: str, source: SourceConfig, url: str) -> RawItem:
+    canonical, article_id = _article_url(url)
+    title, body_text, published, _ = notice_content(html, canonical)
     return RawItem(source.id, article_id, canonical, title, body_text, published,
                    source_html=html, published_at_precision="day")
 

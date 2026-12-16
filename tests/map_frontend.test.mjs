@@ -127,6 +127,29 @@ test("ориентир у дома виден только в указанные
   assert.doesNotMatch(calendar, /RRULE/);
 });
 
+test("схема сохраняет официальный вид и не приписывает перекрытие дому рядом", () => {
+  const url = "https://szsgis.beograd.gov.rs/portal/apps/webappviewer/index.html"
+    + "?id=d63574931dc04551b7109cdc1a3359ea&extent="
+    + "2269326.7666%2C5595521.6833%2C2271619.8774%2C5596650.3238%2C102100";
+  const bounds = [[44.83461, 20.385709], [44.841799, 20.406309]];
+  const point = { lat: 44.838, lon: 20.397, label: "Златиборска", approximate: true };
+  const data = watchIncident("a", {
+    kind: "road", source_url: "https://www.bgsaobracaj.rs/vest/5457/test",
+    scheme_view: { url, bounds }, points: [point], windows: [savedWindow],
+  });
+  const read = (change) => readIncidents({ version: 1, incidents: [{ ...data, ...change }] });
+  const [event] = read({});
+  assert.equal(event.officialMap, url);
+  assert.deepEqual(event.schemeBounds, bounds);
+  assert.equal(exactMapPoints(null, event)[0].approximate, true);
+  assert.deepEqual(addressHits(event, { ...savedAddress, ...point }), []);
+  assert.deepEqual(watchedIncidents({ ...savedAddress, ...point }, [event], savedNow), []);
+  assert.deepEqual(read({ points: [{ ...point, approximate: false }] }), []);
+  assert.deepEqual(read({ points: [{ ...point, lat: 44.5 }] }), []);
+  assert.deepEqual(read({ scheme_view: { url: url + "&x=y", bounds } }), []);
+  assert.deepEqual(read({ source_url: "https://www.beograd.rs/" }), []);
+});
+
 test("место ремонта видно до указанного срока без фиктивного начала работ", () => {
   const [repair] = readIncidents({ version: 1, incidents: [watchIncident("a", {
     repair_site: true, starts_at: null,
