@@ -34,7 +34,7 @@ from relocant_media.ai.prompts import (
 )
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
 from relocant_media.ai.road_work_context import ROAD_WORK_CONTEXT_INSTRUCTION, road_work_context
-from relocant_media.ai.selection import selection_reason
+from relocant_media.ai.selection import repair_ranking_selection, selection_reason
 from relocant_media.domain.audience import (
     audience_relevance_reason,
     local_flight_change,
@@ -44,7 +44,11 @@ from relocant_media.domain.audience import (
 from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.draft_language import draft_language_reason
 from relocant_media.domain.freshness import publication_date_context
-from relocant_media.domain.policy import is_borderline, requires_human_review
+from relocant_media.domain.policy import (
+    AUTO_PUBLISH_CATEGORIES,
+    is_borderline,
+    requires_human_review,
+)
 from relocant_media.domain.sensitivity import personal_detail_reason, sensitive_topic_reason
 
 
@@ -318,6 +322,29 @@ class EditorialPipeline:
                     "язык, алфавит и знаки препинания. Перевод, пересказ, заголовок "
                     "и цитата из другого документа не пройдут проверку."
                 )
+            # Запросы независимы. Во втором запросе модель не видит первую категорию.
+            compatible = [r.id for r in profile.rubrics if ranking.category in r.categories]
+            repair_rubric = (
+                reason == "selection_rubric_mismatch" and bool(compatible)
+                and city == "belgrade" and not reader_report and not evergreen
+                and ranking.category in AUTO_PUBLISH_CATEGORIES
+                and expected_category in (None, ranking.category)
+            )
+            if repair_rubric:
+                corrections.append(
+                    "Рубрика не соответствует категории. Если материал по-прежнему подходит, "
+                    "верни полное обоснование selection с подходящей по смыслу рубрикой. "
+                    "Не меняй категорию ради попадания в рубрику."
+                )
+            repair_selection = repair_rubric or reason in (
+                "selection_brief_missing", "selection_ungrounded_evidence",
+            )
+            if repair_selection and compatible and expected_category in (None, ranking.category):
+                corrections.append(
+                    f"Исходная category = {ranking.category}. Допустимые значения "
+                    f"selection.rubric_id для неё: {', '.join(compatible)}. "
+                    "При отсутствии доказательств не выдумывай обоснование."
+                )
             if expected_category and (not ranking.should_process
                                       or ranking.category != expected_category):
                 corrections.append(UTILITY_RETRY_NOTE if utility_notice else FLIGHT_RETRY_NOTE)
@@ -325,16 +352,13 @@ class EditorialPipeline:
                 try:
                     corrected = rank(" ".join(corrections))
                 except StructuredOutputError as error:
-                    if error.stage != "rank" or reason != "selection_brief_missing":
+                    if error.stage != "rank" or not repair_selection:
                         raise
                     corrected = ranking
-                # При дополнении обоснования нельзя снизить риск или повысить уверенность.
-                if reason == "selection_brief_missing":
-                    if corrected.should_process and corrected.category == ranking.category:
-                        ranking = ranking.model_copy(update={
-                            "selection": corrected.selection,
-                            "confidence": min(ranking.confidence, corrected.confidence),
-                        })
+                if repair_selection:
+                    ranking = repair_ranking_selection(
+                        ranking, corrected, profile, documents, rubric_only=repair_rubric,
+                    )
                 elif corrected.should_process or not ranking.should_process:
                     ranking = corrected
                 reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)

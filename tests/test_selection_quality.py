@@ -137,6 +137,7 @@ def test_missing_brief_can_be_completed_without_raising_confidence(confidence, s
     correction = payload.pop("correction")
     assert "should_process=true" in correction and "selection" in correction
     assert "evidence.body" in correction and "profile_sha256" in correction
+    assert "category = utilities" in correction and "city_changes" in correction
     assert payload == json.loads(provider.requests[0]["prompt"])
 
 
@@ -227,6 +228,92 @@ def test_water_notice_retries_selection_with_verbatim_evidence() -> None:
     correction = json.loads(provider.requests[1]["prompt"])["correction"]
     assert "непрерывный фрагмент из его evidence.body" in correction
     assert "исходные язык, алфавит и знаки препинания" in correction
+    assert "category = utilities" in correction
+
+
+def test_rubric_retry_preserves_original_judgment_and_requires_normal_review() -> None:
+    profile = load_city_profile("belgrade")
+    first = _ranking("sport").model_copy(update={"confidence": 0.8, "selection": brief(profile)})
+    new = brief(profile).model_copy(update={"rubric_id": "city_life", "locality": "country"})
+    corrected = _ranking("sport").model_copy(update={"selection": new, "rationale": "Иная тема"})
+    provider = CorrectedRankingProvider(
+        {"rank": first, "claims": _claims(), "verify": _verification(), "draft": _draft()},
+        corrected,
+    )
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(_document(),),
+    )
+    assert result.ranking.selection == brief(profile).model_copy(update={"rubric_id": "city_life"})
+    assert result.ranking.confidence == 0.8 and result.ranking.rationale == first.rationale
+    assert result.status == PublicationStatus.HUMAN_REVIEW
+    assert result.reason == "policy_requires_human_review"
+    assert provider.calls == ["rank", "rank", "claims", "verify", "draft"]
+    correction = json.loads(provider.requests[1]["prompt"])["correction"]
+    assert "category = sport" in correction and "city_life" in correction
+    assert "city_changes" not in correction and "weekend" not in correction
+
+
+@pytest.mark.parametrize("defect", [
+    "reject", "recategorize", "bad_profile", "missing", "same", "invalid", "old_bad_quote",
+])
+def test_rubric_retry_cannot_skip_evidence_or_lower_risk(defect) -> None:
+    profile = load_city_profile("belgrade")
+    original = brief(profile)
+    if defect == "old_bad_quote":
+        ref = original.evidence_refs[0].model_copy(update={"quote": "Выдуманная цитата"})
+        original = original.model_copy(update={"evidence_refs": (ref,)})
+    first = _ranking("culture").model_copy(update={"selection": original})
+    new = brief(profile).model_copy(update={"rubric_id": "city_life"})
+    if defect == "bad_profile":
+        new = new.model_copy(update={"profile_sha256": "0" * 64})
+    if defect == "same":
+        new = original
+    if defect == "invalid":
+        new = new.model_copy(update={"audience": "Дом"})
+    corrected = first.model_copy(update={
+        "category": "events" if defect == "recategorize" else first.category,
+        "should_process": defect != "reject", "selection": None if defect == "missing" else new,
+    })
+    provider = CorrectedRankingProvider({"rank": first}, corrected)
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(_document(),),
+    )
+    assert result.status == PublicationStatus.HUMAN_REVIEW
+    assert result.reason == ("selection_ungrounded_evidence" if defect == "old_bad_quote"
+                             else "selection_rubric_mismatch")
+    assert result.ranking.category == "culture"
+    assert provider.calls == ["rank", "rank"]
+
+
+@pytest.mark.parametrize("category,flags", [
+    ("law", {}), ("unknown", {}), ("sport", {"reader_report": True}),
+    ("culture", {"evergreen": True}),
+])
+def test_rubric_retry_excludes_sensitive_unknown_and_special_flows(category, flags) -> None:
+    profile = load_city_profile("belgrade")
+    selection = brief(profile).model_copy(update={"rubric_id": "bad_rubric"})
+    provider = provider_for(profile, category=category, selection=selection)
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(_document(),), **flags,
+    )
+    assert result.reason == "selection_rubric_mismatch"
+    assert provider.calls == ["rank"]
+
+
+def test_quote_retry_cannot_change_category_or_raise_confidence() -> None:
+    profile = load_city_profile("belgrade")
+    valid = brief(profile)
+    ref = valid.evidence_refs[0].model_copy(update={"quote": "Выдуманная цитата"})
+    first = _ranking("law").model_copy(update={
+        "selection": valid.model_copy(update={"evidence_refs": (ref,)}), "confidence": 0.7,
+    })
+    corrected = _ranking("city").model_copy(update={"selection": valid})
+    provider = CorrectedRankingProvider({"rank": first}, corrected)
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(_document(),),
+    )
+    assert result.reason == "selection_ungrounded_evidence" and result.ranking == first
+    assert provider.calls == ["rank", "rank"]
 
 
 @pytest.mark.parametrize("valid_retry", [True, False])
