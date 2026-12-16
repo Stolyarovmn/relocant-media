@@ -673,9 +673,12 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
     return target
 
 
-def _complete_reserve(hosted: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+def _complete_reserve(hosted: dict[str, Any], tasks: dict[int, list[str]], *,
+                      late_audit: int | None = None) -> bool:
+    omitted = hosted.get("omitted")
     return (bool(tasks) and hosted.get("status") == "processed" and not hosted.get("stop_reason")
-            and not hosted.get("omitted") and not hosted.get("not_started_count")
+            and (not omitted if late_audit is None else omitted == {str(late_audit): "deadline"})
+            and not hosted.get("not_started_count")
             and hosted.get("packet_sizes") == [
                 min(5, len(tasks) - i) for i in range(0, len(tasks), 5)])
 
@@ -793,6 +796,7 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
     failed = {e["raw_item_id"] for e in errors}
     group = failed.union(pending)
     stopped = group.difference(tasks)
+    late: set[int] = set()
     if released is not None:
         if (released not in failed or tasks.get(released, [])[:1] != ["rank"]
                 or not any(e["raw_item_id"] == released
@@ -808,13 +812,18 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
         batch = report.get("batch_preselection")
         full = batch.get("full_review_ids") if isinstance(batch, dict) else None
         processed = report.get("processed_raw_item_ids")
+        # Перепроверка с истекающим сроком отсеивается до формирования
+        # пакетов. В not_started_count входят только места из самих пакетов.
+        if (isinstance(processed, list) and len(processed) == 1 and type(processed[0]) is int
+                and processed[0] in stopped and report.get("deferred_audit_ids") == processed):
+            late.add(processed[0])
         if (len(failed) != 5 or report.get("extension_stop") != "errors"
                 or ranking_result(report) not in ("ranked", "http_error_5xx")
                 or not isinstance(tail, list) or not all(type(i) is int and i > 0 for i in tail)
                 or len(tail) != len(set(tail))
                 or type(report.get("error_media_tail_count")) is not int
                 or len(tail) != report["error_media_tail_count"]
-                or not stopped <= set(tail) <= set(pending)
+                or not stopped - late <= set(tail) <= set(pending)
                 or not isinstance(processed, list) or not isinstance(full, list)
                 or not all(type(i) is int and i > 0 for i in processed + full)
                 or not len(set(full)) == len(full) <= MAX_PRIMARY_ITEMS
@@ -822,8 +831,17 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
                 or set(full[:len(processed) + 5]) != failed.union(processed)
                 or not set(tail) <= set(full[len(processed) + 5:])):
             return set()
-    if (not tasks.keys() <= group or len(stopped) != left
-            or hosted.get("omitted") != {str(i): "reserve_stopped" for i in stopped}
+        if late:
+            offered = len(group - late)
+            if (report.get("quota_fallback_ids") or report.get("scheduled_audit_retry_ids")
+                    or ranking_result(report) != "ranked" or set(full) != group
+                    or set(tail) != group - failed - late
+                    or sizes != [min(5, offered - i) for i in range(0, offered, 5)]
+                    or not all(_assigned_decision(row, tasks) for row in hosted["materials"])):
+                return set()
+    expected = {str(i): "deadline" if i in late else "reserve_stopped" for i in stopped}
+    if (not tasks.keys() <= group or len(stopped - late) != left
+            or hosted.get("omitted") != expected
             or not all(row["raw_item_id"] == released or _assigned_decision(row, tasks)
                        or _claim_blocked(row, tasks) or _evidence_held(row, tasks)
                        or _translation_held(row, tasks)
@@ -846,21 +864,34 @@ def _unstarted_after_limit(report: dict[str, Any], hosted: dict[str, Any],
     return stopped
 
 
-def _scheduled_audits(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
-                      tasks: dict[int, list[str]], failures: int) -> bool:
-    """Несостоявшаяся проверка осталась на повторе отдельно от задач резерва."""
-    ids = report.get("scheduled_audit_retry_ids")
+def _separate_audits(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
+                     tasks: dict[int, list[str]], failures: int) -> bool:
+    """Перепроверка осталась на повторе либо для неё уже не хватало времени."""
+    scheduled = report.get("scheduled_audit_retry_ids")
+    ids = scheduled or report.get("deferred_audit_ids")
     processed = report.get("processed_raw_item_ids")
-    if (not isinstance(ids, list) or not 1 <= len(ids) == failures <= 2
+    if (not tasks or not isinstance(ids, list) or not 1 <= len(ids) == failures <= 2
             or not all(type(i) is int and i > 0 for i in ids) or len(set(ids)) != len(ids)
             or not isinstance(processed, list) or not all(processed.count(i) == 1 for i in ids)
-            or not set(ids).isdisjoint(tasks) or report.get("deferred_audit_ids")
-            or report.get("lifecycle_fallback_ids") or report.get("quota_fallback_ids")
+            or not set(ids).isdisjoint(tasks) or report.get("quota_fallback_ids")
             or ranking_result(report) != "ranked" or not made_progress(report, calls)
-            or not _complete_reserve(hosted, tasks)
             or set(tasks) != {e["raw_item_id"] for e in report["processing_errors"]}):
         return False
-    return _confirmed_batch(report, calls, hosted, tasks)
+    pending = report.get("lifecycle_fallback_ids")
+    late_audit = None
+    if scheduled:
+        if pending or report.get("deferred_audit_ids"):
+            return False
+    else:
+        # Только один пропуск до захвата. Решения по всем остальным
+        # ошибкам должны быть подтверждены независимо от перепроверки.
+        if (failures != 1 or not isinstance(pending, list) or pending != ids
+                or type(pending[0]) is not int
+                or not all(_assigned_decision(row, tasks) for row in hosted["materials"])):
+            return False
+        late_audit = ids[0]
+    return (_complete_reserve(hosted, tasks, late_audit=late_audit)
+            and _confirmed_batch(report, calls, hosted, tasks))
 
 
 def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: int,
@@ -1146,15 +1177,13 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
         else:
             failures.append(call["error_phase"])
     scheduled = report.get("scheduled_audit_retry_ids")
-    if scheduled:
-        if (quota is not None or not failures or any(f != "http_error_5xx" for f in failures)
-                or not _scheduled_audits(report, calls, hosted, tasks, audit_failures)):
-            return "audit_unconfirmed"
-    elif bool(audit_failures) != bool(report.get("deferred_audit_ids")):
+    if not scheduled and bool(audit_failures) != bool(report.get("deferred_audit_ids")):
         return "audit_mismatch"
-    elif audit_failures and not _confirmed_audits(
-            report, materials, audit_failures, tasks, stopped):
-        return "audit_unconfirmed"
+    if scheduled or (audit_failures and not _confirmed_audits(
+            report, materials, audit_failures, tasks, stopped)):
+        if (quota is not None or not failures or any(f != "http_error_5xx" for f in failures)
+                or not _separate_audits(report, calls, hosted, tasks, audit_failures)):
+            return "audit_unconfirmed"
     if not failures or failures != expected:
         return "failure_mismatch"
     # Сравнение всей группы не занимает место отдельной темы.

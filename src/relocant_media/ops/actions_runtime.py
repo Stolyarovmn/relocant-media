@@ -900,23 +900,26 @@ def _report_hosted_gpt(run_dir: Path) -> None:
                 omitted.append({"raw_item_id": key, "reason": cause})
         if omitted:
             summary["primary_omitted"] = omitted
-    # Резерв может обработать и тему, на которой возникла ошибка, и отложенные
-    # после неё. Сверяем конкретные записи этого прохода без вывода списка ожидания.
-    offered = value.get("quota_fallback_ids")
-    if (isinstance(offered, list) and 0 < len(offered) <= MAX_PRIMARY_ITEMS
-            and all(type(key) is int and key > 0 for key in offered)
-            and len(set(offered)) == len(offered)):
-        summary["quota_matched_count"] = len(set(offered).intersection(
-            row["raw_item_id"] for row in rows))
+    # Выводим только причины и количество пропусков без номеров перепроверок.
+    for field, counter in (("deferred_audit_ids", "audit_omitted_counts"),
+                           ("quota_fallback_ids", "quota_omitted_counts")):
+        offered = value.get(field)
+        if (not isinstance(offered, list) or not 0 < len(offered) <= MAX_PRIMARY_ITEMS
+                or not all(type(key) is int and key > 0 for key in offered)
+                or len(set(offered)) != len(offered)):
+            continue
+        missing = set(offered).difference(row["raw_item_id"] for row in rows)
         if isinstance(rejected, dict):
-            missing = set(offered).difference(row["raw_item_id"] for row in rows)
             causes: dict[str, int] = {}
             for key in sorted(missing):
                 code = rejected.get(str(key))
                 if code in omission_codes:
                     causes[code] = causes.get(code, 0) + 1
             if causes:
-                summary["quota_omitted_counts"] = causes
+                summary[counter] = causes
+        if field != "quota_fallback_ids":
+            continue
+        summary["quota_matched_count"] = len(offered) - len(missing)
         tail = value.get("quota_media_tail_ids")
         if (isinstance(tail, list) and 0 < len(tail) <= 5
                 and all(type(key) is int and key in offered for key in tail)
