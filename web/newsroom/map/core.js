@@ -69,6 +69,23 @@ const array = (value) => Array.isArray(value) ? value : [];
 const coords = (lat, lon) => Number.isFinite(lat) && Number.isFinite(lon)
   && lat >= 44 && lat <= 46 && lon >= 19 && lon <= 22;
 
+function streetScheme(record, source) {
+  if (record.kind !== "road" || !record.scheme_view
+      || !/^https:\/\/(?:www\.)?bgsaobracaj\.rs\/(?:index\.php\/)?vest\/\d+\//.test(source)) return null;
+  const { url, bounds } = record.scheme_view;
+  const base = "https://szsgis.beograd.gov.rs/portal/apps/webappviewer/index.html"
+    + "?id=d63574931dc04551b7109cdc1a3359ea&extent=";
+  if (typeof url !== "string" || !url.startsWith(base)
+      || !/^(?:\d{7}(?:\.\d{1,12})?(?:%2[Cc]|,)){4}102100$/.test(url.slice(base.length))
+      || !Array.isArray(bounds) || bounds.length !== 2
+      || !bounds.every((p) => Array.isArray(p) && p.length === 2 && coords(...p))) return null;
+  const [[s, w], [n, e]] = bounds;
+  if (!(s < n && w < e) || !array(record.points).length
+      || !record.points.every((p) => p?.approximate === true && coords(p.lat, p.lon)
+        && p.lat >= s && p.lat <= n && p.lon >= w && p.lon <= e)) return null;
+  return { url, bounds };
+}
+
 export function safeLink(value) {
   try {
     const url = new URL(value);
@@ -343,6 +360,8 @@ export function readIncidents(document, now = null) {
     const title = textValue(record.title);
     const source = safeLink(record.source_url);
     if (!title || !source) return [];
+    const scheme = streetScheme(record, source);
+    if (record.scheme_view && !scheme) return [];
     const archived = record.archived === true;
     const published = parseTime(record.published_at);
     const end = parseTime(record.ends_at);
@@ -366,7 +385,8 @@ export function readIncidents(document, now = null) {
         && ["weekly_day", "listed_days"].includes(record.road_schedule),
       reportedScope: textValue(record.reported_scope),
       source,
-      officialMap: safeLink(record.source_map_url),
+      officialMap: scheme?.url || safeLink(record.source_map_url),
+      schemeBounds: scheme?.bounds || null,
       published,
       start: parseTime(record.starts_at),
       end,

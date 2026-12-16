@@ -42,6 +42,7 @@ from relocant_media.services.road_scope import (
     secretariat_weekly_schedule,
 )
 from relocant_media.services.secretariat_location import RoadSite, secretariat_site
+from relocant_media.services.secretariat_scheme import StreetScheme, scheme_bounds, street_scheme
 from relocant_media.services.transport_map import MAP_MODE, SOURCE_ID, matches_transport_notice
 from relocant_media.services.transport_map_source import extract_transport_map
 from relocant_media.services.utility_geography import _name as geography_name
@@ -205,6 +206,17 @@ class Line(PublicModel):
         return self
 
 
+class SchemeView(PublicModel):
+    url: str
+    bounds: tuple[Coordinate, Coordinate]
+
+    @model_validator(mode="after")
+    def validate_view(self) -> SchemeView:
+        if scheme_bounds(self.url) != self.bounds:
+            raise ValueError("Некорректная ссылка или область схемы секретариата")
+        return self
+
+
 class Incident(PublicModel):
     id: EventId
     kind: Kind
@@ -212,6 +224,7 @@ class Incident(PublicModel):
     display_title: Label | None = None
     source_url: str
     source_map_url: str | None = None
+    scheme_view: SchemeView | None = None
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     starts_on: date | None = None
@@ -248,6 +261,15 @@ class Incident(PublicModel):
     def bound_to_source(self) -> Incident:
         if self.id != map_event_id(self.source_url):
             raise ValueError("map id does not match source")
+        if self.scheme_view:
+            (s, w), (n, e) = self.scheme_view.bounds
+            if (self.kind != "road" or not match_bgsaobracaj_notice(self.source_url)
+                    or self.source_map_url or self.areas or self.lines or self.addresses
+                    or self.segments or not self.points or not self.windows
+                    or any(not p.approximate or p.address
+                           or not (s <= p.lat <= n and w <= p.lon <= e)
+                           for p in self.points)):
+                raise ValueError("На схеме допустимы только ориентиры на указанных улицах")
         if self.starts_at is not None and self.ends_at is not None:
             Window(starts_at=self.starts_at, ends_at=self.ends_at)
         if self.published_at is not None and self.published_at.tzinfo is None:
@@ -742,8 +764,26 @@ def _road_site(document: EvidenceDocument, title: str | None, site: RoadSite) ->
     )
 
 
+def _scheme_incident(
+    document: EvidenceDocument, title: str | None, scheme: StreetScheme,
+) -> Incident:
+    windows = tuple(Window(starts_at=a, ends_at=b) for a, b in scheme.periods)
+    label = ", ".join(name for name, _, _ in scheme.markers)
+    interval = scheme.date_only and not scheme.recurring
+    return _incident(
+        document, "road", title or f"Ограничение движения · {label}", windows,
+        scheme_view=SchemeView(url=scheme.url, bounds=scheme.bounds),
+        points=tuple(Pin(lat=lat, lon=lon, label=name, approximate=True)
+                     for name, lat, lon in scheme.markers),
+        reported_scope=label[:260], road_schedule="weekly_day" if scheme.recurring else None,
+        starts_on=windows[0].starts_at.date() if interval else None,
+        ends_on=windows[-1].ends_at.date() - timedelta(days=1) if interval else None,
+    )
+
+
 def _secretariat_road(
     document: EvidenceDocument, title: str | None, streets: StreetIndex, areas: AreaIndex | None,
+    html: str | None = None,
 ) -> Incident | None:
     if site := secretariat_site(document, streets, areas):
         return _road_site(document, title, site)
@@ -775,7 +815,8 @@ def _secretariat_road(
         lines.append(line)
         windows.append(window)
     if not lines:
-        return None
+        scheme = street_scheme(document, html, streets)
+        return _scheme_incident(document, title, scheme) if scheme else None
     return _incident(document, "road", title or f"{fallback} · {street}", tuple(windows),
                      source_map_url=document.url, lines=tuple(lines),
                      starts_on=dates.get("starts_on"), ends_on=dates.get("ends_on"))
@@ -927,7 +968,9 @@ def export_map(
             if revised is not None:
                 document = revised
                 title = None
-            incident = (_secretariat_road(document, title, streets or {}, areas)
+            # У текстовой правки нет собственного снимка HTML со ссылкой на схему.
+            html = _source_html(session, item)[0] if revised is None else None
+            incident = (_secretariat_road(document, title, streets or {}, areas, html)
                         if not transport_notice_suspended(document.body) else None)
         else:
             html, geography = _source_html(session, item)
@@ -954,9 +997,8 @@ def export_map(
                 continue
         if end is not None and end < archive_cutoff:
             continue
-        if (incident.kind == "road" and not incident.archived
+        if (incident.kind == "road" and not incident.archived and incident.source_map_url
                 and incident.source_map_url != incident.source_url):
-            assert incident.source_map_url is not None
             road_aliases.add(incident.source_map_url)
         if incident.kind == "water" and title is not None:
             published_water.add(incident.id)

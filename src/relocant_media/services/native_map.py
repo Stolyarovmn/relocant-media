@@ -33,6 +33,7 @@ from relocant_media.services.media_review_packet import _valid_snapshot
 from relocant_media.services.notice_banner import render_notice_banner
 from relocant_media.services.road_scope import resolve_secretariat_stretches
 from relocant_media.services.secretariat_location import secretariat_site
+from relocant_media.services.secretariat_scheme import street_scheme
 from relocant_media.services.transport_map import (
     MAP_MODE,
     build_transport_map,
@@ -196,7 +197,9 @@ def _secretariat_street_index(path: Path) -> StreetIndex:
     return load_street_index(path)
 
 
-def _secretariat_point(document: EvidenceDocument) -> dict[str, Any] | None:
+def _secretariat_point(
+    document: EvidenceDocument, html: str | None = None,
+) -> dict[str, Any] | None:
     if (document.source_id != SECRETARIAT_SOURCE or transport_notice_suspended(document.body)
             or not _BELGRADE_STREETS.is_file()):
         return None
@@ -216,7 +219,11 @@ def _secretariat_point(document: EvidenceDocument) -> dict[str, Any] | None:
         for start, end, geometry in resolve_secretariat_stretches(document, streets)
     ]
     if not phases:
-        return None
+        if not (scheme := street_scheme(document, html, streets)):
+            return None
+        return {"mode": SECRETARIAT_MAP_MODE, "source_id": document.source_id,
+                "source_url": document.url, "document_sha256": utility_document_sha256(document),
+                "street_scheme": scheme.review()}
     return {"mode": SECRETARIAT_MAP_MODE, "source_id": document.source_id,
             "source_url": document.url, "document_sha256": utility_document_sha256(document),
             "road_phases": phases}
@@ -242,7 +249,7 @@ def build_native_map(
         if snapshot.source_html_bytes > MAX_HTML_BYTES:
             return None
         if profile.city_id == "belgrade":
-            point = _secretariat_point(document) or build_utility_point(
+            point = _secretariat_point(document, snapshot.source_html) or build_utility_point(
                 document, snapshot.source_html, snapshot.manifest.get("utility_geography"),
             )
             if point is not None:
@@ -515,7 +522,7 @@ def verify_native_map_snapshot(
     snapshot = _snapshot(session, raw_id, document)
     assert snapshot.source_html is not None
     if point.get("mode") == SECRETARIAT_MAP_MODE:
-        if _secretariat_point(document) != point:
+        if _secretariat_point(document, snapshot.source_html) != point:
             raise ValueError("road map differs from the exact source snapshot")
         return
     if point.get("mode") == UTILITY_MAP_MODE:
@@ -534,7 +541,7 @@ def verify_live_native_map(
     if point["source_url"] != document.url or point.get("mode") == MAP_MODE:
         return
     if point.get("mode") == SECRETARIAT_MAP_MODE:
-        if _secretariat_point(document) != point:
+        if _secretariat_point(document, html) != point:
             raise ValueError("road map changed in live source")
         return
     if point.get("mode") == UTILITY_MAP_MODE:

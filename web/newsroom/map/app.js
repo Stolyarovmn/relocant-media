@@ -451,7 +451,9 @@ function eventCard(incident, now) {
       repairSiteList(incident));
   }
   if (roadOrientation(incident)) {
-    card.append(make("p", "event-scope", "Точные границы участка не подтверждены."));
+    card.append(make("p", "event-scope", incident.schemeBounds
+      ? "Метки показывают улицы. Границы работ уточняйте на схеме секретариата."
+      : "Точные границы участка не подтверждены."));
   }
   if (incident.settlements.length && !incident.areas.some((area) => area.scope === "settlement")) {
     card.append(make("p", "event-scope", "Граница указанной территории не подтверждена."));
@@ -553,6 +555,7 @@ function bindFeature(layer, group, incident, label, window, fromRegister) {
   }
   if (roadOrientation(incident)) {
     popup.append(make("p", "", `Ориентир. ${roadGeometryNote}`));
+    if (incident.schemeBounds) popup.append(link(incident.officialMap, "Схема секретариата ↗"));
   }
   popup.append(link(incident.source, "Источник ↗"));
   if (fromRegister) {
@@ -954,7 +957,9 @@ function focusIncident(item) {
     padding = { paddingTopLeft: [24, top], paddingBottomRight: [25, 28] };
   }
   const animateFocus = animate && !mobile.matches;
-  if (locations.length) {
+  if (incident.schemeBounds) {
+    state.map.fitBounds(incident.schemeBounds, { ...padding, maxZoom: 16, animate: animateFocus });
+  } else if (locations.length) {
     state.map.fitBounds(locations, { ...padding, maxZoom: 17, animate: animateFocus });
   } else {
     const bounds = incident.kind === "water" ? streetBounds(state.index, incident) : null;
