@@ -1,3 +1,4 @@
+import math
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -11,7 +12,13 @@ from relocant_media.ai.models import EvidenceDocument, RussianDraft
 from relocant_media.collectors.bgsaobracaj_notices import parse_notice_article
 from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.ingestion.persistence import capture_collected_batch, sync_source
-from relocant_media.ops.map_export import Incident, encode_map_feed, export_map, read_map_feed
+from relocant_media.ops.map_export import (
+    Incident,
+    SchemeView,
+    encode_map_feed,
+    export_map,
+    read_map_feed,
+)
 from relocant_media.services.editorial_products import (
     build_presentation,
     present_draft,
@@ -45,6 +52,17 @@ def notice(html):
     return EvidenceDocument.model_validate(
         parse_notice_article(html, SOURCE, ARTICLE), from_attributes=True,
     )
+
+
+def test_scheme_view_accepts_projection_roundoff_but_not_a_changed_extent():
+    (south, west), (north, east) = scheme_bounds(VIEW)
+    other_platform = ((math.nextafter(south, north), west), (north, east))
+    view = SchemeView(url=VIEW, bounds=other_platform)
+    assert SchemeView.model_validate_json(view.model_dump_json()).bounds == other_platform
+    with pytest.raises(ValidationError):
+        SchemeView(url=VIEW, bounds=((south, west), (north, east + 1e-9)))
+    with pytest.raises(ValidationError):
+        SchemeView(url=VIEW + "#other", bounds=other_platform)
 
 
 def test_figure_and_innermost_caption_override_stale_wrappers():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -212,7 +213,14 @@ class SchemeView(PublicModel):
 
     @model_validator(mode="after")
     def validate_view(self) -> SchemeView:
-        if scheme_bounds(self.url) != self.bounds:
+        expected = scheme_bounds(self.url)
+        # При обратном преобразовании Web Mercator последние биты широты
+        # могут отличаться между платформами. Сохраняем исходные координаты.
+        if expected is None or any(
+            abs(value - projected) > 4 * math.ulp(projected)
+            for point, reference in zip(self.bounds, expected, strict=True)
+            for value, projected in zip(point, reference, strict=True)
+        ):
             raise ValueError("Некорректная ссылка или область схемы секретариата")
         return self
 
