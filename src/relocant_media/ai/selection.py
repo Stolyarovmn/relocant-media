@@ -32,3 +32,23 @@ def selection_reason(
                 or " ".join(citation.quote.split()) not in " ".join(document.body.split())):
             return "selection_ungrounded_evidence"
     return None
+
+
+def repair_ranking_selection(
+    original: RankingResult, corrected: RankingResult, profile: CityEditorialProfile,
+    documents: tuple[EvidenceDocument, ...], *, rubric_only: bool,
+) -> RankingResult:
+    """Исправление обоснования не меняет тему и не повышает уверенность."""
+    if (not corrected.should_process or corrected.category != original.category
+            or corrected.selection is None):
+        return original
+    selection = corrected.selection
+    if rubric_only:
+        if original.selection is None or selection_reason(corrected, profile, documents):
+            return original
+        # Исходные цитаты и географию ещё предстоит проверить. Первая проверка
+        # могла остановиться до них из-за ошибочной рубрики.
+        selection = original.selection.model_copy(update={"rubric_id": selection.rubric_id})
+    return original.model_copy(update={
+        "selection": selection, "confidence": min(original.confidence, corrected.confidence),
+    })
