@@ -611,8 +611,37 @@ def test_owner_review_preserves_next_draft_only_on_explicit_5xx_delay(engine, ta
         assert interrupted.calls.count(task) == 1 and len(details) == 1
 
 
+def test_confirmed_delay_runs_from_failure_and_does_not_extend_draft_deadline(engine):
+    from relocant_media.services.material_lifecycle import (
+        defer_interrupted_owner_review,
+        owner_preparation_due,
+    )
+
+    raw_id = _manual_draft(engine, "policy_requires_human_review", ownership="media")
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=NOW)
+        deadline = datetime.fromisoformat(state["deadline_at"])
+        assert owner_preparation_due(session, raw_id, now=NOW, claim=True)
+        failed = NOW + timedelta(minutes=3)
+        defer_interrupted_owner_review(session, raw_id, claimed_at=NOW, failed_at=failed,
+                                       phase="http_error_5xx", server_delay=True)
+        due = failed + timedelta(minutes=30)
+        assert not owner_preparation_due(session, raw_id, now=due - timedelta(seconds=1))
+        assert owner_preparation_due(session, raw_id, now=due)
+        second = deadline - timedelta(minutes=31)
+        assert owner_preparation_due(session, raw_id, now=second, claim=True)
+        defer_interrupted_owner_review(session, raw_id, claimed_at=second,
+                                       failed_at=second + timedelta(minutes=1),
+                                       phase="http_error_5xx", server_delay=True)
+        current = lifecycle_state(session, raw_id, now=second + timedelta(minutes=2))
+        assert "owner_prepare_interrupted" not in current
+        assert current["deadline_at"] == state["deadline_at"]
+        assert current["owner_prepare_attempts"] == 2
+        assert not owner_preparation_due(session, raw_id, now=deadline - timedelta(seconds=1))
+
+
 @pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])
-@pytest.mark.parametrize("phase", ["http_error_429", "http_error_5xx"])
+@pytest.mark.parametrize("phase", ["http_error_429", "http_error_5xx", "short_server_delay"])
 def test_last_owner_review_interruption_allows_one_fresh_pair(engine, task, phase):
     raw_id = _manual_draft(engine, "policy_requires_human_review", ownership="media")
     with Session(engine) as session:
@@ -623,13 +652,19 @@ def test_last_owner_review_interruption_allows_one_fresh_pair(engine, task, phas
     if phase == "http_error_429":
         error.quota = {"retry_seconds": 45, "limits": [
             {"metric": "generate_content_requests", "period": "minute", "limit": 10}]}
+    elif phase == "short_server_delay":
+        error.phase = "http_error_5xx"
+        error.server_delay = error.delay_within_30m = True
     else:
         error.transient_http = True
     interrupted = InterruptedReview(task, error)
+    audit = []
     for minute in (0, 30):
         assert prepare_owner_decision_holds(
-            engine, interrupted, _live, now=NOW + timedelta(minutes=minute),
+            engine, interrupted, _live, now=NOW + timedelta(minutes=minute), audit=audit.append,
         ) == {"prepared": 0, "blocked": 1}
+    if phase == "short_server_delay":
+        assert audit[-1]["error_detail"] == "http_error_5xx.delay_within_30m"
     assert pending_owner_decision_holds(engine, now=NOW + timedelta(minutes=59)) == []
     later = NOW + timedelta(hours=1)
     assert pending_owner_decision_holds(engine, now=later) == [raw_id]
@@ -650,7 +685,8 @@ def test_last_owner_review_interruption_allows_one_fresh_pair(engine, task, phas
 
 @pytest.mark.parametrize("case", [
     "third_failure", "day", "unknown", "zero", "no_delay", "delay", "server_delay",
-    "unconfirmed", "rejected_facts", "live_fetch", "first_only",
+    "unconfirmed", "rejected_facts", "live_fetch", "first_only", "third_delay",
+    "invalid_delay", "quota_and_delay", "delay_after_rejection",
 ])
 def test_owner_provider_recovery_is_bounded_and_only_for_interrupted_reviews(engine, case):
     raw_id = _manual_draft(engine, "policy_requires_human_review", ownership="media")
@@ -661,6 +697,12 @@ def test_owner_provider_recovery_is_bounded_and_only_for_interrupted_reviews(eng
     error.phase = "http_error_5xx"
     error.transient_http = case != "unconfirmed"
     error.server_delay = case == "server_delay"
+    if case in ("third_delay", "invalid_delay", "quota_and_delay", "delay_after_rejection"):
+        error.transient_http = False
+        error.server_delay = True
+        error.delay_within_30m = 1 if case == "invalid_delay" else True
+        if case == "quota_and_delay":
+            error.quota = {"retry_seconds": 120}
     if case in {"day", "unknown", "zero", "no_delay", "delay"}:
         error.phase = "http_error_429"
         error.quota = {"retry_seconds": {"no_delay": 0, "delay": 3600}.get(case, 30),
@@ -671,13 +713,14 @@ def test_owner_provider_recovery_is_bounded_and_only_for_interrupted_reviews(eng
     def unavailable(_):
         raise error
 
-    broken = InterruptedReview("independent_utility", error, reject=case == "rejected_facts")
+    broken = InterruptedReview("independent_utility", error,
+                               reject=case in ("rejected_facts", "delay_after_rejection"))
     for minute in (0, 30, 60, 90):
         live = unavailable if case == "live_fetch" or case == "first_only" and minute else _live
         result = prepare_owner_decision_holds(
             engine, broken, live, now=NOW + timedelta(minutes=minute),
         )
-        expected = minute < 60 or (minute == 60 and case == "third_failure")
+        expected = minute < 60 or (minute == 60 and case in ("third_failure", "third_delay"))
         assert result == {"prepared": 0, "blocked": int(expected)}
     with Session(engine) as session:
         assert "_package" not in session.get(EditorialRun, raw_id).outcome

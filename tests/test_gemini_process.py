@@ -31,16 +31,69 @@ def test_transient_response_flag_excludes_server_delays(status, headers, eligibl
     assert error.value.server_delay is bool(headers)
 
 
+@pytest.mark.parametrize("status,headers,within", [
+    (500, {"Retry-After": "0"}, True), (503, {"Retry-After": "1800"}, True),
+    (502, {"Retry-After-Ms": "1800000"}, True), (504, {"Retry-After-Ms": "91"}, True),
+    (503, {"Retry-After": "1801"}, False), (503, {"Retry-After-Ms": "1800001"}, False),
+    (503, {"Retry-After": "-1"}, False), (503, {"Retry-After": "15, 30"}, False),
+    (503, {"Retry-After": "2026-12-16"}, False), (503, {"Retry-After": ""}, False),
+    (503, {"Retry-After": "1", "Retry-After-Ms": "500"}, False),
+    (503, {"Retry-After": "2" * 5000}, False), (501, {"Retry-After": "4"}, False),
+    (403, {"Retry-After": "4"}, False), (429, {"Retry-After": "4"}, False),
+])
+def test_server_delay_for_later_review_never_permits_instant_retry(status, headers, within):
+    import httpx
+
+    from relocant_media.ai.gemini_process import GeminiHTTPRejected, _trace_response
+
+    with pytest.raises(GeminiHTTPRejected) as error:
+        _trace_response(httpx.Response(status, headers=headers))
+    assert error.value.server_delay and not error.value.transient_http
+    assert error.value.delay_within_30m is within
+
+
+def test_delay_worker_only_transmits_confirmation_and_never_header_value(monkeypatch, capsys):
+    import io
+    from types import SimpleNamespace
+
+    import httpx
+    from google import genai
+
+    from relocant_media.ai.gemini_process import _trace_response, _worker_main
+
+    def fail(**kwargs):
+        _trace_response(httpx.Response(503, headers={"Retry-After-Ms": "1734123"}))
+
+    client = SimpleNamespace(interactions=SimpleNamespace(create=fail), close=lambda: None)
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: client)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(dict(
+        api_key="test-key", model="test-model", http_timeout_ms=300000, **ARGS))))
+    with pytest.raises(SystemExit) as stopped:
+        _worker_main()
+    logs = capsys.readouterr()
+    assert stopped.value.code == 1 and "1734123" not in logs.out + logs.err
+    assert json.loads(logs.out) == {"error_type": "GeminiHTTPRejected", "server_delay": True,
+                                    "delay_within_30m": True, "quota": {}}
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args, 1, logs.out, logs.err))
+    with pytest.raises(GeminiWorkerError) as error:
+        IsolatedGeminiProvider("test-key", model="test-model").generate_json(**ARGS)
+    assert error.value.delay_within_30m and error.value.server_delay
+    assert not error.value.transient_http
+
+
 def test_server_delay_disables_retry_even_if_worker_report_is_inconsistent(monkeypatch):
     def delayed(*args, **kwargs):
         return subprocess.CompletedProcess(args, 1, json.dumps({
             "error_type": "GeminiHTTPRejected", "server_delay": True, "transient_http": True,
+            "delay_within_30m": True,
         }), '{"phase":"http_error_5xx"}')
 
     monkeypatch.setattr(subprocess, "run", delayed)
     with pytest.raises(GeminiWorkerError) as error:
         IsolatedGeminiProvider("test-key", model="test-model").generate_json(**ARGS)
     assert error.value.server_delay and not error.value.transient_http
+    assert not error.value.delay_within_30m
 
 
 def test_hung_sdk_worker_is_killed_within_total_deadline(monkeypatch):
