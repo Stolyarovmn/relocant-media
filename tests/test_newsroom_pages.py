@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
 
 from relocant_media.ops.newsroom_export import snapshot
@@ -135,6 +135,42 @@ def test_public_projection_is_read_only_and_does_not_leak_private_material() -> 
         after = [(r.raw_item_id, r.delivery_status, r.outcome)
                  for r in session.scalars(select(EditorialRun))]
         assert before == after
+
+
+def test_projection_reads_anchors_in_one_batch_even_without_editorial_run() -> None:
+    def measured(count: int) -> int:
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            session.add(Source(id="official", city="belgrade", name="official",
+                               url="https://example.org/", source_type="news",
+                               trust=Decimal("1"), ownership="official"))
+            session.flush()
+            for number in range(count):
+                session.add(RawItem(source_id="official", external_id=str(number),
+                    url=f"https://example.org/{number}", title=f"Notice {number}",
+                    body=f"PRIVATE_BODY {number}", published_at=datetime.now(UTC)))
+            session.commit()
+        reads = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def record(conn, cursor, statement, params, context, many):
+            if statement.lstrip().startswith("SELECT"):
+                reads.append(statement)
+
+        try:
+            with Session(engine) as session:
+                result = snapshot(ROOT, session)
+                items = result["cities"][0]["items"]
+                assert len(items) == count
+                assert {row["title"] for row in items} == {f"Notice {n}" for n in range(count)}
+                assert all(row["reviews"] == [] for row in items)
+                assert "PRIVATE_BODY" not in json.dumps(result)
+                return len(reads)
+        finally:
+            engine.dispose()
+
+    assert measured(1) == measured(50)
 
 
 def test_cli_missing_database_does_not_create_queue(tmp_path: Path) -> None:

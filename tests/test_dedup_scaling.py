@@ -53,7 +53,8 @@ def test_dense_same_source_parses_numeric_facts_once_per_snapshot(
         return original(value, year)
 
     monkeypatch.setattr(dedup, "numeric_facts", counted)
-    items = [candidate(number) for number in range(180)]
+    items = [replace(candidate(number), body=f"Linije 12 i 17. Objekat {number + 1000}.")
+             for number in range(180)]
     assert len(dedup.cluster_events(items)) == len(items)
     assert calls == len(items)
 
@@ -155,3 +156,50 @@ def test_replaced_candidate_does_not_inherit_cached_text_or_facts() -> None:
     revision = replace(second, url=second.url + "?__source_revision=next")
     assert not dedup.same_event(first, revision)
     assert dedup.same_event(first, second)
+
+
+def test_dense_news_without_transport_skips_pairs_and_facts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("Для этих заголовков нет оснований сравнивать пары или разбирать факты")
+
+    items = [
+        replace(candidate(number),
+                title=" ".join(f"тема{number}слово{word}" for word in range(6)))
+        for number in range(500)
+    ]
+    monkeypatch.setattr(dedup, "same_event", unexpected)
+    monkeypatch.setattr(dedup, "numeric_facts", unexpected)
+    assert len(dedup.cluster_events(items)) == len(items)
+
+
+def test_same_source_shortcut_does_not_skip_exact_or_cross_source_matches() -> None:
+    first = candidate(1)
+    same_url = replace(candidate(2), url=first.url)
+    same_hash = replace(candidate(3), content_sha256=first.resolved_content_sha256)
+    different = replace(candidate(4), source_id="other", title=first.title,
+                        body=first.body + " Важное сообщение.")
+    assert not first._can_be_transport_reprint
+    assert dedup.cluster_events([different, same_hash, first, same_url]) == [
+        [first, same_url, same_hash, different]
+    ]
+
+
+@pytest.mark.parametrize(("source", "body"), [
+    ("city_beograd_news", "Linija 17, osim stajališta Trg"),
+    ("feed", "Privremena promena: 17, 18, 19"),
+    ("feed", "Ｌｉｎｉｊｅ 17 i 18"),
+    ("feed", "Linije 17 i 18" + " " * 9000),
+])
+def test_transport_index_includes_each_rule_and_expires_cleanly(source: str, body: str) -> None:
+    first = candidate(1)
+    assert not first._can_be_transport_reprint
+    route = replace(first, source_id=source, body=body)
+    assert route._can_be_transport_reprint
+    other = replace(candidate(2), source_id=source, body=body + " Izmena")
+    later = replace(candidate(3, day=3), source_id=source)
+    items = [route, other, later]
+    result = [[row.raw_item_id for row in group] for group in dedup.cluster_events(items)]
+    assert result == naive_clusters(items)
+    assert not replace(route, body="Nova vest")._can_be_transport_reprint

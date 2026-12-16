@@ -10,6 +10,7 @@ from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
 LARGE_QUEUE = 10
 MAX_EXTRA_PASSES = 3
 SERIES_WINDOW = timedelta(minutes=22)
+URGENT_RECOVERY_WINDOW = timedelta(minutes=25)
 PASS_DELAY = timedelta(minutes=4)
 
 
@@ -40,10 +41,12 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
         return False
     done = series.get("done")
     kind = series.get("kind")
+    urgent = kind == "urgent_after_recheck"
     if (type(done) is not int or not 0 <= done < MAX_EXTRA_PASSES
-            or kind not in ("backlog", "recheck", "reserve", "after_recheck")
+            or kind not in ("backlog", "recheck", "reserve", "after_recheck",
+                            "urgent_after_recheck")
             or (kind in ("recheck", "reserve") and done)
-            or (kind == "after_recheck" and done != 1)
+            or ((urgent or kind == "after_recheck") and done != 1)
             or (kind == "reserve" and not valid_reserve_target(series.get("target")))):
         return False
     try:
@@ -51,8 +54,10 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
     except (KeyError, ValueError, TypeError):
         return False
     delay = timedelta(minutes=10) if kind == "recheck" else PASS_DELAY
+    window = URGENT_RECOVERY_WINDOW if urgent else SERIES_WINDOW
     return (last.tzinfo is not None and full <= last < intake <= now
-            and now - last >= delay and now - full < SERIES_WINDOW)
+            and (not urgent or timedelta(minutes=10) <= last - full < SERIES_WINDOW - PASS_DELAY)
+            and now - last >= delay and now - full < window)
 
 
 def isolated_format(report: dict[str, Any]) -> bool:
@@ -125,13 +130,33 @@ def settled_reserve(report: dict[str, Any], calls: list[Any]) -> list[int] | Non
     return [run_id, hosted["model_calls"]]
 
 
+def ranked_reserve_balance(
+    report: dict[str, Any], calls: list[Any], target: list[int],
+) -> list[int] | None:
+    """Один 429 при ранжировании, полностью завершённый резерв и второй пакет."""
+    hosted = report.get("hosted_gpt_fallback")
+    if (len(target) <= 6 or target != ranked_quota_target(report)
+            or len(report["processing_errors"]) != 1 or report.get("deferred_audit_ids")
+            or not isinstance(hosted, dict) or hosted.get("status") != "processed"
+            or not _ranked_quota_verified(report, calls, hosted)
+            or hosted["model_calls"] >= MAX_CALLS):
+        return None
+    return [target[0], hosted["model_calls"]]
+
+
 def previous_reserve_calls(state: dict[str, Any]) -> int | None:
     series = state.get("queue_series")
     last = state.get("last_cycle")
-    if (not isinstance(series, dict) or series.get("kind") != "recheck"
+    if (not isinstance(series, dict) or series.get("kind") not in ("recheck", "reserve")
             or series.get("done") != 0 or series.get("full") != state.get("last_editorial_at")
             or not isinstance(last, dict) or type(last.get("run_id")) is not int):
         return None
+    if series["kind"] == "reserve":
+        target = series.get("target")
+        if (not valid_reserve_target(target) or not isinstance(target, list)
+                or target[0] != last["run_id"] or len(target) <= 6
+                or series.get("last") != series.get("full") or last.get("queue_only")):
+            return None
     recorded = series.get("settled_reserve")
     hosted = last.get("hosted_gpt_fallback")
     if (not isinstance(recorded, list) or len(recorded) != 2
@@ -327,6 +352,25 @@ def verified_outage_target(report: dict[str, Any], calls: list[Any]) -> list[int
     return target
 
 
+def _venue_review_held(row: dict[str, Any], sequence: list[str]) -> bool:
+    """Учет завершённой работы GPT только для запуска других тем после 429."""
+    if (row.get("status") != "human_review" or row.get("lifecycle_state") != "waiting"
+            or row.get("reason") != "event_place_requires_verification"
+            or row.get("lifecycle_reason") != row["reason"]
+            or sequence[:4] != ["rank", "claims", "verify", "draft"]):
+        return False
+    # Обе проверки должны относиться к последней редакции текста.
+    reviews: set[str] = set()
+    for task in sequence[4:]:
+        if task == "repair_draft":
+            reviews.clear()
+        elif task in ("independent_facts", "independent_utility"):
+            reviews.add(task)
+        else:
+            return False
+    return reviews == {"independent_facts", "independent_utility"}
+
+
 def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                            hosted: dict[str, Any]) -> bool:
     """Gemini остановился на оценке. Резерв ответил, незавершённых захватов нет."""
@@ -344,7 +388,9 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                  and {"independent_facts", "independent_utility"} <= set(sequence))
         closed = (row.get("status") in ("human_review", "blocked", "skipped")
                   and row.get("lifecycle_state") == "blocked")
-        if sequence[:1] != ["rank"] or not (ready or closed or _assigned_decision(row, tasks)):
+        if sequence[:1] != ["rank"] or not (
+                ready or closed or _assigned_decision(row, tasks)
+                or _venue_review_held(row, sequence)):
             return False
     errors = report["processing_errors"]
     pending = {error["raw_item_id"] for error in errors}
@@ -376,9 +422,17 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
             or primary[-1].get("task") != "rank" or primary[-1].get("status") != "failed"):
         return False
     failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
-    return (all(c.get("status") == "failed" and c.get("task") != "audit_rejection"
-                for c in failed)
-            and [c.get("error_phase") for c in failed] == [e["error_phase"] for e in errors])
+    if any(c.get("status") != "failed" or not c.get("task") for c in failed):
+        return False
+    # Сбой перепроверки отказа регистрируется отдельно от ошибок обработки.
+    # В pending остались только точные номера без захвата при исчерпании лимита.
+    audits = [c for c in failed if c["task"] == "audit_rejection"]
+    if audits or report.get("deferred_audit_ids"):
+        if (not audits or any(c.get("error_phase") != "http_error_5xx" for c in audits)
+                or not _confirmed_audits(report, rows, len(audits), tasks, pending)):
+            return False
+    phases = [c.get("error_phase") for c in failed if c["task"] != "audit_rejection"]
+    return phases == [e["error_phase"] for e in errors]
 
 
 def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
@@ -425,10 +479,24 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
     if (hosted.get("stop_reason") != "call_budget"
             or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS):
         return None
-    pending = [i for i in offered if i not in tasks]
+    # Не смешиваем пропуск по времени с остановкой по числу вызовов.
+    # В повтор идут только незахваченные позиции из подтверждённого остатка.
+    omitted = hosted.get("omitted")
+    if not isinstance(omitted, dict):
+        return None
+    expired = {i for i in offered if i not in tasks and omitted.get(str(i)) == "deadline"}
+    if expired:
+        sizes = [min(5, len(group) - pos) for pos in range(0, len(group), 5)]
+        if (type(report.get("quota_deferred_count")) is not int
+                or report["quota_deferred_count"] != len(offered)
+                or hosted.get("packet_sizes") != sizes):
+            return None
+    pending = [i for i in offered if i not in tasks and i not in expired]
     target = [report.get("run_id", 0), *pending]
+    expected = {str(i): "reserve_stopped" for i in pending}
+    expected.update({str(i): "deadline" for i in expired})
     if (not valid_reserve_target(target)
-            or hosted.get("omitted") != {str(i): "reserve_stopped" for i in pending}
+            or omitted != expected
             or type(hosted.get("not_started_count")) is not int
             or hosted["not_started_count"] != len(pending)):
         return None
@@ -618,11 +686,19 @@ def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: in
         if raw_id in stopped:
             continue
         matches = [row for row in materials if row.get("raw_item_id") == raw_id]
-        if (len(matches) != 1 or type(matches[0]["raw_item_id"]) is not int
-                or (matches[0].get("lifecycle_state") != "blocked"
-                    and not _assigned_decision(matches[0], tasks)
-                    and not ((stopped or _complete_reserve(report["hosted_gpt_fallback"], tasks))
-                             and _evidence_held(matches[0], tasks)))):
+        if len(matches) != 1 or type(matches[0]["raw_item_id"]) is not int:
+            return False
+        row = matches[0]
+        if row.get("lifecycle_state") == "blocked" or _assigned_decision(row, tasks):
+            continue
+        complete = _complete_reserve(report["hosted_gpt_fallback"], tasks)
+        if (stopped or complete) and _evidence_held(row, tasks):
+            continue
+        # Оценка и её коррекция не дали обоснования. Карточка остаётся
+        # на проверке. Сверяем завершение всего пакета и обе оценки.
+        if not (complete and tasks.get(raw_id) == ["rank", "rank"]
+                and row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting"
+                and row.get("reason") == row.get("lifecycle_reason") == "selection_brief_missing"):
             return False
     return True
 
@@ -691,6 +767,21 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                             and _closed_after_last_attempt(error, row, tasks)))
                         for row in materials)
                     for error in errors))
+
+
+def confirmed_owner_handoff(report: dict[str, Any], calls: list[Any], key: int) -> bool:
+    """Одна тема из проверочного прохода осталась на подготовке к согласованию."""
+    hosted = report.get("hosted_gpt_fallback")
+    if (report.get("queue_only") is not True or report.get("queue_first") is not True
+            or report.get("scope_limited") is not True or not isinstance(hosted, dict)):
+        return False
+    rows = hosted.get("materials")
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("raw_item_id") != key or rows[0].get("lifecycle_state") != "waiting"):
+        return False
+    tasks = _reserve_tasks(hosted, calls)
+    return (_complete_reserve(hosted, tasks) and _assigned_decision(rows[0], tasks)
+            and tasks[key] == ["rank", "claims", "verify", "draft"])
 
 
 def completed_recheck(report: dict[str, Any], calls: list[Any], reason: str) -> bool:

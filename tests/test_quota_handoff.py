@@ -475,6 +475,76 @@ def test_rank_quota_with_completed_reserve_and_pending_fresh_topics():
     assert not reserve_target(report, calls)
 
 
+def test_rank_quota_keeps_venue_and_audit_on_hold_while_reviewing_other_media(tmp_path):
+    # №22921. Три ошибки ранжирования, отдельный отказ перепроверки и 429.
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    calls = []
+    for task in ("batch_preselect", "-rank", "-rank", "rank", "-audit_rejection",
+                 "audit_rejection", "rank", "rank", "rank", "-rank", "rank", "rank", "-rank"):
+        calls.append({"provider": "gemini", "task": task.lstrip("-"), "status": "completed"})
+        if task.startswith("-"):
+            calls[-1].update(status="failed", error_phase="http_error_5xx")
+    calls[-1]["error_phase"] = "http_error_429"
+    primary_count = len(calls)
+    rows = []
+    for key, extra in enumerate((
+        ["claims", "verify", "draft", "draft"], ["claims", "verify", "draft"],
+        ["rank"], ["claims", "verify", "draft", "independent_facts", "independent_utility",
+                   "repair_draft", "independent_facts", "independent_facts", "independent_utility"],
+    ), 1):
+        rows.append({"raw_item_id": key, "call_count": len(extra) + 1,
+                     "call_offset": len(calls) - primary_count,
+                     "status": "human_review", "reason": "policy_requires_human_review",
+                     "lifecycle_state": "waiting",
+                     "lifecycle_reason": "waiting_for_owner_review_preparation"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in ["rank", *extra])
+    rows[2].update(status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+                   lifecycle_reason="separate_publication_approval_required")
+    rows[3].update(reason="event_place_requires_verification",
+                   lifecycle_reason="event_place_requires_verification")
+    hosted = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "materials": rows, "model_calls": 21, "packet_sizes": [5, 1],
+              "not_started_count": 2, "omitted": {"5": "reserve_stopped", "10": "reserve_stopped"}}
+    report = {"run_id": 300, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 157,
+              "gpt_deferred_count": 0, "processed_raw_item_ids": list(range(5, 10)),
+              "quota_fallback_ids": [10], "quota_deferred_count": 1, "quota_fallback_count": 1,
+              "lifecycle_fallback_ids": [5], "deferred_audit_ids": [5],
+              "processing_errors": [
+                  {"raw_item_id": key, "error_type": "GeminiWorkerError",
+                   "error_phase": "http_error_429" if key == 4 else "http_error_5xx"}
+                  for key in range(1, 5)],
+              "batch_preselection": {"status": "ranked", "submitted_count": 27,
+                  "selected_ids": [1, 2, 3, 4, 7, 8], "media_extension_ids": [9, 10],
+                  "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 30))},
+              "hosted_gpt_fallback": hosted}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": NOW.isoformat()}
+    assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    assert ready["queue_series"]["target"] == [300, *range(11, 21)]
+    assert rows[3]["lifecycle_state"] == "waiting"
+    for change in ({"deferred_audit_ids": []}, {"deferred_audit_ids": [6]},
+                   {"deferred_audit_ids": [5, 5]}, {"lifecycle_fallback_ids": [6]},
+                   {"processed_raw_item_ids": [6, 7, 8, 9]}):
+        assert not reserve_target({**report, **change}, calls)
+    for change in ({"stop_reason": "time_budget"}, {"not_started_count": 1},
+                   {"omitted": {"6": "reserve_stopped", "10": "reserve_stopped"}}):
+        assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    for index, change in ((4, {"error_phase": "http_error_429"}), (4, {"task": "rank"}),
+                          (1, {"error_phase": "other"}), (-1, {"status": "failed"}),
+                          (-1, {"task": "independent_facts"}), (-1, {"task": "repair_draft"}),
+                          (-3, {"task": "claims"})):
+        modified = calls.copy()
+        modified[index] = {**modified[index], **change}
+        assert not reserve_target(report, modified)
+    assert not reserve_target(report, calls[:4] + calls[5:])
+    rows[3]["lifecycle_reason"] = "processing_error"
+    assert not reserve_target(report, calls)
+
+
 def _rank_quota_calls(report):
     calls = [{"provider": "gemini", "task": task, "status": "completed"}
              for task in ("batch_preselect", "rank")]
@@ -779,3 +849,336 @@ def test_cooldown_never_spends_primary_attempt_or_exports_unregistered_material(
         state = lifecycle_state(session, 1, now=NOW)
         assert state["attempts"] == 0 and state["fallback_attempts"] == 1
         assert session.get(EditorialRun, 1).delivery_status == "pending"
+
+
+def test_ranked_quota_balance_bound_to_full_cycle_and_complete_records(tmp_path):
+    # №22985. Один 429, 13 вызовов на семь решений. В запасе 11 из 24.
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import previous_reserve_calls, ranked_reserve_balance
+
+    calls = [{"provider": "gemini", "task": task, "status": "completed"}
+             for task in ("batch_preselect", "rank")]
+    calls.append({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": "http_error_429"})
+    rows = []
+    for key in range(2, 9):
+        tasks = ["rank"] if key < 7 else ["rank", "claims", "verify", "draft"]
+        rows.append({"raw_item_id": key, "call_offset": len(calls)-3, "call_count": len(tasks),
+                     "status": "skipped" if key < 7 else "human_review",
+                     "reason": "ranking_rejected" if key < 7 else "policy_requires_human_review",
+                     "lifecycle_state": "blocked" if key < 7 else "waiting",
+                     "lifecycle_reason": "fallback_editorial_rejection" if key < 7
+                     else "waiting_for_owner_review_preparation"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in tasks)
+    hosted = {"status": "processed", "materials": rows, "model_calls": 13,
+              "packet_sizes": [5, 2]}
+    report = {"run_id": 85, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 80,
+              "gpt_deferred_count": 0, "processed_raw_item_ids": [1],
+              "quota_fallback_ids": list(range(3, 9)), "quota_deferred_count": 6,
+              "quota_fallback_count": 6, "hosted_gpt_fallback": hosted,
+              "processing_errors": [{"raw_item_id": 2, "error_type": "GeminiWorkerError",
+                                     "error_phase": "http_error_429"}],
+              "batch_preselection": {"status": "ranked", "submitted_count": 25,
+                  "selected_ids": list(range(1, 9)), "full_review_ids": list(range(1, 9)),
+                  "deferred_ids": list(range(9, 26))}}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": NOW.isoformat(),
+             "last_cycle": {"run_id": 85, "hosted_gpt_fallback": hosted}}
+    assert _schedule_queue(state, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    series = state["queue_series"]
+    target = [85, *range(9, 19)]
+    assert series["target"] == target and series["settled_reserve"] == [85, 13]
+    assert previous_reserve_calls(state) == 13
+    for change in ({"target": [86, *target[1:]]}, {"done": 1}, {"target": target[:6]},
+                   {"target": [85, *([9]*10)]}, {"last": "mismatch"}, {"settled_reserve": [85, 6]}):
+        assert previous_reserve_calls({**state, "queue_series": {**series, **change}}) is None
+    for change in ({"model_calls": 12}, {"status": "failed"}, {"not_started_count": 1},
+                   {"materials": rows[:-1]}, {"stop_reason": "call_budget"}):
+        damaged = {**report, "hosted_gpt_fallback": {**hosted, **change}}
+        assert ranked_reserve_balance(damaged, calls, target) is None
+    assert ranked_reserve_balance(report, calls[:-1], target) is None
+    assert ranked_reserve_balance(report, calls, target[:-1]) is None
+
+
+def test_ranked_extra_only_after_five_decisions_with_same_unstarted_group():
+    # №22991. После 19 вызовов в первом пакете осталось пять вызовов и пять тем.
+    ids = tuple(range(9, 19))
+    report = {"queue_only": True, "processed_raw_item_ids": [], "processing_errors": [],
+              "lifecycle_fallback_ids": list(ids)}
+    rows = []
+    offset = 0
+    for key, size in zip(ids[:5], (6, 4, 1, 4, 4), strict=True):
+        rows.append({"raw_item_id": key, "status": "human_review" if size > 1 else "skipped",
+                     "lifecycle_state": "blocked", "call_count": size, "call_offset": offset})
+        offset += size
+    tail = list(ids[5:])
+    check = hosted_gpt_fallback._confirmed_tail
+    assert check(report, rows, tail, 19, ids)
+    assert not check(report, rows, tail, 19)
+    for change in ({"queue_only": False}, {"queue_first": True}, {"processing_errors": [{}]},
+                   {"lifecycle_fallback_ids": list(ids[:-1])}, {"processed_raw_item_ids": [1]}):
+        assert not check({**report, **change}, rows, tail, 19, ids)
+    for damaged in (tail[:-1], [*tail[1:], 9], [*tail[1:], 44], [*tail[1:], tail[1]]):
+        assert not check(report, rows, damaged, 19, ids)
+    for change in ({"call_offset": 1}, {"status": "failed"}, {"lifecycle_state": "processing"}):
+        assert not check(report, [{**rows[0], **change}, *rows[1:]], tail, 19, ids)
+    assert not check(report, rows, tail, 18, ids)
+
+
+@pytest.mark.parametrize(("previous", "expected"), [(0, 5), (13, 8)])
+def test_ranked_media_uses_only_balance_before_claiming_second_batch(
+    database, tmp_path, monkeypatch, previous, expected,
+):
+    now = datetime.now(NOW.tzinfo) - timedelta(minutes=8)
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for key in range(11, 21):
+            session.add(RawItem(id=key, source_id=media.id, external_id=f"article-{key}",
+                title=f"Vest broj {key}", url=f"https://nova.rs/vesti/{key}/",
+                body=f"Detalji sektora {key}", published_at=now, published_at_precision="instant",
+                ingested_at=now))
+            session.flush()
+            lifecycle_state(session, key, now=now)
+        origin = SchedulerRun(task_key="editorial-primary:belgrade", task_type="editorial_primary",
+            city="belgrade", status="partial", scheduled_for=now, started_at=now, finished_at=now,
+            details={})
+        session.add(origin)
+        session.flush()
+        run_id = origin.id
+        origin.details = {
+            "run_id": run_id, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 80,
+            "window": {"since": (now-timedelta(hours=24)).isoformat(), "until": now.isoformat()},
+            "gpt_deferred_count": 0, "processed_raw_item_ids": [1],
+            "processing_errors": [{"raw_item_id": 2, "error_type": "GeminiWorkerError",
+                                   "error_phase": "http_error_429"}],
+            "batch_preselection": {"status": "ranked", "submitted_count": 12,
+                "selected_ids": [1, 2], "full_review_ids": [1, 2],
+                "deferred_ids": list(range(11, 21))},
+        }
+        session.commit()
+
+    clients = []
+    started = []
+
+    def reject(engine, key, *args, **kwargs):
+        costs = (6, 4, 1, 4, 4, 5, 5, 5, 5, 5)
+        clients[0].calls += costs[len(started)]
+        started.append(key)
+        outcome = {"status": "skipped", "reason": "ranking_rejected",
+                   "ranking": {"category": "politics"}}
+        with Session(engine) as session:
+            session.add(EditorialRun(raw_item_id=key, outcome=outcome,
+                                     evidence={}, delivery_status="pending"))
+            session.commit()
+        return {"raw_item_id": key, **outcome}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Запрещены сбор, вызовы внешних моделей и доставка")
+
+    output = tmp_path / "reserve"
+    monkeypatch.setenv("DATABASE_URL", str(database.url))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    monkeypatch.setenv("EDITORIAL_SEND_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_MODEL", "fake-model")
+    monkeypatch.setattr(server_cycle, "collect_sources", forbidden)
+    monkeypatch.setattr(server_cycle.IsolatedGeminiProvider, "generate_json", forbidden)
+    monkeypatch.setattr(server_cycle, "publish_pending", forbidden)
+    monkeypatch.setattr(OpenAIResponsesProvider, "generate_json", forbidden)
+    monkeypatch.setattr(OpenAIResponsesProvider, "check_access", lambda s: clients.append(s))
+    monkeypatch.setattr(server_cycle, "prepare_reviewed", reject)
+    monkeypatch.setattr(sys, "argv", ["server-cycle", "--queue-only", "--output", str(output),
+        "--queue-prior-calls", str(previous), "--queue-reserve", str(run_id),
+        *map(str, range(11, 21))])
+    server_cycle.main()
+    result = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
+    assert result["reserve_from_ranked"] and not result["sent_message_ids"]
+    hosted = result["hosted_gpt_fallback"]
+    assert hosted["packet_sizes"] == [5, 5]
+    assert hosted["stop_reason"] == "call_budget"
+    assert len(set(started)) == len(started) == expected
+    assert hosted["not_started_count"] == 10 - expected
+    assert hosted.get("call_limit", 24) == (35 if previous else 24)
+    assert hosted["model_calls"] == (34 if previous else 19)
+    assert previous + hosted["model_calls"] <= 48
+    with Session(database) as session:
+        for key in set(range(11, 21)) - set(started):
+            state = lifecycle_state(session, key, now=datetime.now(NOW.tzinfo))
+            assert state["attempts"] == state["fallback_attempts"] == 0
+            assert state["deadline_at"] == (now + MATERIAL_TTL).isoformat()
+
+
+def _seed_unstarted_quota(database, count=1):
+    from relocant_media.services.material_lifecycle import defer_for_quota
+
+    keys = list(range(2, 2 + count))
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for i in keys:
+            at = NOW - timedelta(minutes=22+i)
+            session.add(RawItem(id=i, source_id=media.id, external_id=f"quota-{i}",
+                title=f"Vest broj {i}", url=f"https://nova.rs/test/{i}/",
+                body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
+                ingested_at=at))
+            session.flush()
+            lifecycle_state(session, i, now=at)
+            assert defer_for_quota(session, i, now=NOW, seconds=86400, offer_fallback=True)
+        run = SchedulerRun(
+            task_key="editorial-primary:belgrade", task_type="editorial_primary",
+            city="belgrade", status="partial", scheduled_for=NOW,
+            started_at=NOW-timedelta(seconds=35), finished_at=NOW,
+            details={"quota_fallback_ids": keys, "quota_fallback_count": len(keys),
+                     "queue_only": True, "processing_errors": [],
+                     "window": {"since": (NOW-timedelta(hours=6)).isoformat(),
+                                "until": NOW.isoformat()}},
+        )
+        session.add(run)
+        session.commit()
+        return run.id
+
+
+def test_fresh_request_for_unstarted_quota_after_four_hours(database, tmp_path, monkeypatch):
+    # №22984. Пауза до конца срока, первое предложение осталось без вызова.
+    from relocant_media.services.gpt_fallback import (
+        FallbackValidationError,
+        renew_quota_media,
+        validate_fallback_candidate,
+    )
+
+    origin = _seed_unstarted_quota(database)
+    later = NOW + timedelta(hours=4, minutes=22)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return later
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, later, fallback_enabled=True)
+    args = dict(current_only=True, minimum_response_time=timedelta(minutes=5))
+    with Session(database) as session:
+        old = build_hosted_requests(session, now=NOW, cycle_id=origin,
+                                    selection=HostedSelection(), **args)[0]
+        assert not pending_gpt_ids(session, now=later)
+        assert not renew_quota_media(session, now=NOW+timedelta(hours=4), slots=1)
+        assert renew_quota_media(session, now=later, slots=1) == [2]
+        before = lifecycle_state(session, 2, now=later)
+        assert before["next_attempt_at"] == before["deadline_at"]
+
+    def sweep():
+        current = runtime.reconcile()
+        return list(current.due_ids), set(current.excluded_ids) | {1}
+
+    def run(name, enabled=True, extra=False):
+        return primary_cycle.run_cycle(
+            database, city="belgrade", output=tmp_path / name, now=later,
+            ingest=lambda: {"failures": 0, "queue_only": extra}, close_window=not extra,
+            process=lambda _: pytest.fail("Пауза Gemini ещё действует"),
+            lifecycle_due=sweep, refresh_until=True, renew_unstarted=enabled,
+        )
+
+    for report in (run("off", enabled=False), run("extra", extra=True)):
+        assert "renewed_quota_media_count" not in report
+    report = run("full")
+    assert report["status"] == "PRIMARY_PARTIAL", report
+    assert report["renewed_quota_media_count"] == 1 and report["lifecycle_fallback_ids"] == [2]
+    assert "renewed_quota_media_count" not in run("next")
+    with Session(database) as session:
+        assert lifecycle_state(session, 2, now=later) == before
+        with pytest.raises(FallbackValidationError):
+            validate_fallback_candidate(session, old, 2, now=later)
+        packets = build_hosted_requests(session, now=later, cycle_id=report["run_id"],
+                                        selection=HostedSelection(), **args)
+        assert len(packets) == 1
+        packet = packets[0]
+        assert [item["raw_item_id"] for item in packet["candidates"]] == [2]
+        assert packet["candidates"][0]["respond_by"] == before["deadline_at"]
+        validate_fallback_candidate(session, packet, 2, now=later)
+        assert hosted_gpt_fallback._claim_fallback(session, 2, now=later)
+        assert lifecycle_state(session, 2, now=later)["fallback_attempts"] == 1
+
+
+def test_quota_renewal_keeps_deadlines_source_and_limits(database):
+    from relocant_media.services.gpt_fallback import renew_quota_media
+    from relocant_media.services.material_lifecycle import _read_record
+    from relocant_media.storage.models import Source
+
+    origin = _seed_unstarted_quota(database, count=3)
+    later = NOW + timedelta(hours=5)
+    with Session(database) as session:
+        def check():
+            return renew_quota_media(session, now=later, slots=3)
+        assert check() == [4, 3, 2]
+        assert renew_quota_media(session, now=later, slots=1) == [4]
+        assert not renew_quota_media(session, now=later, slots=0)
+        assert not renew_quota_media(session, now=later+timedelta(minutes=32), slots=3)
+        record = _read_record(session, 4)
+        previous = record.details
+        for change in ({"next_attempt_at": later.isoformat()}, {"attempts": 1},
+                       {"fallback_attempts": 1}, {"audit_attempts": 1}, {"delivery_attempts": 1},
+                       {"updated_at": later.isoformat()}, {"reason": "comparison_unavailable"},
+                       {"fallback_reply_lease": "busy"}, {"replacement_raw_item_id": 2}):
+            record.details = {**previous, **change}
+            session.flush()
+            assert check() == [3, 2], change
+        record.details = previous
+        raw = session.get(RawItem, 4)
+        raw.url = "https://unregistered.example/article/"
+        session.flush()
+        assert check() == [3, 2]
+        source = session.get(Source, raw.source_id)
+        source.high_risk = True
+        session.flush()
+        assert not check()
+        source.high_risk = False
+        run = session.get(SchedulerRun, origin)
+        run.details = {**run.details, "quota_fallback_ids": [3, 2, 2]}
+        session.flush()
+        assert not check()
+
+
+def test_quota_renewal_yields_to_current_group_and_preserves_packet_cap(
+    database, tmp_path, monkeypatch,
+):
+    from relocant_media.services.gpt_fallback import _failed_ids
+
+    _seed_unstarted_quota(database, count=10)
+    later = NOW + timedelta(hours=4, minutes=22)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return later
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, later,
+        fallback_enabled=True, cooldown_remaining=lambda task: 300)
+    selected = []
+
+    def process(raw_id):
+        selected.append(raw_id)
+        return runtime.process(raw_id, lambda _: pytest.fail("Нет обращения к Gemini на паузе"))
+
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "shared", now=later,
+        ingest=lambda: {"failures": 0}, refresh_until=True,
+        process=process, renew_unstarted=True,
+        lifecycle_due=lambda: ([], set(runtime.reconcile().excluded_ids)),
+    )
+    assert selected == [1] and report["quota_fallback_ids"] == [1], report
+    assert report["renewed_quota_media_count"] == 9
+    with Session(database) as session:
+        run = session.get(SchedulerRun, report["run_id"])
+        assert _failed_ids(run, later) == [1, *range(11, 2, -1)]
+        packets = build_hosted_requests(
+            session, now=later, cycle_id=run.id, current_only=True,
+            selection=HostedSelection(), minimum_response_time=timedelta(minutes=5),
+        )
+        assert [len(p["candidates"]) for p in packets] == [5, 5]
+        keys = [r["raw_item_id"] for p in packets for r in p["candidates"]]
+        assert keys == [1, *range(11, 2, -1)]

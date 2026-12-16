@@ -6,6 +6,7 @@ import json
 import os
 import re
 from collections import Counter
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,11 @@ from sqlalchemy.orm import Session
 from relocant_media.domain.audience import local_reader_interest, local_road_closure
 from relocant_media.domain.dedup import EventCandidate, cluster_events, event_key
 from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE, evidence_freshness
+from relocant_media.domain.media_triage import MediaItem, rotate_media
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.domain.queue_locality import queue_scope_matcher
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
+from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import (
     ReviewedEventInputs,
     _reviewed_event_candidates,
@@ -97,6 +100,7 @@ def select_candidates(
     expanded_pass: bool = False,
     allow_extra_audit_slot: bool = False,
     queue_only: bool = False,
+    media_triage: dict[str, int] | None = None,
     outside_headline_phrases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Only SELECT; the caller supplies a consistent read-only transaction."""
@@ -332,7 +336,16 @@ def select_candidates(
         if crowded:
             backlog_ids = [key for stamp, key in ordinary if stamp > until + MEDIA_LOOKAHEAD]
             backlog_ids = backlog_ids[:MAX_PRIMARY_ITEMS - MIXED_PASS]
-    early_ids = [key for _, key in early_media[:5]] if crowded or len(early_media) >= 5 else []
+    early_limit = 5
+    if crowded and not queue_only:
+        # Собрать следующие позиции до среза. Полный разбор и резерв после
+        # сбоев должны видеть разные темы с ближайшими сроками из тех же 30.
+        cutoff = before_collection + timedelta(minutes=10)
+        at_risk = sum(stamp <= cutoff for stamp, _ in early_media)
+        room = limit // 2 - len(imminent_media)
+        early_limit = max(early_limit, min(room, at_risk))
+    early_ids = [key for _, key in early_media[:early_limit]] if (
+        crowded or len(early_media) >= 5) else []
     protected_ids = (first_local, rescue_id, *pressure_ids)
     reserved: set[int] = set()
     for key in (*protected_ids, *compare_ids, *early_ids, *backlog_ids):
@@ -357,6 +370,48 @@ def select_candidates(
                 continue
             shortlist[index] = representatives[key]
             break
+    if (city == "belgrade" and prioritize_expiring and expanded_pass and newest_first
+            and not queue_only and limit == 30 and allowed_raw_ids is None):
+        # Только первые попытки после строгих проверок. Нельзя вытеснить защищённые
+        # места, предупреждения или событие с несколькими источниками.
+        media = []
+        available = ordinary_media | media_deadlines | local_deadlines
+        screened = sum(
+            key in (first_attempt_deadlines or {}) and source.ownership == "media"
+            and source.source_type == "news_media"
+            for key, (_, source) in by_id.items()
+        )
+        if media_triage is not None:
+            media_triage["screened"] = screened
+        for key, group in representatives.items():
+            item, source = by_id[key]
+            if (key not in available or source.ownership != "media"
+                    or source.source_type != "news_media" or len(group) != 1):
+                continue
+            local_item = key in local_deadlines
+            sport = re.match(r"^https?://[^/?#]+/sport/", item.url, re.I)
+            movable = (
+                key not in reserved and key not in local_closure_ids
+                and available[key] > (urgent_until if local_item else until + MEDIA_LOOKAHEAD)
+                and (not local_item or sport is not None)
+                and not _TRANSPORT_DISRUPTION.search(item.title)
+                and not practical.search(item.title + "\n" + item.body[:500])
+                and not re.search(r"otkaz|odložen|отказ|одложен", item.title, re.I)
+            )
+            media.append(MediaItem(key, item.title, item.body[:500], available[key],
+                                   local_item, movable))
+        if media:
+            history: Iterable[dict[str, Any]] = session.scalars(select(SchedulerRun.details).where(
+                SchedulerRun.task_key == f"editorial-primary:{city}",
+                SchedulerRun.started_at >= until - timedelta(hours=6),
+                SchedulerRun.finished_at <= until,
+            ).order_by(SchedulerRun.started_at.desc(), SchedulerRun.id.desc()).limit(32))
+            swaps, stats = rotate_media(media, [g[0].raw_item_id for g in shortlist], history)
+            if media_triage is not None:
+                media_triage.update(stats)
+            for index, group in enumerate(shortlist):
+                if (replacement := swaps.get(group[0].raw_item_id)) is not None:
+                    shortlist[index] = representatives[replacement]
     candidates = []
     for cluster in shortlist:
         representative = cluster[0]

@@ -108,12 +108,22 @@ def city_snapshot(
             if not source.enabled:
                 row["reason"] = "source_disabled_in_database; original reason not recorded"
     inbox = build_newsroom_inbox(session, city=city, limit=500)
+    # Список до 500 событий уже упорядочен. Не загружаем тела статей
+    # и пакеты доказательств повторно отдельными запросами на каждую строку.
+    ids = [item["anchor_raw_item_id"] for item in inbox["items"]]
+    anchors = {
+        row.id: row for row in session.execute(
+            select(RawItem.id, RawItem.source_id, RawItem.title, RawItem.url,
+                   RawItem.published_at_precision, EditorialRun.delivery_status,
+                   EditorialRun.outcome)
+            .outerjoin(EditorialRun, EditorialRun.raw_item_id == RawItem.id)
+            .where(RawItem.id.in_(ids))
+        )
+    } if ids else {}
     public_items = []
     for item in inbox["items"]:
-        raw = session.get(RawItem, item["anchor_raw_item_id"])
-        assert raw is not None
+        raw = anchors[item["anchor_raw_item_id"]]
         source = sources[raw.source_id]
-        run = session.get(EditorialRun, raw.id)
         # A submission body/title can contain private data. Only official public-source
         # titles are eligible for this public projection; never copy run.outcome wholesale.
         public = {key: item[key] for key in (
@@ -128,7 +138,8 @@ def city_snapshot(
                       published_at_precision=raw.published_at_precision)
         public["url"] = (public_article_url(raw.url, source.url)
                          if source.ownership == "official" else None)
-        package = run.outcome.get("_package", {}) if run else {}
+        outcome = raw.outcome or {}
+        package = outcome.get("_package", {})
         if isinstance(package, dict):
             for review in package.get("reviews", []):
                 if isinstance(review, dict):
@@ -137,8 +148,8 @@ def city_snapshot(
                             "role", "verdict", "score", "reviewed_at", "live_source_checked",
                         )
                     })
-        if run is not None and run.delivery_status == "uncertain":
-            failure = run.outcome.get("_delivery_failure")
+        if raw.delivery_status == "uncertain":
+            failure = outcome.get("_delivery_failure")
             if isinstance(failure, str) and failure in DELIVERY_FAILURES:
                 public["delivery_failure"] = failure
         public_items.append(public)

@@ -1864,7 +1864,7 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
 def _process_hosted_gpt(
     engine: Engine, cycle_id: int, output: Path, key: str, *, skip_raw_id: int | None = None,
     current_only: bool = False, resume_ids: frozenset[int] | None = None,
-    prior_calls: int = 0,
+    prior_calls: int = 0, ranked_ids: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     from relocant_media.ai.openai_responses import MAX_CALLS, MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
@@ -1882,7 +1882,7 @@ def _process_hosted_gpt(
             ),
             check_access=reserve.check_access, can_start=reserve.can_start,
             skip_raw_id=skip_raw_id, current_only=current_only,
-            selection=selection, model_calls=lambda: reserve.calls,
+            selection=selection, model_calls=lambda: reserve.calls, ranked_ids=ranked_ids,
             share_calls=(lambda size: reserve.share_unused_calls(prior_calls, size))
             if prior_calls else None,
         )
@@ -2372,6 +2372,7 @@ def main() -> None:
                     lifecycle.provider_for(selected_id), args.output)),
             lifecycle_due=lifecycle_due,
             lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
+            renew_unstarted=bool(gpt_fallback_enabled and hosted_key),
             first_attempt_deadlines=lambda: first_deadlines,
             offer_waiting_media=lifecycle.offer_waiting_media if hosted_key else None,
             offer_error_media=(
@@ -2428,12 +2429,16 @@ def main() -> None:
                     new_group = (result.get("reserve_from_ranked")
                                  or result.get("reserve_from_outage"))
                     resume_origin = None if new_group else resume
+                    # _reserve_window сверил исходный цикл и состав группы с БД.
+                    ranked_ids = tuple(resume[1:]) if resume and result.get(
+                        "reserve_from_ranked") else ()
                     hosted_report = _process_hosted_gpt(
                         engine, resume_origin[0] if resume_origin else result["run_id"],
                         args.output, hosted_key,
                         skip_raw_id=result.get("queue_isolated_raw_item_id"),
                         current_only=args.queue_first or bool(resume),
-                        prior_calls=args.queue_prior_calls if args.queue_check else 0,
+                        prior_calls=args.queue_prior_calls if args.queue_check or ranked_ids else 0,
+                        ranked_ids=ranked_ids,
                         resume_ids=frozenset(resume_origin[1:]) if resume_origin else None,
                     )
                 except Exception as error:

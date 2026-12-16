@@ -17,6 +17,7 @@ from relocant_media.collectors.bgsaobracaj_notices import SOURCE_ID
 from relocant_media.domain.audience import local_utility_notice, official_water_notice
 from relocant_media.domain.policy import SOURCE_REPLACED_REASON
 from relocant_media.ingestion.persistence import capture_collected_batch, sync_source
+from relocant_media.ops.candidates_cli import select_candidates
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.material_lifecycle import (
     MATERIAL_TTL,
@@ -33,6 +34,7 @@ from relocant_media.services.material_lifecycle import (
     before_attempt,
     before_delivery_attempt,
     can_retry_snapshot,
+    defer_for_quota,
     delivery_failure,
     ensure_not_terminal,
     inherit_lifecycle,
@@ -1029,3 +1031,81 @@ def test_sweep_bulk_loads_5000_synthetic_items_without_n_plus_one(session):
         assert len(statements) <= 4
     finally:
         event.remove(session.bind, "before_cursor_execute", count)
+
+
+@pytest.mark.parametrize(("text", "minutes"), [
+    ("Koncert danas u centru.", 60),
+    ("Концерт 15 декабря 2026", 60),
+    ("Koncert sutra.", 360),
+    ("Koncert danas. Koncert sutra.", 360),
+    ("Город сообщил о планах на следующий год.", 360),
+    ("Radovi u tunelu 15./16.12.2026. od 22:00 do 02:15", 195),
+    ("Radovi u tunelu 15./16.12.2026. od 22:00 do 02:15\nKoncert sutra.", 360),
+])
+def test_media_priority_uses_last_live_event_without_changing_lifetime(session, text, minutes):
+    now = datetime(2026, 12, 15, 22, tzinfo=UTC)
+    source = session.get(Source, "city")
+    source.ownership, source.source_type = "media", "news_media"
+    item = session.get(RawItem, 1)
+    item.title, item.body = "Вести", text
+    item.published_at = item.ingested_at = now
+    session.flush()
+    sweep = sweep_materials(session, city="belgrade", now=now)
+    assert sweep.first_attempt_deadlines == {1: now + timedelta(minutes=minutes)}
+    assert lifecycle_state(session, 1, now=now)["deadline_at"] == (now + MATERIAL_TTL).isoformat()
+    if minutes < 360:
+        end = sweep.first_attempt_deadlines[1]
+        assert 1 in sweep_materials(session, city="belgrade", now=end-timedelta(seconds=1)).due_ids
+        assert 1 not in sweep_materials(session, city="belgrade", now=end).first_attempt_deadlines
+        assert lifecycle_state(session, 1, now=end)["reason"] == "event_expired"
+
+
+def test_summer_event_priority_only_applies_to_first_media_attempt(session):
+    now = datetime(2026, 7, 15, 21, 15, tzinfo=UTC)
+    item = session.get(RawItem, 1)
+    item.title, item.body = "Концерт", "Koncert danas."
+    item.published_at = item.ingested_at = now
+    session.flush()
+    assert sweep_materials(session, city="belgrade", now=now).first_attempt_deadlines == {
+        1: now + MATERIAL_TTL,
+    }
+    source = session.get(Source, "city")
+    source.ownership, source.source_type = "media", "news_media"
+    session.flush()
+    assert sweep_materials(session, city="belgrade", now=now).first_attempt_deadlines == {
+        1: now + timedelta(minutes=45),
+    }
+    assert before_attempt(session, 1, now=now)
+    assert not sweep_materials(session, city="belgrade", now=now).first_attempt_deadlines
+
+
+def test_media_event_priority_survives_quota_without_advancing_retry(session):
+    now = datetime(2026, 12, 15, 21, 45, tzinfo=UTC)
+    source = session.get(Source, "city")
+    source.ownership, source.source_type = "media", "news_media"
+    item = session.get(RawItem, 1)
+    item.title, item.body = "Вести", "Koncert danas."
+    item.published_at = item.ingested_at = now
+    session.flush()
+    sweep_materials(session, city="belgrade", now=now)
+    assert defer_for_quota(session, 1, now=now, seconds=600, offer_fallback=True)
+    assert not sweep_materials(
+        session, city="belgrade", now=now+timedelta(minutes=9),
+    ).first_attempt_deadlines
+    resumed = sweep_materials(session, city="belgrade", now=now+timedelta(minutes=10))
+    assert resumed.resumed_media_ids == {1}
+    assert resumed.first_attempt_deadlines == {1: now + timedelta(minutes=75)}
+    at = now + timedelta(minutes=10)
+    assert lifecycle_state(session, 1, now=at)["deadline_at"] == (now + MATERIAL_TTL).isoformat()
+    for minutes_left in (65, 60, 30):
+        shortlist = select_candidates(
+            session, city="belgrade", since=now-timedelta(hours=1),
+            until=now+timedelta(minutes=75-minutes_left), limit=30,
+            first_attempt_deadlines=resumed.first_attempt_deadlines,
+            prioritize_expiring=True, freshness_timezone="Europe/Belgrade",
+        )
+        assert shortlist["early_media_count"] == int(minutes_left > 30)
+        assert shortlist["media_deadline_count"] == int(minutes_left <= 60)
+        assert shortlist["media_30m_count"] == int(minutes_left <= 30)
+        if minutes_left <= 60:
+            assert shortlist["candidates"][0]["first_attempt_rescue"] == "media"
