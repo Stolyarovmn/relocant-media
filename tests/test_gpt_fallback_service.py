@@ -1400,6 +1400,43 @@ def test_build_request_caps_five_unique_unresolved_candidates(fallback_session):
     assert [row["raw_item_id"] for row in request["candidates"]] == ids[:5]
 
 
+@pytest.mark.parametrize("remaining", [4, 5, 24, 30])
+def test_hosted_reserve_orders_by_real_deadline_before_next_collection(
+        fallback_session, remaining):
+    """№23113. Задание с коротким сроком не должно ждать второго пакета."""
+    from relocant_media.services.material_lifecycle import adopt_fallback_request
+
+    session, _, run = fallback_session
+    keys = _fallback_items(fallback_session, 9)
+    run.details = {
+        "lifecycle_fallback_ids": keys[:4],
+        "processing_errors": [
+            {"raw_item_id": key, "error_type": "GeminiWorkerError"} for key in keys[4:]
+        ],
+    }
+    assert adopt_fallback_request(
+        session, keys[0], now=NOW - timedelta(minutes=30-remaining))
+    assert adopt_fallback_request(session, keys[5], now=NOW - timedelta(minutes=6))
+    session.commit()
+    selection = gpt_fallback.HostedSelection()
+    requests = gpt_fallback.build_hosted_requests(
+        session, now=NOW, cycle_id=run.id, selection=selection, current_only=True,
+        minimum_response_time=timedelta(minutes=5),
+    )
+    ordered = [row["raw_item_id"] for request in requests for row in request["candidates"]]
+    early = [keys[5]]
+    if remaining >= 5:
+        early.insert(0 if remaining < 24 else 1, keys[0])
+    else:
+        assert selection.decisions[keys[0]] == "deadline"
+    assert ordered == early + keys[4:5] + keys[6:] + keys[1:4]
+    assert selection.sizes == [5, len(ordered)-5]
+    assert all(lifecycle_state(session, key, now=NOW)["fallback_attempts"] == 0 for key in keys)
+    # Внешний пакет сохраняет порядок без новой сортировки.
+    external = gpt_fallback.build_request(session, now=NOW, scheduler_run_id=run.id)
+    assert [r["raw_item_id"] for r in external["candidates"]] == keys[:5]
+
+
 @pytest.mark.parametrize("budget", [5, 10])
 def test_hosted_two_packets_share_budget_and_prioritize_primary_errors(fallback_session, budget):
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
