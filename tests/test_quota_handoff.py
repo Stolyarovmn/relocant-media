@@ -832,6 +832,63 @@ def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
         server_cycle._reserve_window(database, tmp_path / "again", origin)
 
 
+def test_rank_quota_with_expired_positions_preserves_fresh_reserve(tmp_path):
+    """№24015. Три позиции не вошли по сроку, три получили решения за шесть вызовов."""
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    report = {"run_id": 24015, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 99,
+              "gpt_deferred_count": 0, "processed_raw_item_ids": [1, 2],
+              "quota_fallback_ids": [4, 5, 6, 7, 8], "quota_deferred_count": 5,
+              "quota_fallback_count": 5, "processing_errors": [
+                  {"raw_item_id": 3, "error_type": "GeminiWorkerError",
+                   "error_phase": "http_error_429"}],
+              "batch_preselection": {"status": "ranked", "submitted_count": 25,
+                  "selected_ids": [6, 7, 8], "full_review_ids": list(range(1, 11)),
+                  "deferred_ids": list(range(11, 33))}}
+    calls = [{"provider": "gemini", "task": name, "status": "completed"}
+             for name in ("batch_preselect", "rank", "rank")]
+    calls.append({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": "http_error_429"})
+    rows = []
+    for key in (6, 7, 8):
+        tasks = ["rank", "claims", "verify", "draft"] if key == 8 else ["rank"]
+        rows.append({"raw_item_id": key, "call_count": len(tasks), "call_offset": key-6,
+                     "status": "human_review" if key == 8 else "skipped",
+                     "reason": "policy_requires_human_review" if key == 8 else "ranking_rejected",
+                     "lifecycle_state": "blocked",
+                     "lifecycle_reason": "separate_publication_approval_required" if key == 8
+                     else "fallback_editorial_rejection"})
+        calls.extend({"provider": "openai", "task": t, "status": "completed"} for t in tasks)
+    omitted = dict.fromkeys(("3", "4", "5"), "deadline")
+    hosted = {"status": "processed", "materials": rows, "omitted": omitted,
+              "packet_sizes": [3], "model_calls": 6}
+    report["hosted_gpt_fallback"] = hosted
+    target = [24015, *range(11, 21)]
+    for sizes in ([3], [4], [5, 1]):
+        hosted["packet_sizes"] = sizes
+        assert reserve_target(report, calls) == target
+    hosted["packet_sizes"] = [3]
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": NOW.isoformat(), "finished_at": NOW.isoformat()}
+    assert _schedule_queue(state, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    assert state["queue_series"]["target"] == target
+    assert "settled_reserve" not in state["queue_series"]
+    for change in ({"packet_sizes": [2]}, {"packet_sizes": [5, 2]}, {"packet_sizes": [1, 2]},
+                   {"packet_sizes": [True]}, {"model_calls": 5}, {"stop_reason": "time_budget"},
+                   {"not_started_count": 1}, {"omitted": {**omitted, "4": "not_pending"}},
+                   {"omitted": {**omitted, "11": "deadline"}}, {"omitted": {"4": "deadline"}}):
+        assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    for change in ({"deferred_audit_ids": [3]}, {"lifecycle_fallback_ids": [6]},
+                   {"processed_raw_item_ids": [1, 11]}, {"queue_only": True}):
+        assert not reserve_target({**report, **change}, calls)
+    for index in (0, 3, 5):
+        assert not reserve_target(report, [*calls[:index], *calls[index+1:]])
+    rows[1]["lifecycle_state"] = "processing"
+    assert not reserve_target(report, calls)
+
+
 def test_rank_quota_with_completed_reserve_and_pending_fresh_topics():
     # №22660. Резерв обработал обе ошибки, ранее начатый повтор и позицию на паузе.
     from relocant_media.ops.queue_cadence import reserve_target
