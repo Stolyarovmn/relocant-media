@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from relocant_media.ai.diagnostics import ReviewEvidenceChanged
 from relocant_media.ai.openai_responses import (
     OpenAICycleBudgetExceeded,
     OpenAIQuotaUnavailable,
@@ -229,6 +230,8 @@ def run_hosted_fallback(
                       **material_failure(error)}
             if closed:
                 failed.update(lifecycle_state="blocked", lifecycle_reason=closed)
+                if stage == "prepare" and isinstance(error, ReviewEvidenceChanged) and model_calls:
+                    failed.update(call_offset=offset, call_count=model_calls() - offset)
             if isinstance(error, StructuredOutputError) and error.stage:
                 failed["error_stage"] = error.stage
             materials.append(failed)

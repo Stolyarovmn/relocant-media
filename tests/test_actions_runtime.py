@@ -3072,6 +3072,105 @@ def test_reserve_requires_complete_call_and_outcome_evidence():
     assert target(report, [*calls[:-1], {**calls[-1], "status": "failed"}]) is None
 
 
+def _fresh_reserve_result():
+    # №23826. Шесть отказов, два согласования, одно изменение источника.
+    # На десятую тему в бюджете не хватило вызовов. Порядок взят из журнала.
+    full = datetime.now(UTC)
+    series = {"kind": "reserve", "done": 0, "last": full.isoformat(), "full": full.isoformat(),
+              "large_outage": True, "target": [100, *range(1, 11)]}
+    calls = []
+    rows = []
+    for i, size in enumerate([1, 5, 1, 1, 1, 1, 2, 4, 5], 1):
+        row = {"raw_item_id": i, "call_count": size, "call_offset": len(calls)}
+        if i in (2, 8):
+            tasks = ["rank", "claims", "verify", "draft"] + ["draft"] * (size - 4)
+            row.update(status="human_review", reason="policy_requires_human_review",
+                       lifecycle_state="waiting",
+                       lifecycle_reason="waiting_for_owner_review_preparation")
+        elif i == 9:
+            tasks = ["rank", "claims", "claims", "verify", "draft"]
+            row.update(status="failed", failure_step="prepare", error_type="ReviewEvidenceChanged",
+                       lifecycle_state="blocked", lifecycle_reason="fallback_attempt_failed")
+        else:
+            tasks = ["rank"] * size
+            row.update(status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+                       lifecycle_reason="fallback_editorial_rejection")
+        rows.append(row)
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+    packet = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "packet_sizes": [5, 5], "materials": rows, "model_calls": 21,
+              "not_started_count": 1, "omitted": {"10": "reserve_stopped"}}
+    report = {"run_id": 110, "status": "PRIMARY_PARTIAL", "queue_only": True,
+              "reserve_from_outage": True, "processing_errors": [], "processed_raw_item_ids": [],
+              "lifecycle_fallback_ids": list(range(1, 11)), "hosted_gpt_fallback": packet}
+    return full, series, report, calls
+
+
+def test_large_queue_returns_to_gemini_after_fresh_reserve(context, tmp_path, monkeypatch):
+    full, series, report, calls = _fresh_reserve_result()
+    store, _ = context
+    ready = {"last_editorial_at": full.isoformat(), "queue_series": series,
+             "finished_at": (full + timedelta(minutes=9)).isoformat()}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    for changed, quota in (({"finished_at": (full + timedelta(minutes=18)).isoformat()}, None),
+                           ({}, {"cooldown": 10})):
+        assert not runtime._schedule_queue({**ready, **changed}, tmp_path, queue_only=True,
+                                           calls=calls, quota=quota)[0]
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls, quota=None) == (
+        True, "primary_probe_after_fresh_reserve")
+    store.state.update(ready, queue_pass_pending=True)
+    current = full + timedelta(minutes=14)
+    assert not runtime.queue_pass_due(store.state, current)
+    store.state["last_intake_ok_at"] = (full + timedelta(minutes=11)).isoformat()
+    assert not runtime.queue_pass_due(store.state, full + timedelta(minutes=12))
+    assert not runtime.queue_pass_due(store.state, full + timedelta(minutes=22))
+    assert runtime.queue_pass_due(store.state, current)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    monkeypatch.setattr(runtime, "datetime", Clock)
+    commands = _queue_worker(monkeypatch, _busy_report(60), [])
+    child = runtime.run_child
+
+    def observe(command, environment):
+        assert "OPENAI_API_KEY" not in environment
+        return child(command, environment)
+
+    monkeypatch.setattr(runtime, "run_child", observe)
+    env = {"ACTIONS_CUTOVER_CONFIRMED": "true", "GITHUB_REPOSITORY": runtime.REPO,
+           "GITHUB_REF": "refs/heads/main", "GH_STATE_TOKEN": "SECRET", "OPENAI_API_KEY": "fake"}
+    assert execute(context, tmp_path / "probe", monkeypatch, mode="auto", environment=env) == 0
+    assert {"--queue-only", "--queue-first", "--queue-check"} <= set(commands[-1])
+    assert "--queue-reserve" not in commands[-1] and "--queue-prior-calls" not in commands[-1]
+    assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+
+
+def test_unconfirmed_reserve_never_starts_an_extra_probe():
+    _, series, report, calls = _fresh_reserve_result()
+    check = runtime.queue_cadence.verified_fresh_reserve
+    assert check(series, report, calls)
+    for change in ({"large_outage": False}, {"done": 1}, {"target": [100, 1]},
+                   {"kind": "reserve_after_recheck"}):
+        assert not check({**series, **change}, report, calls)
+    for change in ({"run_id": 100}, {"reserve_from_ranked": True}, {"queue_only": False},
+                   {"processed_raw_item_ids": [1]}, {"lifecycle_fallback_ids": [1]}):
+        assert not check(series, {**report, **change}, calls)
+    packet = report["hosted_gpt_fallback"]
+    for change in ({"not_started_count": 0}, {"packet_sizes": [5, 4]}, {"model_calls": 20},
+                   {"omitted": {"1": "reserve_stopped"}}, {"stop_reason": "time_budget"}):
+        altered = {**report, "hosted_gpt_fallback": {**packet, **change}}
+        assert not check(series, altered, calls)
+    for change in ({"failure_step": "commit"}, {"lifecycle_reason": "claim_lost"},
+                   {"call_offset": 1}, {"error_type": "OpenAIReserveError"}):
+        rows = [*packet["materials"][:-1], {**packet["materials"][-1], **change}]
+        altered = {**report, "hosted_gpt_fallback": {**packet, "materials": rows}}
+        assert not check(series, altered, calls)
+    assert not check(series, report, [*calls[:-1], {**calls[-1], "status": "failed"}])
+
+
 def _interrupted_reserve():
     # №23676. После частичного успеха Gemini на первой карточке резерва
     # прервалась подготовка. Оставшиеся шесть GPT ещё не захватывал.

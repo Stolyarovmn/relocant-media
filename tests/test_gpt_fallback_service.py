@@ -191,6 +191,26 @@ def test_fresh_queue_leaves_previous_gpt_work_for_regular_pass(fallback_session)
     assert raw.id in gpt_fallback.pending_gpt_ids(session, now=NOW)
 
 
+def test_changed_source_keeps_failed_state_and_exact_usage(fallback_session):
+    from relocant_media.ai.diagnostics import ReviewEvidenceChanged
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+
+    session, raw, run = fallback_session
+    spent = []
+
+    def prepare(key):
+        spent.extend([key] * 5)
+        raise ReviewEvidenceChanged("Новая версия")
+
+    result = run_hosted_fallback(
+        session.get_bind(), run.id, prepare=prepare, model_calls=lambda: len(spent),
+        clock=lambda: NOW, check_access=lambda: None, can_start=lambda: True)
+    row, = result["materials"]
+    assert row["status"] == "failed" and row["lifecycle_state"] == "blocked"
+    assert row["error_type"] == "ReviewEvidenceChanged" and row["raw_item_id"] == raw.id
+    assert row["call_count"] == 5 and row["call_offset"] == 0
+
+
 def test_hosted_fallback_uses_reserved_attempt_and_keeps_saved_decision(fallback_session):
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
 
