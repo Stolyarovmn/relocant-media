@@ -3215,6 +3215,82 @@ def test_interrupted_reserve_requires_a_closed_attempt_and_complete_evidence(tmp
                                        quota={"reports": []})[0]
 
 
+def _finished_packet_with_one_error(position):
+    # №23747. Проверка отказа, две ошибки Gemini и одна ошибка подготовки GPT.
+    report, _ = _interrupted_reserve()
+    report.pop("extension_stop")
+    report.pop("error_media_tail_ids")
+    report.update(processed_raw_item_ids=[1, 2, 3, 4, 7, 8, 9, 10], lifecycle_fallback_ids=[1],
+                  first_attempts={"started": 8})
+    report["processing_errors"] = report["processing_errors"][:2]
+    batch = report["batch_preselection"]
+    for key in ("error_type", "error_stage", "error_phase"):
+        del batch[key]
+    batch["status"] = "ranked"
+    calls = []
+    for task in ("batch_preselect", "rank", "-audit_rejection", "rank", "rank", "claims",
+                 "-claims", "-rank", "rank", "rank", "rank", "rank", "rank"):
+        calls.append({"provider": "gemini", "task": task.lstrip("-"), "status": "completed"})
+        if task.startswith("-"):
+            calls[-1].update(status="failed", error_phase="http_error_5xx")
+    gpt = []
+    skipped = {"raw_item_id": 1, "status": "skipped", "reason": "ranking_rejected",
+               "lifecycle_state": "blocked", "lifecycle_reason": "fallback_editorial_rejection"}
+    held = {"raw_item_id": 5, "status": "human_review", "reason": "draft_coverage_unsupported",
+            "lifecycle_state": "blocked", "lifecycle_reason": "draft_coverage_unsupported"}
+    failed = report["hosted_gpt_fallback"]["materials"][0]
+    failed["raw_item_id"] = 6
+    pair = ["independent_facts", "independent_utility", "repair_draft"]
+    cases = [(skipped, ["rank", "rank"]),
+             (held, ["rank", "claims", "claims", "verify", "draft", *pair, *pair])]
+    cases.insert(position, (failed, ["rank", "claims"]))
+    for row, tasks in cases:
+        if row is not failed:
+            row.update(call_offset=len(gpt), call_count=len(tasks))
+        gpt.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+        if row is failed:
+            gpt[-1]["status"] = "failed"
+    assert len(gpt) == 15
+    report["hosted_gpt_fallback"] = {
+        "status": "processed", "materials": [row for row, _ in cases], "model_calls": len(gpt),
+        "packet_sizes": [3],
+    }
+    return report, calls + gpt
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_closed_item_in_finished_packet_keeps_other_first_attempts(tmp_path, position):
+    report, calls = _finished_packet_with_one_error(position)
+    before = json.dumps([report, calls])
+    probe = runtime.queue_cadence.primary_probe_after_stop
+    assert probe(report, calls)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls, quota=None) == (
+        True, "primary_probe_after_reserve_stop")
+    assert ready["queue_series"]["kind"] == "primary_probe"
+    assert before == json.dumps([report, calls])
+    assert not runtime._schedule_queue({}, tmp_path, queue_only=False, calls=calls, quota={})[0]
+    packet = report["hosted_gpt_fallback"]
+    for change in ({"model_calls": 14}, {"stop_reason": "time_budget"},
+                   {"omitted": {"1": "deadline"}}, {"not_started_count": 1},
+                   {"packet_sizes": [2]}):
+        assert not probe({**report, "hosted_gpt_fallback": {**packet, **change}}, calls)
+    for row in packet["materials"]:
+        bad = ({"failure_step": "commit"}, {"status": "sending"}, {"call_offset": 1},
+               {"lifecycle_reason": "claim_lost"}) if row["status"] == "failed" else (
+                   {"call_offset": -1}, {"call_count": 0}, {"status": "failed"})
+        for change in bad:
+            rows = [{**r, **change} if r is row else r for r in packet["materials"]]
+            changed_packet = {**packet, "materials": rows}
+            assert not probe({**report, "hosted_gpt_fallback": changed_packet}, calls)
+    for i, call in enumerate(calls):
+        if call["provider"] == "openai":
+            changed = calls.copy()
+            changed[i] = {**call, "status": "completed" if call["status"] == "failed" else "failed"}
+            assert not probe(report, changed)
+
+
 @pytest.mark.parametrize("phase", ["http_error_429", "http_error_5xx"])
 def test_recheck_only_after_pause_and_intake(context, tmp_path, monkeypatch, phase, capsys):
     store, _ = context

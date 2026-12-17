@@ -516,12 +516,67 @@ def _outage_trace(report: dict[str, Any], primary: list[Any]) -> bool:
             and sum(c["task"] == "audit_rejection" for c in failed) == len(audits))
 
 
+def _closed_prepare_error(row: dict[str, Any]) -> bool:
+    return (row.get("status") == "failed" and row.get("error_type") == "OpenAIReserveError"
+            and row.get("failure_step") == "prepare" and row.get("lifecycle_state") == "blocked"
+            and row.get("lifecycle_reason") == "fallback_attempt_failed")
+
+
+def _verified_partial_packet(hosted: dict[str, Any], calls: list[Any],
+                             failed: set[int]) -> bool:
+    """Один закрытый сбой подготовки внутри обработанного пакета, включая последнюю тему."""
+    rows = hosted["materials"]
+    count = hosted["model_calls"]
+    errors = [r for r in rows if r.get("status") == "failed"]
+    if (len(errors) != 1 or len(rows) < 2 or not _closed_prepare_error(errors[0])
+            or errors[0]["raw_item_id"] not in failed or hosted.get("stop_reason")
+            or hosted.get("omitted") or hosted.get("not_started_count")):
+        return False
+    # При исключении адаптер не записывает смещения. Единственный пропуск
+    # однозначно ограничен обеими соседними группами и общим числом вызовов.
+    index = rows.index(errors[0])
+    recorded = [r for r in rows if r is not errors[0]]
+    if not all(type(r.get("call_count")) is int and type(r.get("call_offset")) is int
+               for r in recorded):
+        return False
+    start = sum(r["call_count"] for r in rows[:index])
+    end = count - sum(r["call_count"] for r in rows[index+1:])
+    if (not 0 <= start < end <= count
+            or "call_count" in errors[0] or "call_offset" in errors[0]):
+        return False
+    reserve = calls[-count:]
+    gap = reserve[start:end]
+    if (any(not isinstance(c, dict) or c.get("provider") != "openai" or c.get("error_phase")
+            or c.get("task") not in ("rank", "claims", "verify", "draft", "repair_draft",
+                                     "independent_facts", "independent_utility") for c in gap)
+            or gap[0]["task"] != "rank" or gap[-1].get("status") != "failed"
+            or any(c.get("status") != "completed" for c in gap[:-1])):
+        return False
+    # Только для сверки остальных решений. Расход и квитанции остаются неизменными.
+    settled = rows[:index] + [
+        {**r, "call_offset": r["call_offset"] - (end - start)} for r in rows[index+1:]]
+    tasks = _reserve_tasks({**hosted, "materials": settled, "model_calls": count - (end - start)},
+                           [*calls[:-count], *reserve[:start], *reserve[end:]])
+    if not tasks:
+        return False
+    for row in settled:
+        sequence = tasks[row["raw_item_id"]]
+        held = (row.get("status") == "human_review" and row.get("lifecycle_state") == "blocked"
+                and row.get("reason") == row.get("lifecycle_reason") == "draft_coverage_unsupported"
+                and sequence[:1] == ["rank"] and {"claims", "verify", "draft",
+                     "independent_facts", "independent_utility"} <= set(sequence))
+        if not (held or _assigned_decision(row, tasks, allow_rank_retry=True)
+                or _translation_held(row, tasks) or _claim_blocked(row, tasks)):
+            return False
+    return True
+
+
 def primary_probe_after_stop(report: dict[str, Any], calls: list[Any]) -> bool:
     """После остановки GPT проверить только новые темы через Gemini, без повторов GPT."""
     hosted = report.get("hosted_gpt_fallback")
     deferred = verified_deferred_media(report, paused=True)
     if (not deferred or not isinstance(hosted, dict) or not 1 < len(calls) < 200
-            or hosted.get("status") != "budget_or_provider_unavailable"
+            or hosted.get("status") not in ("budget_or_provider_unavailable", "processed")
             or (available_events(report) or 0) < LARGE_QUEUE or report.get("quota_deferred_count")
             or report.get("quota_fallback_ids") or report.get("flight_review_ids")
             or report.get("scheduled_audit_retry_ids")):
@@ -551,12 +606,17 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any]) -> bool:
     if (not set(done + failed) <= set(report["batch_preselection"]["full_review_ids"])
             or not set(audits) <= set(done).intersection(pending)
             or not offered.isdisjoint(deferred) or not set(claimed) <= offered
-            or not 0 < len(stopped) < len(offered) <= MAX_PRIMARY_ITEMS
+            or not len(stopped) < len(offered) <= MAX_PRIMARY_ITEMS
             or not isinstance(hosted.get("packet_sizes"), list)
             or not all(type(size) is int for size in hosted["packet_sizes"])
             or hosted.get("packet_sizes") != [
-                min(5, len(offered) - i) for i in range(0, len(offered), 5)]
-            or type(hosted.get("not_started_count")) is not int
+                min(5, len(offered) - i) for i in range(0, len(offered), 5)]):
+        return False
+    if hosted["status"] == "processed":
+        full = report["batch_preselection"]["full_review_ids"]
+        return (not stopped and set(done + failed) == set(full)
+                and _verified_partial_packet(hosted, calls, set(failed)))
+    if (not stopped or type(hosted.get("not_started_count")) is not int
             or hosted["not_started_count"] != len(stopped)
             or hosted.get("omitted") != {str(key): "reserve_stopped" for key in stopped}):
         return False
@@ -564,9 +624,7 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any]) -> bool:
         # У последней ошибки нет смещений вызовов. Её попытка должна быть закрыта
         # до доставки, а все предшествующие решения проверяем обычным способом.
         last, rows = rows[-1], rows[:-1]
-        if (last.get("status") != "failed" or last.get("error_type") != "OpenAIReserveError"
-                or last.get("failure_step") != "prepare" or last.get("lifecycle_state") != "blocked"
-                or last.get("lifecycle_reason") != "fallback_attempt_failed"):
+        if not _closed_prepare_error(last):
             return False
         if not all(type(r.get("call_count")) is int for r in rows):
             return False
