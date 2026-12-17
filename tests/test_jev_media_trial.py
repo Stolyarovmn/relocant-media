@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from relocant_media.ai import jev_media
 from relocant_media.collectors.base import RawItem
 from relocant_media.ops import jev_media_trial as trial
 
@@ -59,27 +60,33 @@ async def test_media_whitelist_clipping_pair_coverage_and_safe_logs(monkeypatch)
             assert require_page
             return entry
 
-    def request(state, questions):
-        assert len(state["news"]) == 12
-        assert len(questions) == 2 * 12 + 2 * 66 + 6
+    def request(state, questions, *, model_id):
+        assert model_id == "jev-1.16.0"
+        assert len(state["news"]) == 24
+        assert len(questions) == 3 * 24 + 2 * 276 + 13
         assert all(set(s) == {"title", "lead"} for s in state["news"])
         assert all(len(s["title"]) <= 160 and len(s["lead"]) <= 280 for s in state["news"])
         assert "https" not in json.dumps(state) and "a@b.rs" not in json.dumps(state)
         assert "news[0] and news[11]" in questions["repeat_10"]["instructions"]
-        return {"status": "ok", "input_tokens": 8, "output_tokens": 4, "duration_ms": 20,
-                "probabilities": {k: 0.9 if k == "repeat_test1" else 0.1 for k in questions}}
+        assert "news[22] and news[23]" in questions["update_275"]["instructions"]
+        yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2"}
+        return {"status": "ok", "model": model_id, "input_tokens": 8, "output_tokens": 4,
+                "duration_ms": 20,
+                "probabilities": {k: 0.9 if k in yes else 0.1 for k in questions}}
 
     monkeypatch.setattr(trial, "VenueFeedCollector", Collector)
-    monkeypatch.setattr(trial, "_request", request)
+    monkeypatch.setattr(jev_media, "_request", request)
     result = await trial.trial()
-    assert result["pairs"] == 66 and result["above_080"]["repeat"] == 0
+    assert result["pairs"] == 276 and result["repeats"] == 0
     assert set(visited) == trial._FEEDS and result["sources"] == 4
-    assert result["controls"]["repeat"] == [0.9, 0.1]
+    assert result["controls_passed"] == 12
     assert "Body" not in json.dumps(result) and "dummy" not in json.dumps(result)
 
 
 def test_bad_sample_or_provider_does_not_leak_text(monkeypatch):
-    monkeypatch.setattr(trial, "_request", lambda *a: {"status": "unavailable", "raw": "secret"})
+    monkeypatch.setattr(jev_media, "_request",
+                        lambda *a, **kw: {"status": "unavailable", "raw": "secret"})
     assert trial._evaluate([]) == {"status": "insufficient_sample"}
-    assert trial._evaluate([{}] * 13) == {"status": "insufficient_sample"}
-    assert trial._evaluate([{}] * 2) == {"status": "unavailable"}
+    assert trial._evaluate([{}] * 25) == {"status": "insufficient_sample"}
+    result = trial._evaluate([{}] * 2)
+    assert result["status"] == "unavailable" and "secret" not in json.dumps(result)

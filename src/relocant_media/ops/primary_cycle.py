@@ -25,6 +25,7 @@ from relocant_media.ops.candidates_cli import (
     protected_source,
     select_candidates,
 )
+from relocant_media.ops.jev_queue import MediaPanel
 from relocant_media.ops.material_errors import (
     isolated_material_error,
     lifecycle_at_error,
@@ -538,8 +539,12 @@ def run_cycle(
                     and not (previous and previous.get("rejection_audit_deferred"))
                     and _can_defer_rejection_audit(session, retry_ids[1], now))
                 media_triage: dict[str, int] = {}
+                panel = (MediaPanel.for_actions(queue_only=queue_only)
+                         if city == "belgrade" and prioritize_expiring and limit > SMALL_PASS
+                         and (queue_only or close_window) else None)
                 manifest = select_candidates(session, city=city,
                     media_triage=media_triage,
+                    media_panel=panel,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]),
                     limit=30 if preselect else max(1, normal_limit), newest_first=newest_first,
@@ -665,7 +670,23 @@ def run_cycle(
                 if queue_check:
                     recovery_pool = pool
                     pool = _recovery_pool(pool, older_media)
+                if panel is not None:
+                    # Один вызов вне читающей транзакции. Оценки не входят в запрос Gemini.
+                    panel.score(pool)
+                    heartbeat["jev_media"] = panel.record
                 selected, audit = preselect(pool, batch_slots)
+                if panel is not None:
+                    panel.compare(audit)
+                    if (not queue_check and audit.get("status") == "fallback"
+                            and _error_tail_order(audit, pool) and selected
+                            and [row["raw_item_id"] for row in selected] == audit["selected_ids"]):
+                        by_id = {row["raw_item_id"]: row for row in pool}
+                        jev_order = panel.fallback_order(
+                            selected + [by_id[i] for i in audit["deferred_ids"]])
+                        selected = jev_order[:len(selected)]
+                        audit["selected_ids"] = [row["raw_item_id"] for row in selected]
+                        audit["deferred_ids"] = [
+                            row["raw_item_id"] for row in jev_order[len(selected):]]
                 if advanced_media_id is None:
                     advanced_media_id = audit.get("advanced_media_id")
                 if (len(selected) > batch_slots
@@ -831,7 +852,9 @@ def run_cycle(
             if preselect is not None:
                 heartbeat["batch_preselection"]["full_review_ids"] = [
                     candidate["raw_item_id"] for candidate in manifest["candidates"]]
-            # Jev is a non-authoritative, optional observer; it never edits the queue.
+                if panel is not None:
+                    panel.track_reviews(heartbeat["batch_preselection"]["full_review_ids"])
+            # Независимый пробный режим по официальным источникам.
             if jev_enabled():
                 try:
                     manifest["jev_shadow"] = rank_shadow(manifest["candidates"], city=city)

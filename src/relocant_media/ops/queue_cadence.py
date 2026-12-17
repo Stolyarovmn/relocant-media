@@ -42,9 +42,10 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
     done = series.get("done")
     kind = series.get("kind")
     recovery = kind in ("urgent_after_recheck", "reserve_after_recheck", "large_after_recheck")
+    probe = kind in ("recheck", "primary_probe")
     if (type(done) is not int or not 0 <= done < MAX_EXTRA_PASSES
-            or (not recovery and kind not in ("backlog", "recheck", "reserve", "after_recheck"))
-            or (kind in ("recheck", "reserve") and done)
+            or (not recovery and not probe and kind not in ("backlog", "reserve", "after_recheck"))
+            or ((probe or kind == "reserve") and done)
             or ((recovery or kind == "after_recheck") and done != 1)
             or (kind in ("reserve", "reserve_after_recheck")
                 and not valid_reserve_target(series.get("target")))):
@@ -53,7 +54,7 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
         last = datetime.fromisoformat(series["last"])
     except (KeyError, ValueError, TypeError):
         return False
-    delay = timedelta(minutes=10) if kind == "recheck" else PASS_DELAY
+    delay = timedelta(minutes=10) if probe else PASS_DELAY
     window = URGENT_RECOVERY_WINDOW if recovery else SERIES_WINDOW
     return (last.tzinfo is not None and full <= last < intake <= now
             and (not recovery or timedelta(minutes=10) <= last - full < SERIES_WINDOW - PASS_DELAY)
@@ -135,10 +136,13 @@ def ranked_reserve_balance(
 ) -> list[int] | None:
     """Один 429 после сравнения, полностью завершённый резерв и второй пакет."""
     hosted = report.get("hosted_gpt_fallback")
-    if (len(target) <= 6 or target != ranked_quota_target(report)
+    if (len(target) <= 6 or ranking_result(report) != "ranked"
+            or target != ranked_quota_target(report)
             or len(report["processing_errors"]) != 1 or report.get("deferred_audit_ids")
             or not isinstance(hosted, dict) or hosted.get("status") != "processed"
             or not _ranked_quota_verified(report, calls, hosted)
+            or any(row.get("reason") == "draft_requires_russian_translation"
+                   for row in hosted["materials"])
             or hosted["model_calls"] >= MAX_CALLS):
         return None
     return [target[0], hosted["model_calls"]]
@@ -209,7 +213,7 @@ def _quota_group(report: dict[str, Any], primary: list[Any], offered: list[int],
 
 
 def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
-    """Только нетронутые темы успешного сравнения, когда разбор упёрся в 429."""
+    """При 429 берём нетронутые темы сравнения, включая исходный порядок после 5xx."""
     batch = report.get("batch_preselection")
     errors = report.get("processing_errors")
     processed = report.get("processed_raw_item_ids")
@@ -217,8 +221,10 @@ def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
     retries = report.get("lifecycle_fallback_ids", [])
     if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
             or report.get("scope_limited") or report.get("submissions_only")
+            or report.get("outage_media_ids") or report.get("recheck_spare_ids")
             or (available_events(report) or 0) < LARGE_QUEUE
-            or not isinstance(batch, dict) or batch.get("status") != "ranked"
+            or not isinstance(batch, dict)
+            or not (batch.get("status") == "ranked" or _comparison_outage(batch))
             or not isinstance(errors, list) or not 1 <= len(errors) <= 5
             or not isinstance(processed, list) or not processed
             or len(errors) + len(processed) > MAX_PRIMARY_ITEMS):
@@ -241,6 +247,8 @@ def ranked_quota_target(report: dict[str, Any]) -> list[int] | None:
     if (type(batch.get("submitted_count")) is not int
             or not len(compared) == len(set(compared)) == batch.get("submitted_count")
             or len(compared) > 30 or len(full) > MAX_PRIMARY_ITEMS
+            or type(report.get("quota_deferred_count", 0)) is not int
+            or type(report.get("quota_fallback_count", 0)) is not int
             or not set(selected + extra + processed + failed + offered) <= set(full)
             or not set(offered).isdisjoint(processed + failed)
             or report.get("quota_deferred_count", 0) != len(offered)
@@ -486,21 +494,100 @@ def verified_outage_target(report: dict[str, Any], calls: list[Any]) -> list[int
     elif hosted["status"] != "processed" or hosted.get("stop_reason"):
         return None
     primary = calls[:-hosted["model_calls"]]
+    return target if _outage_trace(report, primary) else None
+
+
+def _outage_trace(report: dict[str, Any], primary: list[Any]) -> bool:
+    """Сверить отдельно сравнение, обработку материалов и перепроверки отказов."""
     if (not primary or any(not isinstance(c, dict) or c.get("provider") != "gemini"
                            or not c.get("task") for c in primary)
             or primary[0]["task"] != "batch_preselect"
             or sum(c["task"] == "batch_preselect" for c in primary) != 1
             or (primary[0].get("status") == "failed") != (
                 ranking_result(report) == "http_error_5xx")):
-        return None
+        return False
     failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
-    if (any(c.get("status") != "failed" or c.get("error_phase") != "http_error_5xx"
-            for c in failed)
-            or sum(c["task"] not in ("batch_preselect", "audit_rejection") for c in failed) != 5
-            or sum(c["task"] == "audit_rejection" for c in failed)
-            != len(report.get("deferred_audit_ids", []))):
-        return None
-    return target
+    audits = report.get("deferred_audit_ids", [])
+    return (isinstance(audits, list)
+            and all(c.get("status") == "failed" and c.get("error_phase") == "http_error_5xx"
+                    for c in failed)
+            and sum(c["task"] not in ("batch_preselect", "audit_rejection") for c in failed)
+            == len(report["processing_errors"])
+            and sum(c["task"] == "audit_rejection" for c in failed) == len(audits))
+
+
+def primary_probe_after_stop(report: dict[str, Any], calls: list[Any]) -> bool:
+    """После остановки GPT проверить только новые темы через Gemini, без повторов GPT."""
+    hosted = report.get("hosted_gpt_fallback")
+    deferred = verified_deferred_media(report, paused=True)
+    if (not deferred or not isinstance(hosted, dict) or not 1 < len(calls) < 200
+            or hosted.get("status") != "budget_or_provider_unavailable"
+            or (available_events(report) or 0) < LARGE_QUEUE or report.get("quota_deferred_count")
+            or report.get("quota_fallback_ids") or report.get("flight_review_ids")
+            or report.get("scheduled_audit_retry_ids")):
+        return False
+    count, rows = hosted.get("model_calls"), hosted.get("materials")
+    done, errors = report.get("processed_raw_item_ids"), report.get("processing_errors")
+    pending = report.get("lifecycle_fallback_ids", [])
+    if (type(count) is not int or not 1 <= count <= MAX_CALLS or count >= len(calls)
+            or not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows)
+            or not isinstance(errors, list) or not 1 <= len(errors) <= 5
+            or not all(isinstance(e, dict) and e.get("scope") == "gemini_5xx"
+                       and e.get("error_type") == "GeminiWorkerError"
+                       and e.get("error_phase") == "http_error_5xx" for e in errors)
+            or not isinstance(done, list) or not done or not isinstance(pending, list)
+            or not _outage_trace(report, calls[:-count])
+            or not made_progress(report, calls[1:-count])):
+        return False
+    audits = report.get("deferred_audit_ids", [])
+    failed = [e.get("raw_item_id") for e in errors]
+    claimed = [r.get("raw_item_id") for r in rows]
+    if not all(all(type(key) is int and key > 0 for key in group)
+               and len(group) == len(set(group))
+               for group in (claimed, done + failed, pending, audits)):
+        return False
+    offered = set(failed + pending)
+    stopped = offered.difference(claimed)
+    if (not set(done + failed) <= set(report["batch_preselection"]["full_review_ids"])
+            or not set(audits) <= set(done).intersection(pending)
+            or not offered.isdisjoint(deferred) or not set(claimed) <= offered
+            or not 0 < len(stopped) < len(offered) <= MAX_PRIMARY_ITEMS
+            or not isinstance(hosted.get("packet_sizes"), list)
+            or not all(type(size) is int for size in hosted["packet_sizes"])
+            or hosted.get("packet_sizes") != [
+                min(5, len(offered) - i) for i in range(0, len(offered), 5)]
+            or type(hosted.get("not_started_count")) is not int
+            or hosted["not_started_count"] != len(stopped)
+            or hosted.get("omitted") != {str(key): "reserve_stopped" for key in stopped}):
+        return False
+    if hosted.get("stop_reason") == "provider_unavailable":
+        # У последней ошибки нет смещений вызовов. Её попытка должна быть закрыта
+        # до доставки, а все предшествующие решения проверяем обычным способом.
+        last, rows = rows[-1], rows[:-1]
+        if (last.get("status") != "failed" or last.get("error_type") != "OpenAIReserveError"
+                or last.get("failure_step") != "prepare" or last.get("lifecycle_state") != "blocked"
+                or last.get("lifecycle_reason") != "fallback_attempt_failed"):
+            return False
+        if not all(type(r.get("call_count")) is int for r in rows):
+            return False
+        completed = sum(r["call_count"] for r in rows)
+        if not 0 <= completed < count:
+            return False
+        tail = calls[completed - count:]
+        if (not all(isinstance(c, dict) and c.get("provider") == "openai"
+                    and isinstance(c.get("task"), str) and c.get("task")
+                    and not c.get("error_phase") for c in tail)
+                or tail[0]["task"] != "rank" or tail[-1].get("status") != "failed"
+                or any(c.get("status") != "completed" for c in tail[:-1])):
+            return False
+        if not rows:
+            return True
+        hosted = {**hosted, "materials": rows, "model_calls": completed}
+        calls = calls[:-len(tail)]
+    elif hosted.get("stop_reason") != "call_budget" or count + MIN_CALLS_TO_START <= MAX_CALLS:
+        return False
+    tasks = _reserve_tasks(hosted, calls)
+    return bool(tasks) and all(_assigned_decision(r, tasks) for r in rows)
 
 
 def _venue_review_held(row: dict[str, Any], sequence: list[str]) -> bool:
@@ -555,9 +642,11 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                  and {"independent_facts", "independent_utility"} <= set(sequence))
         closed = (row.get("status") in ("human_review", "blocked", "skipped")
                   and row.get("lifecycle_state") == "blocked")
+        # Удержанный перевод остаётся на проверке. Подтверждённая работа по
+        # нему разрешает только разбор нетронутых тем в отдельном проходе.
         if sequence[:1] != ["rank"] or not (
                 ready or closed or _assigned_decision(row, tasks)
-                or _venue_review_held(row, sequence)):
+                or _venue_review_held(row, sequence) or _translation_held(row, tasks)):
             return False
     errors = report["processing_errors"]
     pending = {error["raw_item_id"] for error in errors}
@@ -566,7 +655,8 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
     # При обработке повтора его номер может уже быть среди первичных решений.
     pending.update(tasks.keys() & set(report["processed_raw_item_ids"]))
     sizes = [min(5, len(pending) - start) for start in range(0, len(pending), 5)]
-    if not tasks.keys() <= pending or hosted.get("packet_sizes") != sizes:
+    if (not tasks.keys() <= pending or hosted.get("packet_sizes") != sizes
+            or not all(type(size) is int for size in hosted["packet_sizes"])):
         return False
     pending.difference_update(tasks)
     if pending:
@@ -581,13 +671,21 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
           or hosted.get("stop_reason") or hosted.get("not_started_count")):
         return False
     primary = calls[:-hosted["model_calls"]]
+    comparison_failed = _comparison_outage(report["batch_preselection"])
     if (not primary or not all(isinstance(c, dict) and c.get("provider") == "gemini"
                                for c in primary)
             or primary[0].get("task") != "batch_preselect"
-            or primary[0].get("status") != "completed"
+            or primary[0].get("status") != ("failed" if comparison_failed else "completed")
             or sum(c.get("task") == "batch_preselect" for c in primary) != 1
             or primary[-1].get("status") != "failed"):
         return False
+    # №23650. Первичная оценка продолжалась после сбоя сравнения. Проверяем
+    # журнал отдельно и не приписываем вызов сравнения ни одной карточке.
+    if comparison_failed:
+        if (primary[0].get("error_phase") != "http_error_5xx" or len(primary) < 3
+                or not made_progress(report, primary[1:])):
+            return False
+        primary = primary[1:]
     if (primary[-1].get("task") != "rank"
             and not _claims_quota_resolved(primary, errors, rows, tasks)):
         return False

@@ -1,0 +1,189 @@
+"""Jev не принимает редакционных решений и не получает приватных полей."""
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from relocant_media.ai import jev_media
+from relocant_media.domain.media_triage import MediaItem, rotate_media
+from relocant_media.ops import jev_queue
+from relocant_media.ops.editorial_cycle_observation import _triage_counts
+from relocant_media.ops.jev_queue import MediaPanel
+from relocant_media.ops.primary_cycle import run_cycle
+from relocant_media.storage.models import RawItem, Source
+from relocant_media.storage.sqlite_schema import initialize_sqlite
+
+NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)
+
+
+def source():
+    return Source(id="media_nova", url="https://nova.rs/", city="belgrade", ownership="media",
+                  source_type="news_media", name="Nova", enabled=True,
+                  auto_publish=True, high_risk=False, trust=1)
+
+
+def article(i):
+    return RawItem(id=i, source_id="media_nova", url=f"https://nova.rs/topic/{i}",
+                   external_id=f"private-{i}", title=f"Naslov {i}",
+                   body=f"Vest broj {i} user@domain.rs +38132145675 https://example.com",
+                   published_at=NOW - timedelta(minutes=i), published_at_precision="instant",
+                   ingested_at=NOW - timedelta(minutes=i))
+
+
+def item(i, movable=True):
+    return MediaItem(i, f"Vest broj {i}", f"Tema {i}", NOW + timedelta(hours=4, minutes=-i),
+                     False, movable)
+
+
+def test_scopes_and_switches(monkeypatch):
+    monkeypatch.setenv("JEV_MEDIA_MODE", "assist")
+    monkeypatch.setenv("JEV_ENABLED", "true")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    monkeypatch.setenv("RELOCANT_RUNTIME_PLATFORM", "server")
+    assert MediaPanel.for_actions(queue_only=False) is None
+    monkeypatch.setenv("RELOCANT_RUNTIME_PLATFORM", "github-actions")
+    panel = MediaPanel.for_actions(queue_only=True)
+    assert panel.cached_only
+    monkeypatch.setenv("JEV_ENABLED", "false")
+    assert MediaPanel.for_actions(queue_only=False) is None
+    for name, value in (("id", "reader"), ("city", "other"), ("source_type", "private"),
+                        ("url", "https://nova.rs.example"), ("ownership", "community"),
+                        ("auto_publish", False), ("enabled", False), ("high_risk", True)):
+        s = source()
+        setattr(s, name, value)
+        panel.include(item(1), article(1), s)
+    for name, value in (("url", "https://nova.rs@evil.rs/"), ("url", "https://["),
+                        ("canonical_url", "https://example.com"), ("source_id", "private")):
+        raw = article(1)
+        setattr(raw, name, value)
+        panel.include(item(1), raw, source())
+    assert not panel.items
+
+
+def test_controls_and_contextual_repeats(monkeypatch):
+    yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
+           "scope_0", "change_0", "scope_1", "action_1", "scope_2", "action_2", "repeat_0"}
+
+    def request(state, questions, *, model_id):
+        return {"status": "ok", "model": model_id,
+                "probabilities": {k: 0.95 if k in yes else 0.03 for k in questions}}
+
+    monkeypatch.setattr(jev_media, "_request", request)
+    assert jev_media.evaluate([{}] * 3)[1] == [True, False, True]
+    yes.add("update_2")
+    assert jev_media.evaluate([{}] * 3)[1] == [True, True, True]
+    yes.add("repeat_test2")
+    info, flags = jev_media.evaluate([{}] * 3)
+    assert info["status"] == "control_failed" and not flags
+
+
+def history(good=True):
+    signals = {f"{i:064x}": i < 5 for i in range(20)}
+    labels = {f"{i:064x}": (i < 3 if good else i >= 5) for i in range(20)}
+    return {"jev_media": {"signals": signals, "comparisons": labels, "version": 1}}
+
+
+@pytest.mark.parametrize("assist,good", [(True, True), (True, False), (False, True)])
+def test_unique_decisions_cache_freshness_and_fallback_order(assist, good, monkeypatch):
+    panel = MediaPanel(assist=assist, cached_only=False)
+    panel.restore([history(good)] * 4)
+    assert panel.stats["checked"] == 20
+    assert panel.ready == (assist and good)
+    for i in range(1, 5):
+        panel.include(item(i, movable=i != 1), article(i), source())
+    monkeypatch.setattr(jev_queue, "evaluate", lambda rows: (
+        {"status": "ok"}, [False, False, True, False]))
+    pool = [{"raw_item_id": i} for i in range(1, 5)]
+    panel.score(pool)
+    assert panel.fallback_order(pool) == (
+        [pool[0], pool[2], pool[1], pool[3]] if assist and good else pool)
+    assert panel.fallback_order(pool[::-1]) == pool[::-1]
+    panel.compare({"status": "fallback"})
+    assert "comparisons" not in panel.record
+    panel.compare({"status": "ranked", "selected_ids": [2, 3], "deferred_ids": [1, 4]})
+    assert panel.stats["matched"] == panel.stats["overlooked"] == 1
+    assert "Vest" not in json.dumps(panel.record)
+    cached = MediaPanel(assist=True, cached_only=True)
+    cached.restore([{"jev_media": panel.record}, history(good)])
+    assert cached.stats["checked"] == 24
+    cached.include(item(3), article(3), source())
+    cached.score([])
+    assert cached.stats["cached"] == 1 and "signals" not in cached.record
+    changed = article(3)
+    changed.body = "Izmena"
+    cached.include(item(3), changed, source())
+    assert 3 not in cached.preferred()
+
+
+def test_extra_rotation_obeys_deadline_and_does_not_remove_unseen():
+    rows = [item(1), item(2), item(3)]
+    run = {"batch_preselection": {"status": "ranked", "deferred_ids": [2]}}
+    assert not rotate_media(rows, [2], [run], preferred={1})[0]
+    assert not rotate_media(rows, [2], [], preferred={3})[0]
+    assert rotate_media(rows, [2], [run], preferred={3})[0] == {2: 3}
+    assert not rotate_media([item(2, False), item(3)], [2], [run], preferred={3})[0]
+
+
+@pytest.mark.parametrize("mode", ["ok", "failure", "cached_only"])
+def test_full_cycle_sees_beyond_thirty_and_never_relies_on_jev(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("JEV_MEDIA_MODE", "assist")
+    monkeypatch.setenv("JEV_ENABLED", "true")
+    monkeypatch.setenv("RELOCANT_RUNTIME_PLATFORM", "github-actions")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    calls = []
+
+    def evaluate(rows):
+        calls.append(rows)
+        if mode == "failure":
+            raise ValueError("private")
+        return {"status": "ok"}, [True] * len(rows)
+
+    monkeypatch.setattr(jev_queue, "evaluate", evaluate)
+    path = tmp_path / "queue.sqlite"
+    initialize_sqlite(path)
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    try:
+        with Session(engine) as session:
+            session.add(source())
+            session.flush()
+            session.add_all(article(i) for i in range(1, 51))
+            session.commit()
+        pool_ids = []
+
+        def choose(pool, size):
+            pool_ids.extend(row["raw_item_id"] for row in pool)
+            return pool[:size], {"status": "ranked", "selected_ids": pool_ids[:size],
+                                 "deferred_ids": pool_ids[size:]}
+
+        queue = mode == "cached_only"
+        report = run_cycle(
+            engine, city="belgrade", output=tmp_path / "cycle", now=NOW,
+            ingest=lambda: {"queue_only": queue, "failures": 0, "raw_items_written": 0},
+            process=lambda key: {"status": "skipped"}, preselect=choose, limit=8,
+            close_window=not queue, newest_first=True, freshness_timezone="Europe/Belgrade",
+            first_attempt_deadlines=lambda: {i: item(i).deadline for i in range(1, 51)},
+        )
+        assert len(pool_ids) == 30
+        assert report["processed_raw_item_ids"] == pool_ids[:8]
+        assert report["media_triage"]["screened"] == 50
+        panel = report["jev_media"]
+        assert panel["stats"]["eligible"] == 50
+        if queue:
+            assert not calls and panel["stats"]["status"] == "cached_only"
+        else:
+            assert len(calls) == 1 and len(calls[0]) == 24
+            assert any(int(x["title"].split()[1]) not in pool_ids for x in calls[0])
+            assert all(set(r) == {"title", "lead"} for r in calls[0])
+            assert not any(token in json.dumps(calls) for token in ("http", "@", "381", "private"))
+            if mode == "failure":
+                assert panel["stats"]["status"] == "unavailable"
+            else:
+                assert panel["stats"]["compared"] == 12
+                assert len(panel["reviews"]) == 8
+        public = json.dumps(_triage_counts(report, []))
+        assert not any(k in public for k in ("reviews", "signals", "private", "Vest"))
+    finally:
+        engine.dispose()

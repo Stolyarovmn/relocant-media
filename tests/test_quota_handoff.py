@@ -907,8 +907,102 @@ def _check_outage_plan(tmp_path, report, calls):
     assert verified_outage_target(alternate, [failed_call, *calls[1:]])
 
 
-@pytest.mark.parametrize("outage", [False, True])
-def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatch, outage):
+def test_fresh_reserve_after_multiple_failures_keeps_translation_on_hold(tmp_path):
+    # №23698. Четыре 5xx и 429. Удержание перевода и готовое решение
+    # подтверждаются по разным интервалам вызовов. Ни один повтор не разрешён.
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    report = {"run_id": 300, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 79,
+              "gpt_deferred_count": 0, "first_attempts": {"started": 7},
+              "extension_stop": "errors", "extension_deferred_count": 1,
+              "processed_raw_item_ids": [1, 2, 3, 4], "lifecycle_fallback_ids": [1],
+              "processing_errors": [
+                  {"raw_item_id": key, "error_type": "GeminiWorkerError",
+                   "error_phase": "http_error_429" if key == 9 else "http_error_5xx"}
+                  for key in range(5, 10)],
+              "batch_preselection": {"status": "ranked", "submitted_count": 28,
+                  "selected_ids": list(range(4, 9)), "media_extension_ids": [9, 10],
+                  "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 32))}}
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"}]
+    calls.extend({"provider": "gemini", "task": "rank", "status": "completed"} for _ in range(4))
+    calls.extend({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": row["error_phase"]} for row in report["processing_errors"])
+    translation = "draft_requires_russian_translation"
+    reviews = ["independent_facts", "independent_utility"]
+    package = ["rank", "claims", "verify", "draft", *reviews, "repair_draft", *reviews]
+    rows = []
+    for key, status, reason, state, why, tasks in (
+        (5, "human_review", translation, "waiting", translation,
+         [*package, "repair_draft", *reviews]),
+        (1, "skipped", "ranking_rejected", "blocked", "separate_publication_approval_required",
+         ["rank"]),
+        (6, "ready", "package_independently_reviewed", "ready", "reviewed_ready", package),
+    ):
+        rows.append({"raw_item_id": key, "status": status, "reason": reason,
+                     "lifecycle_state": state, "lifecycle_reason": why,
+                     "call_offset": len(calls) - 10, "call_count": len(tasks)})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+    hosted = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "model_calls": 22, "materials": rows, "not_started_count": 3,
+              "packet_sizes": [5, 1], "omitted": {str(i): "reserve_stopped" for i in (7, 8, 9)}}
+    report["hosted_gpt_fallback"] = hosted
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": NOW.isoformat()}
+    assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    assert ready["queue_series"]["target"] == [300, *range(11, 21)]
+    assert "settled_reserve" not in ready["queue_series"]
+    assert rows[0]["lifecycle_state"] == "waiting"
+    for target, key, wrong in (
+        (rows[0], "lifecycle_reason", "other"), (rows[0], "call_count", 11),
+        (rows[1], "call_offset", 11), (rows[2], "lifecycle_state", "processing"),
+        (calls[12], "task", "rank"), (calls[-1], "status", "failed"),
+    ):
+        saved = target[key]
+        target[key] = wrong
+        assert not reserve_target(report, calls)
+        target[key] = saved
+
+
+def _comparison_then_rank_quota(report):
+    # №23650. Сравнение недоступно, затем 5xx, 5xx, 429. Две первые попытки
+    # остались на паузе, GPT использовал 21 вызов и не приступил к трём темам.
+    report.update(extension_stop="quota", first_attempts={"started": 6},
+                  remaining_eligible_count=50, processed_raw_item_ids=list(range(1, 6)),
+                  lifecycle_fallback_ids=[1], quota_fallback_ids=[9, 10],
+                  quota_deferred_count=2, quota_fallback_count=2,
+                  processing_errors=[{"raw_item_id": key, "error_type": "GeminiWorkerError",
+                                      "error_phase": "http_error_429" if key == 8
+                                      else "http_error_5xx"} for key in range(6, 9)])
+    report["batch_preselection"].update(
+        status="fallback", error_stage="provider", error_type="GeminiWorkerError",
+        error_phase="http_error_5xx", submitted_count=29, selected_ids=list(range(4, 9)),
+        deferred_ids=list(range(11, 33)))
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "failed",
+              "error_phase": "http_error_5xx"}]
+    calls.extend({"provider": "gemini", "task": "rank", "status": "completed"} for _ in range(5))
+    calls.extend({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": row["error_phase"]} for row in report["processing_errors"])
+    rows = []
+    for key in (6, 7, 1):
+        rows.append({"raw_item_id": key, "call_count": 7, "call_offset": len(rows) * 7,
+                     "status": "blocked" if key == 1 else "human_review",
+                     "lifecycle_state": "blocked", "lifecycle_reason":
+                     "separate_publication_approval_required"})
+        calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                     for task in ("rank", "claims", "verify", "draft", "repair_draft",
+                                  "independent_facts", "independent_utility"))
+    return calls, {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+                   "materials": rows, "model_calls": 21, "not_started_count": 3,
+                   "packet_sizes": [5, 1], "omitted": {
+                       str(i): "reserve_stopped" for i in (8, 9, 10)}}
+
+
+@pytest.mark.parametrize(("outage", "failed_order"), [(False, False), (True, False),
+                                                      (False, True)])
+def test_rank_quota_reserve_for_other_fresh_media(
+        database, tmp_path, monkeypatch, outage, failed_order):
     # Как в №22635. Четыре 5xx, затем 429 при оценке и лимит после 21 вызова GPT.
     from relocant_media.ops.actions_runtime import _schedule_queue
     from relocant_media.ops.queue_cadence import reserve_target
@@ -945,7 +1039,10 @@ def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatc
                   "batch_preselection": {"status": "ranked", "submitted_count": 20,
                       "selected_ids": list(range(1, 7)), "media_extension_ids": [9, 10],
                       "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 23))}}
-        calls, hosted = _outage_example(report) if outage else _rank_quota_calls(report)
+        if failed_order:
+            calls, hosted = _comparison_then_rank_quota(report)
+        else:
+            calls, hosted = _outage_example(report) if outage else _rank_quota_calls(report)
         origin.details = report
         session.commit()
     report = {**report, "hosted_gpt_fallback": hosted}
@@ -958,8 +1055,9 @@ def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatc
         assert target == [run_id, *range(20, 10, -1)]
         _check_outage_plan(tmp_path, report, calls)
     else:
+        reason = "reserve_after_comparison_quota" if failed_order else "reserve_after_rank_quota"
         assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
-                               quota={"reports": []}) == (True, "reserve_after_rank_quota")
+                               quota={"reports": []}) == (True, reason)
         target = ready["queue_series"]["target"]
         assert target == [run_id, *range(11, 21)]
         for change in ({"stop_reason": "time_budget"}, {"omitted": {}}, {"model_calls": 20}):
@@ -967,11 +1065,20 @@ def test_rank_quota_reserve_for_other_fresh_media(database, tmp_path, monkeypatc
             assert not reserve_target(changed, calls)
         assert not reserve_target(report, calls[:-1])
         assert not reserve_target({**report, "queue_only": True}, calls)
-        assert not reserve_target(report, [*calls[:6], {**calls[6], "task": "draft"}, *calls[7:]])
+        last = len(calls) - hosted["model_calls"] - 1
+        assert not reserve_target(report, [*calls[:last], {**calls[last], "task": "draft"},
+                                           *calls[last + 1:]])
         batch = report["batch_preselection"]
         for change in ({"deferred_ids": [1, *range(12, 23)]}, {"submitted_count": 21},
-                       {"deferred_ids": [True, *range(12, 23)]}, {"status": "fallback"}):
+                       {"deferred_ids": [True, *range(12, 23)]},
+                       {"status": "fallback", "error_stage": "response"}):
             assert not reserve_target({**report, "batch_preselection": {**batch, **change}}, calls)
+        if failed_order:
+            assert "settled_reserve" not in ready["queue_series"]
+            for change in ({"status": "completed"}, {"error_phase": "http_error_429"}):
+                assert not reserve_target(report, [{**calls[0], **change}, *calls[1:]])
+            assert not reserve_target({**report, "first_attempts": {"started": 0}}, calls)
+            assert not reserve_target(report, calls[1:])
     with pytest.raises(ValueError, match="Состав группы"):
         server_cycle._reserve_window(database, tmp_path / "other", run_id, target=target[:-1],
                                      offer=lambda key: True, offer_outage=lambda key: True)

@@ -1240,6 +1240,11 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     if queue_only:
         # Новую пробу не назначаем. Если восстановление доказано, допустим
         # один обычный смешанный разбор в оставшееся время прежнего окна.
+        if previous.get("kind") == "primary_probe":
+            # После отказа резерва разрешена только одна изолированная проверка Gemini.
+            if report.get("queue_recovery_paused"):
+                return False, "gemini_recheck_paused"
+            return False, "primary_probe_complete"
         if previous.get("kind") == "recheck":
             spares = queue_cadence.verified_recheck_spares(report, calls) if quota is None else None
             if report.get("queue_recovery_paused") and not spares:
@@ -1342,6 +1347,8 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         if outage:
             return True, "reserve_fresh_after_outage"
         if report.get("processed_raw_item_ids"):
+            if queue_cadence.ranking_result(report) == "http_error_5xx":
+                return True, "reserve_after_comparison_quota"
             # reserve_target уже сверил отбор, назначенные решения и весь журнал GPT.
             # Остаток переносим только после одного 429, без иных ошибок и пропусков.
             if settled := queue_cadence.ranked_reserve_balance(report, original, target):
@@ -1352,6 +1359,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         return True, "reserve_call_budget"
     if gate == "eligible":
         kind = "recheck"
+    elif (gate in ("reserve_result", "reserve_status", "reserve_unconfirmed")
+          and quota is None and queue_cadence.primary_probe_after_stop(report, calls)):
+        kind = "primary_probe"
     elif (pending and (reason == "backlog" or isolated)
           and queue_cadence.made_progress(report, calls)
           and (queue_only or available >= queue_cadence.LARGE_QUEUE)):
@@ -1373,6 +1383,8 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         if reason == "isolated_format_error":
             return True, "queue_pressure_after_format_error"
         return True, "queue_pressure_after_recovery"
+    if kind == "primary_probe":
+        return True, "primary_probe_after_reserve_stop"
     return True, "gemini_recheck" if kind == "recheck" else "queue_pressure"
 
 
@@ -1492,6 +1504,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     _runtime_phase("state_read_verified")
     queue_only = False
     queue_first = queue_check = False
+    primary_probe = False
     reserve_target: list[int] = []
     if mode == "auto":
         now = datetime.now(UTC)
@@ -1500,7 +1513,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
         if queue_only:
             if "queue_series" in state:
                 series = state["queue_series"]
-                queue_check = series["kind"] == "recheck"
+                primary_probe = series["kind"] == "primary_probe"
+                queue_check = series["kind"] == "recheck" or primary_probe
                 if series["kind"] in ("reserve", "reserve_after_recheck"):
                     reserve_target = series["target"]
                 else:
@@ -1643,7 +1657,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     env = {**environment, "DATABASE_URL": f"sqlite:///{database.resolve().as_posix()}",
            "RELOCANT_RUNTIME_PLATFORM": "github-actions", "TELEGRAM_MTPROTO_ENABLED": "false",
            "EDITORIAL_ACTIONS_CHECKPOINT": "true"}
-    if mode != "editorial":
+    if mode != "editorial" or primary_probe:
         env.pop("OPENAI_API_KEY", None)
     for name in list(env):
         if name.startswith("EDITORIAL_SSH_") or name in {
