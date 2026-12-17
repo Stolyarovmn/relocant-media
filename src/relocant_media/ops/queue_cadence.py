@@ -574,8 +574,9 @@ def _verified_partial_packet(hosted: dict[str, Any], calls: list[Any],
     return True
 
 
-def primary_probe_after_stop(report: dict[str, Any], calls: list[Any]) -> bool:
-    """После остановки GPT проверить только новые темы через Gemini, без повторов GPT."""
+def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
+                             settled_only: bool = False) -> bool:
+    """Проверить только новые темы через Gemini, без повторов GPT."""
     hosted = report.get("hosted_gpt_fallback")
     deferred = verified_deferred_media(report, paused=True)
     if (not deferred or not isinstance(hosted, dict) or not 1 < len(calls) < 200
@@ -590,12 +591,19 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any]) -> bool:
     if (type(count) is not int or not 1 <= count <= MAX_CALLS or count >= len(calls)
             or not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows)
             or not isinstance(errors, list) or not 1 <= len(errors) <= 5
-            or not all(isinstance(e, dict) and e.get("scope") == "gemini_5xx"
-                       and e.get("error_type") == "GeminiWorkerError"
-                       and e.get("error_phase") == "http_error_5xx" for e in errors)
+            or not all(isinstance(e, dict) for e in errors)
             or not isinstance(done, list) or not done or not isinstance(pending, list)
-            or not _outage_trace(report, calls[:-count])
             or not made_progress(report, calls[1:-count])):
+        return False
+    outages = [e for e in errors if e.get("scope") == "gemini_5xx"
+               and e.get("error_type") == "GeminiWorkerError"
+               and e.get("error_phase") == "http_error_5xx"]
+    # Ошибка разбора формата относится к ответу на завершённый запрос.
+    # Её материал остаётся в полном списке для сверки с решениями резерва.
+    formats = [e for e in errors if settled_only and e.get("scope") == "material_format"
+               and e.get("error_type") == "StructuredOutputError" and not e.get("error_phase")]
+    if (not outages or len(formats) > 1 or len(outages) + len(formats) != len(errors)
+            or not _outage_trace({**report, "processing_errors": outages}, calls[:-count])):
         return False
     audits = report.get("deferred_audit_ids", [])
     failed = [e.get("raw_item_id") for e in errors]
@@ -615,6 +623,23 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any]) -> bool:
             or hosted.get("packet_sizes") != [
                 min(5, len(offered) - i) for i in range(0, len(offered), 5)]):
         return False
+    if settled_only:
+        # №23929 и №23965. Отдельное решение о расписании не меняет итог
+        # редакционной проверки и не даёт права повторно брать эти карточки.
+        full = report["batch_preselection"]["full_review_ids"]
+        tasks = _reserve_tasks(hosted, calls)
+        return (not stopped and set(done + failed) == set(full)
+                and set(pending).difference(failed) == set(audits)
+                and len(deferred) >= LARGE_QUEUE and ranking_result(report) == "ranked"
+                and (available_events(report) or 0) >= 2 * LARGE_QUEUE
+                and _complete_reserve(hosted, tasks)
+                and all(row.get("settled_for_queue") is True
+                        and row.get("status") in ("skipped", "blocked", "human_review")
+                        and (row.get("lifecycle_state") == "blocked"
+                             or (row["status"] == "human_review"
+                                 and row.get("lifecycle_state") == "waiting"))
+                        and tasks[row["raw_item_id"]][0] == "rank"
+                        for row in rows))
     if hosted["status"] == "processed":
         full = report["batch_preselection"]["full_review_ids"]
         return (not stopped and set(done + failed) == set(full)

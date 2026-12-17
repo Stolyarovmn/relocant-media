@@ -102,6 +102,19 @@ def _confirmed_tail(report: dict[str, Any], rows: list[dict[str, Any]],
     return offset == calls
 
 
+def _settled_for_queue(raw_id: int, result: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Решение записано. По этой версии нет попыток доставки и работы для модели."""
+    if (result.get("raw_item_id") != raw_id or state.get("raw_item_id") != raw_id
+            or state.get("lifecycle_root_raw_id") or state.get("replacement_raw_item_id")
+            or type(state.get("delivery_attempts")) is not int or state["delivery_attempts"] != 0
+            or "next_action" not in state):
+        return False
+    if state.get("state") == "blocked" and state["next_action"] is None:
+        return result.get("status") in ("skipped", "blocked", "human_review")
+    return (result.get("status") == "human_review" and state.get("state") == "waiting"
+            and state["next_action"] in ("owner_prepare", "owner_approval"))
+
+
 def run_hosted_fallback(
     engine: Engine, cycle_id: int, *,
     prepare: Callable[[int], dict[str, Any]], check_access: Callable[[], None],
@@ -243,4 +256,6 @@ def run_hosted_fallback(
             })
             if model_calls:
                 materials[-1].update(call_offset=offset, call_count=model_calls() - offset)
+                if _settled_for_queue(raw_id, result, state):
+                    materials[-1]["settled_for_queue"] = True
     return {"status": "processed" if materials else "no_valid_candidates", "materials": materials}

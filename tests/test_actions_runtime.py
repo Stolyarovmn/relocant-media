@@ -3341,6 +3341,90 @@ def test_primary_probe_verifies_each_preceding_decision_and_limit(stop, sizes, a
     assert not probe(report, calls)
 
 
+@pytest.mark.parametrize("with_format", [True, False])
+def test_only_new_topics_after_committed_reserve_decisions(tmp_path, with_format):
+    # Варианты №23929 и №23965. В одном случае формат сломан только у одной темы.
+    from relocant_media.ops.hosted_gpt_fallback import _settled_for_queue
+
+    report, _ = _interrupted_reserve()
+    for key in ("extension_stop", "deferred_audit_ids", "error_media_tail_ids"):
+        del report[key]
+    batch = report["batch_preselection"]
+    for key in ("error_type", "error_stage", "error_phase"):
+        del batch[key]
+    batch["status"] = "ranked"
+    report["lifecycle_fallback_ids"] = []
+    errors = report["processing_errors"]
+    if with_format:
+        errors[3] = dict(raw_item_id=8, error_type="StructuredOutputError", scope="material_format")
+    else:
+        del errors[3:]
+    reserved = [e["raw_item_id"] for e in errors]
+    done = [i for i in range(1, 11) if i not in reserved]
+    report.update(processed_raw_item_ids=done, first_attempts={"started": 8})
+    calls = [dict(provider="gemini", task="batch_preselect", status="completed")]
+    for i in range(1, 11):
+        call = dict(provider="gemini", task="rank", status="completed")
+        if i in reserved and i != 8:
+            call.update(status="failed", error_phase="http_error_5xx")
+        calls.append(call)
+    rows = []
+    for key in reserved:
+        status = {5: "human_review", 6: "blocked", 8: "human_review"}.get(key, "skipped")
+        state = dict(raw_item_id=key, state="waiting" if key == 8 else "blocked",
+                     next_action="owner_prepare" if key == 8 else None, delivery_attempts=0)
+        tasks = ["rank", "claims", "verify", "draft"] if key in (5, 8) else ["rank"]
+        if key == 6:
+            tasks += ["claims", "claims"]
+        row = dict(raw_item_id=key, status=status, lifecycle_state=state["state"],
+                   lifecycle_reason="draft_coverage_unsupported" if key == 5 else "held",
+                   reason="policy_requires_human_review" if key == 8 else "held",
+                   call_offset=len(calls)-11, call_count=len(tasks))
+        assert _settled_for_queue(key, row, state)
+        row["settled_for_queue"] = True
+        rows.append(row)
+        calls.extend(dict(provider="openai", task=t, status="completed") for t in tasks)
+    hosted = dict(status="processed", materials=rows, model_calls=len(calls)-11,
+                  packet_sizes=[len(rows)])
+    report["hosted_gpt_fallback"] = hosted
+    before = json.dumps([report, calls])
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls, quota=None) == (
+        True, "primary_probe_after_decisions")
+    assert ready["queue_series"]["kind"] == "primary_probe"
+    assert "settled_reserve" not in ready["queue_series"]
+    assert not runtime._schedule_queue({}, tmp_path, queue_only=False, calls=calls, quota={})[0]
+    assert json.dumps([report, calls]) == before
+    for item, field, wrong in (
+        (rows[-1], "settled_for_queue", False), (rows[0], "call_offset", 3),
+        (rows[0], "status", "sending"), (rows[0], "lifecycle_state", "processing"),
+        (calls[-1], "status", "failed"), (calls[5], "error_phase", "http_error_429"),
+        (report, "remaining_eligible_count", 19), (report, "lifecycle_fallback_ids", [2]),
+        (hosted, "packet_sizes", [9]), (batch, "full_review_ids", done),
+        (errors[0], "scope", "other"), (report, "processed_raw_item_ids", done[:-1]),
+    ):
+        original = item[field]
+        item[field] = wrong
+        assert not runtime.queue_cadence.primary_probe_after_stop(report, calls, settled_only=True)
+        item[field] = original
+
+
+def test_only_committed_decisions_without_delivery_can_isolate_the_previous_group():
+    from relocant_media.ops.hosted_gpt_fallback import _settled_for_queue
+
+    row = dict(raw_item_id=1, status="human_review")
+    state = dict(raw_item_id=1, delivery_attempts=0, state="waiting", next_action="owner_approval")
+    assert _settled_for_queue(1, row, state)
+    for changes in ({"raw_item_id": 2}, {"status": "failed"}, {"status": "ready"}):
+        assert not _settled_for_queue(1, {**row, **changes}, state)
+    for changes in ({"delivery_attempts": 1}, {"delivery_attempts": False},
+                    {"replacement_raw_item_id": 2}, {"lifecycle_root_raw_id": 2},
+                    {"next_action": "retry_prepare"}, {"next_action": "owner_delivery"},
+                    {"state": "processing"}, {"state": "uncertain"}, {"raw_item_id": 2}):
+        assert not _settled_for_queue(1, row, {**state, **changes})
+
+
 def test_interrupted_reserve_requires_a_closed_attempt_and_complete_evidence(tmp_path):
     report, calls = _interrupted_reserve()
     probe = runtime.queue_cadence.primary_probe_after_stop
