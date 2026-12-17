@@ -1369,8 +1369,14 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         if report["hosted_gpt_fallback"]["status"] == "processed":
             return True, "reserve_prior_media"
         return True, "reserve_call_budget"
+    settled_probe = False
     if gate == "eligible":
         kind = "recheck"
+    elif (gate in ("material_error", "reserve_unconfirmed", "audit_unconfirmed")
+          and quota is None and queue_cadence.primary_probe_after_stop(
+              report, calls, settled_only=True)):
+        kind = "primary_probe"
+        settled_probe = True
     elif (gate in ("reserve_result", "reserve_status", "reserve_unconfirmed")
           and quota is None and queue_cadence.primary_probe_after_stop(report, calls)):
         kind = "primary_probe"
@@ -1396,6 +1402,8 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
             return True, "queue_pressure_after_format_error"
         return True, "queue_pressure_after_recovery"
     if kind == "primary_probe":
+        if settled_probe:
+            return True, "primary_probe_after_decisions"
         return True, "primary_probe_after_reserve_stop"
     return True, "gemini_recheck" if kind == "recheck" else "queue_pressure"
 
