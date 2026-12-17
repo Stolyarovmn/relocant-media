@@ -2366,6 +2366,64 @@ def test_failed_comparison_and_only_the_verified_media_tail_unclaimed(tmp_path):
         target[key] = original
 
 
+@pytest.mark.parametrize("retried", [1, 4])
+def test_closed_rank_retry_in_reserve_with_audited_item(tmp_path, retried):
+    # №23843. Для открытого журнала обе разбивки дают те же 16 вызовов.
+    # На раннере у каждой новости есть точные смещения, их проверяем отдельно.
+    approval = "separate_publication_approval_required"
+    reject = "fallback_editorial_rejection"
+    failed = {"status": "failed", "error_phase": "http_error_5xx"}
+    calls = [dict(provider="gemini", task=task,
+                  **(failed if i in (4, 5, 6, 7, 8) else {"status": "completed"}))
+             for i, task in enumerate(["batch_preselect", *(["rank"] * 6),
+                                       "audit_rejection", "rank", "rank", "rank"])]
+    rows = []
+    offset = 0
+    for key, (status, reason, why, tasks) in enumerate((
+        ("skipped", "ranking_rejected", approval, ["rank"]),
+        ("skipped", "ranking_rejected", reject, ["rank"]),
+        ("skipped", "ranking_rejected", reject, ["rank"]),
+        ("blocked", "ungrounded_citation", approval, ["rank", "claims", "claims"]),
+        ("human_review", "package_requires_review", approval, [
+            "rank", "claims", "verify", "draft", "independent_facts", "independent_utility",
+            "repair_draft", "independent_facts", "independent_utility"]),
+    ), 1):
+        if key == retried:
+            tasks.insert(0, "rank")
+        rows.append(dict(raw_item_id=key, status=status, reason=reason,
+                         lifecycle_state="blocked", lifecycle_reason=why,
+                         call_offset=offset, call_count=len(tasks)))
+        calls.extend(dict(provider="openai", status="completed", task=t) for t in tasks)
+        offset += len(tasks)
+    assert offset == 16
+    hosted = dict(status="processed", model_calls=offset, packet_sizes=[5], materials=rows)
+    batch = dict(status="ranked", submitted_count=25, full_review_ids=list(range(1, 11)))
+    report = _busy_report(135)
+    report.update(processing_errors=[dict(raw_item_id=k, scope="gemini_5xx",
+        error_type="GeminiWorkerError", error_phase="http_error_5xx") for k in (1, 2, 4, 5)],
+        first_attempts={"started": 8}, processed_raw_item_ids=[3, 6, 7, 8, 9, 10],
+        deferred_audit_ids=[3], lifecycle_fallback_ids=[1, 3], hosted_gpt_fallback=hosted,
+        batch_preselection=batch)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False,
+                                   calls=calls, quota=None) == (True, "gemini_recheck")
+    assert "settled_reserve" not in ready["queue_series"]
+    gate = runtime.queue_cadence.can_recheck
+    assert not gate(report, calls, {"reports": []})
+    for target, key, wrong in (
+        (rows[retried - 1], "lifecycle_state", "waiting"),
+        (rows[retried - 1], "reason", "other"), (rows[2], "call_offset", 42),
+        (calls[11], "status", "failed"), (calls[16], "task", "rank"),
+        (hosted, "packet_sizes", [4]), (batch, "full_review_ids", list(range(1, 10))),
+        (report, "lifecycle_fallback_ids", [3, 7]), (report, "deferred_audit_ids", [2]),
+    ):
+        original = target[key]
+        target[key] = wrong
+        assert not gate(report, calls, None)
+        target[key] = original
+
+
 def test_confirm_blocked_citation_inside_a_mixed_reserve_packet(tmp_path):
     # №22831. Сравнение, пять карточек и один аудит получили HTTP 5xx.
     report = _busy_report(169)

@@ -906,13 +906,15 @@ def _evidence_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
             and tasks.get(row["raw_item_id"], [])[:1] == ["rank"])
 
 
-def _claim_blocked(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+def _claim_blocked(row: dict[str, Any], tasks: dict[int, list[str]], *,
+                   allow_rank_retry: bool = False) -> bool:
     sequence = tasks.get(row["raw_item_id"], [])
     if (row.get("status") != "blocked" or row.get("lifecycle_state") != "blocked"
             or row.get("lifecycle_reason") != "separate_publication_approval_required"):
         return False
     if row.get("reason") == "ungrounded_citation":
-        return sequence == ["rank", "claims", "claims"]
+        return (sequence == ["rank", "claims", "claims"]
+                or (allow_rank_retry and sequence == ["rank", "rank", "claims", "claims"]))
     return (row.get("reason") == "unsupported_material_claim"
             and sequence[:1] == ["rank"] and "claims" in sequence and sequence[-1] == "verify")
 
@@ -1185,6 +1187,24 @@ def _selection_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
             and tasks.get(row["raw_item_id"]) == ["rank", "rank"])
 
 
+def _closed_audit_batch(report: dict[str, Any], tasks: dict[int, list[str]],
+                        processed: list[int], failed: list[int], rows: list[Any]) -> bool:
+    """№23843. Один повтор оценки в полностью закрытом пакете с отдельным аудитом."""
+    audit = report.get("deferred_audit_ids")
+    pending = report.get("lifecycle_fallback_ids")
+    if (report.get("scheduled_audit_retry_ids") or ranking_result(report) != "ranked"
+            or not isinstance(pending, list)
+            or not isinstance(audit, list) or len(audit) != 1
+            or any(type(i) is not int or i <= 0 for i in pending + audit)
+            or len(pending) != len(set(pending)) or audit[0] not in processed
+            or set(pending).difference(failed) != set(audit) or set(tasks) != set(failed + audit)
+            or sum(seq[:2] == ["rank", "rank"] for seq in tasks.values()) != 1):
+        return False
+    return all(row.get("lifecycle_state") == "blocked" and (
+        _assigned_decision(row, tasks, allow_rank_retry=True)
+        or _claim_blocked(row, tasks, allow_rank_retry=True)) for row in rows)
+
+
 def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
                      tasks: dict[int, list[str]], stopped: set[int] | None = None) -> bool:
     """При массовом сбое проверяем каждое решение резерва до разрешения пробы."""
@@ -1204,18 +1224,20 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
     # Для продолжения сверяем весь исходный отбор и точный состав резерва.
     batch = report.get("batch_preselection")
     full = batch.get("full_review_ids") if isinstance(batch, dict) else None
-    checked_ranks = (complete and not stopped and not report.get("lifecycle_fallback_ids")
-                     and not report.get("quota_fallback_ids") and not report.get("queue_only")
+    checked_full = (complete and not stopped and not report.get("quota_fallback_ids")
+                    and not report.get("queue_only") and made_progress(report, calls)
+                    and all(error.get("scope") == "gemini_5xx" for error in errors)
+                    and isinstance(full, list) and all(type(i) is int for i in full)
+                    and len(full) == len(processed) + len(failed)
+                    and set(full) == set(processed + failed))
+    checked_ranks = (checked_full and not report.get("lifecycle_fallback_ids")
                      and ranking_result(report) in ("ranked", "http_error_5xx")
-                     and made_progress(report, calls) and set(tasks) == set(failed)
-                     and all(error.get("scope") == "gemini_5xx" for error in errors)
-                     and isinstance(full, list) and all(type(i) is int for i in full)
-                     and len(full) == len(processed) + len(failed)
-                     and set(full) == set(processed + failed))
+                     and set(tasks) == set(failed))
+    audited = checked_full and _closed_audit_batch(report, tasks, processed, failed, materials)
     return (len(set(processed + failed)) == len(processed) + len(failed)
             and all(type(i) is int and i > 0 for i in reserved)
             and len(set(reserved)) == len(reserved)
-            and all(error["raw_item_id"] in (stopped or ())
+            and all(audited or error["raw_item_id"] in (stopped or ())
                     or resolved_by_reserve(hosted, error["raw_item_id"], calls)
                     or _expired_retry(error, hosted, tasks)
                     or any(row["raw_item_id"] == error["raw_item_id"] and (
