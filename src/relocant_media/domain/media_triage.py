@@ -52,6 +52,14 @@ def _statement(title: str, text: str, original: str) -> bool:
                 and not _IMPACT.search(text) and not _service(title, text))
 
 
+def can_defer_media(row: "MediaItem") -> bool:
+    """Практические изменения и опровержения не уступают место по оценке модели."""
+    title = _clean(row.title)
+    text = title + " " + _clean(row.lead)
+    return (row.movable and not row.local and not _IMPACT.search(text)
+            and not _CHANGE.search(text) and not _service(title, text))
+
+
 @dataclass(frozen=True)
 class MediaItem:
     key: int
@@ -136,7 +144,7 @@ def _history(runs: Iterable[dict[str, Any]]) -> tuple[set[int], Counter[int]]:
 
 def rotate_media(
     items: list[MediaItem], shortlist: list[int], runs: Iterable[dict[str, Any]],
-    *, preferred: set[int] | None = None,
+    *, preferred: set[int] | None = None, screen_in_python: bool = True,
 ) -> tuple[dict[int, int], dict[str, int]]:
     """До пяти новых тем за счёт повторно отложенных, без изменения размера окна."""
     seen, deferred = _history(runs)
@@ -167,7 +175,7 @@ def rotate_media(
             leader = leaders[topics[key]]
             if leader == key and in_window[topics[key]] > 1:
                 continue
-            if (not row.local and key not in (preferred or ())
+            if (screen_in_python and not row.local and key not in (preferred or ())
                     and not _IMPACT.search(text) and not _CHANGE.search(lead)):
                 if leader != key:
                     original = " ".join(texts[leader])

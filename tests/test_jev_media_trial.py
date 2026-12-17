@@ -63,14 +63,14 @@ async def test_media_whitelist_clipping_pair_coverage_and_safe_logs(monkeypatch)
     def request(state, questions, *, model_id):
         assert model_id == "jev-1.16.0"
         assert len(state["news"]) == 24
-        assert len(questions) == 5 * 24 + 2 * 276 + 15
+        assert len(questions) == 6 * 24 + 2 * 276 + 18
         assert all(set(s) == {"title", "lead"} for s in state["news"])
         assert all(len(s["title"]) <= 160 and len(s["lead"]) <= 280 for s in state["news"])
         assert "https" not in json.dumps(state) and "a@b.rs" not in json.dumps(state)
         assert "news[0] and news[11]" in questions["repeat_10"]["instructions"]
         assert "news[22] and news[23]" in questions["update_275"]["instructions"]
         yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
-               "noise_statement", "city_concert"}
+               "noise_statement", "politics_statement", "city_concert"}
         return {"status": "ok", "model": model_id, "input_tokens": 8, "output_tokens": 4,
                 "duration_ms": 20,
                 "probabilities": {k: 0.9 if k in yes else 0.1 for k in questions}}
@@ -80,7 +80,7 @@ async def test_media_whitelist_clipping_pair_coverage_and_safe_logs(monkeypatch)
     result = await trial.trial()
     assert result["pairs"] == 276 and result["repeats"] == 0
     assert set(visited) == trial._FEEDS and result["sources"] == 4
-    assert result["controls_passed"] == 15
+    assert result["controls_passed"] == 18
     assert "Body" not in json.dumps(result) and "dummy" not in json.dumps(result)
 
 

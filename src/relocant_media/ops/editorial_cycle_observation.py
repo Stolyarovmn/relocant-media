@@ -520,6 +520,8 @@ def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> 
             "flagged", "hits", "missed", "ready", "compared", "picked", "matched", "overlooked",
             "checked", "promoted", "advanced", "criteria", "reviewed_high", "useful_high",
             "reviewed_other", "useful_other",
+            "reviewed_held", "useful_held", "repeat_candidates", "politics_candidates",
+            "repeat_held", "politics_held",
         )),
     ):
         if isinstance(data, dict):

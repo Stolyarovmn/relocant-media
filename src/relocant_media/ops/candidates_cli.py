@@ -416,6 +416,7 @@ def select_candidates(
             swaps, stats = rotate_media(
                 media, [g[0].raw_item_id for g in shortlist], history,
                 preferred=media_panel.preferred() if media_panel is not None else None,
+                screen_in_python=media_panel is None or not media_panel.assist,
             )
             if media_panel is not None:
                 media_panel.stats["promoted"] = stats.get("promoted", 0)

@@ -693,15 +693,17 @@ def run_cycle(
                     for row in pool:
                         if "media_pressure_order" in row:
                             row["after_gemini_failure"] = True
+                if panel is not None:
+                    # Один вызов за основной проход вне читающей транзакции.
+                    # Защищённые места уже отделены и не участвуют в отсеве.
+                    panel.score(pool)
+                    pool = panel.screen(pool)
+                    heartbeat["jev_media"] = panel.record
                 if extend_media and prioritize_expiring and deadlines and limit == MIXED_PASS:
                     older_media = _older_media(pool, deadlines, aware_datetime(window["until"]))
                 if queue_check:
                     recovery_pool = pool
                     pool = _recovery_pool(pool, older_media)
-                if panel is not None:
-                    # Один вызов вне читающей транзакции. Оценки не входят в запрос Gemini.
-                    panel.score(pool)
-                    heartbeat["jev_media"] = panel.record
                 selected, audit = preselect(pool, batch_slots)
                 if (not queue_check and not submissions_only and deadlines and offer_waiting_media
                         and gemini_preselection_phase({"batch_preselection": audit})
