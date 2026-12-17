@@ -6,7 +6,6 @@ import json
 import os
 import re
 from collections import Counter
-from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +19,7 @@ from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE, ev
 from relocant_media.domain.media_triage import MediaItem, rotate_media
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.domain.queue_locality import queue_scope_matcher
+from relocant_media.ops.jev_queue import MediaPanel
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import (
@@ -101,6 +101,7 @@ def select_candidates(
     allow_extra_audit_slot: bool = False,
     queue_only: bool = False,
     media_triage: dict[str, int] | None = None,
+    media_panel: MediaPanel | None = None,
     outside_headline_phrases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Only SELECT; the caller supplies a consistent read-only transaction."""
@@ -370,8 +371,9 @@ def select_candidates(
                 continue
             shortlist[index] = representatives[key]
             break
+    rotate = not queue_only and allowed_raw_ids is None
     if (city == "belgrade" and prioritize_expiring and expanded_pass and newest_first
-            and not queue_only and limit == 30 and allowed_raw_ids is None):
+            and limit == 30 and (rotate or media_panel is not None)):
         # Только первые попытки после строгих проверок. Нельзя вытеснить защищённые
         # места, предупреждения или событие с несколькими источниками.
         media = []
@@ -400,13 +402,23 @@ def select_candidates(
             )
             media.append(MediaItem(key, item.title, item.body[:500], available[key],
                                    local_item, movable))
+            if media_panel is not None and key not in priority_ids:
+                media_panel.include(media[-1], item, source)
         if media:
-            history: Iterable[dict[str, Any]] = session.scalars(select(SchedulerRun.details).where(
+            history: list[dict[str, Any]] = list(session.scalars(select(SchedulerRun.details).where(
                 SchedulerRun.task_key == f"editorial-primary:{city}",
                 SchedulerRun.started_at >= until - timedelta(hours=6),
                 SchedulerRun.finished_at <= until,
-            ).order_by(SchedulerRun.started_at.desc(), SchedulerRun.id.desc()).limit(32))
-            swaps, stats = rotate_media(media, [g[0].raw_item_id for g in shortlist], history)
+            ).order_by(SchedulerRun.started_at.desc(), SchedulerRun.id.desc()).limit(32)))
+            if media_panel is not None:
+                media_panel.restore(history)
+        if media and rotate:
+            swaps, stats = rotate_media(
+                media, [g[0].raw_item_id for g in shortlist], history,
+                preferred=media_panel.preferred() if media_panel is not None else None,
+            )
+            if media_panel is not None:
+                media_panel.stats["promoted"] = stats.get("promoted", 0)
             if media_triage is not None:
                 media_triage.update(stats)
             for index, group in enumerate(shortlist):

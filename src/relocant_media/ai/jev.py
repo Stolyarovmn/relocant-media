@@ -1,8 +1,8 @@
 """Optional TypeSafe Jev signals. Never authoritative for editorial decisions.
 
 JEV_ENABLED=false is a hard bypass: no credentials, client, or HTTP calls.
-Редакционный цикл отправляет только официальные отрывки. Проба на открытых
-лентах СМИ запускается отдельно, без доступа к базе редакции.
+Для официальных отрывков работает наблюдение. Отдельная пакетная оценка
+разрешённых открытых СМИ ограничена рабочими проходами GitHub Actions.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ def _noul(instructions: str) -> dict[str, str]:
 def _request(
     state: dict[str, Any],
     questions: dict[str, dict[str, str]],
+    *, model_id: str = MODEL,
 ) -> dict[str, Any]:
     if not jev_enabled():
         return {"status": "disabled"}
@@ -49,7 +50,7 @@ def _request(
             response = client.post(
                 ENDPOINT,
                 headers={"Authorization": f"Bearer {key}"},
-                json={"model": MODEL, "state": state, "questions": questions},
+                json={"model": model_id, "state": state, "questions": questions},
             )
             response.raise_for_status()
             payload = response.json()
@@ -78,7 +79,7 @@ def _request(
         model = payload.get("model")
         return {
             "status": "ok",
-            "model": model if isinstance(model, str) else MODEL,
+            "model": model if isinstance(model, str) else model_id,
             "duration_ms": round((time.monotonic() - started) * 1000),
             "input_tokens": (
                 usage.get("input_tokens")

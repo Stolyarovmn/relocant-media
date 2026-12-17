@@ -504,6 +504,40 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
     }
 
 
+def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> dict[str, Any]:
+    # Внутренние отпечатки, тексты и произвольные поля никогда не попадают в Actions.
+    result: dict[str, Any] = {}
+    panel = details.get("jev_media")
+    stats = panel.get("stats") if isinstance(panel, dict) else None
+    for name, data, fields in (
+        ("media_triage", details.get("media_triage"),
+         ("screened", "evaluated", "topics", "grouped", "unseen", "rotated")),
+        ("jev_media", stats, (
+            "eligible", "cached", "submitted", "questions", "duration_ms", "input_tokens",
+            "output_tokens", "controls_passed", "positive", "pairs", "repeats", "updates",
+            "flagged", "hits", "missed", "ready", "compared", "picked", "matched", "overlooked",
+            "checked", "promoted", "advanced",
+        )),
+    ):
+        if isinstance(data, dict):
+            result[name] = {k: data[k] for k in fields
+                            if type(data.get(k)) is int and 0 <= data[k] <= 1_000_000}
+    if isinstance(stats, dict) and stats.get("status") in (
+        "cached_only", "empty", "ok", "control_failed", "unavailable",
+    ):
+        result["jev_media"]["status"] = stats["status"]
+        reviews = panel.get("reviews") if isinstance(panel, dict) else None
+        if isinstance(reviews, dict):
+            for flag, group in ((True, "high"), (False, "other")):
+                rows = [m for m in materials if reviews.get(str(m["raw_item_id"])) is flag]
+                result["jev_media"][group + "_processed"] = len(rows)
+                result["jev_media"][group + "_rejected"] = sum(
+                    m["status"] == "skipped" and m["reason"] == "ranking_rejected" for m in rows)
+                result["jev_media"][group + "_published"] = sum(
+                    type(m.get("telegram_message_id")) is int for m in rows)
+    return result
+
+
 def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
     uri = snapshot.resolve(strict=True).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -616,6 +650,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
         ) if isinstance(discovery, dict) and type(discovery.get(key)) is int
             and 0 <= discovery[key] <= 100_000}
         return {"scheduler_run_id": cycle_id, "status": _token(status),
+                **_triage_counts(details, materials),
                 **({"telegram_discovery": telegram} if telegram else {}),
                 **({"preselection_phase": preselection_phase} if preselection_phase else {}),
                 **({"recent_gemini_failure": True}

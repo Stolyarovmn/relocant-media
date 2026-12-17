@@ -226,6 +226,7 @@ jobs:
           EDITORIAL_OWNER_USER_ID: ${{ vars.EDITORIAL_OWNER_USER_ID }}
           EDITORIAL_OWNER_CHAT_ID: ${{ vars.EDITORIAL_OWNER_CHAT_ID }}
           JEV_ENABLED: ${{ vars.JEV_ENABLED || 'false' }}
+          JEV_MEDIA_MODE: ${{ vars.JEV_MEDIA_MODE || 'assist' }}
           TYPESAFE_API_KEY: ${{ steps.mode.outputs.value != 'drain-close' && secrets.TYPESAFE_API_KEY || '' }}
           WORKER_MODE: ${{ steps.mode.outputs.value }}
           CLOUD_DISCOVERY_BATCH: ${{ inputs.discovery_batch }}

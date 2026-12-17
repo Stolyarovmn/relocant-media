@@ -3072,6 +3072,149 @@ def test_reserve_requires_complete_call_and_outcome_evidence():
     assert target(report, [*calls[:-1], {**calls[-1], "status": "failed"}]) is None
 
 
+def _interrupted_reserve():
+    # №23676. После частичного успеха Gemini на первой карточке резерва
+    # прервалась подготовка. Оставшиеся шесть GPT ещё не захватывал.
+    report = _busy_report(65)
+    report.update(extension_stop="errors", first_attempts={"started": 7},
+                  processed_raw_item_ids=[1, 2, 3, 4], lifecycle_fallback_ids=[1, 10],
+                  deferred_audit_ids=[1], error_media_tail_ids=[10],
+                  processing_errors=[{"raw_item_id": key, "error_type": "GeminiWorkerError",
+                                      "scope": "gemini_5xx", "error_phase": "http_error_5xx"}
+                                     for key in range(5, 10)],
+                  batch_preselection={"status": "fallback", "error_stage": "provider",
+                      "error_type": "GeminiWorkerError", "error_phase": "http_error_5xx",
+                      "submitted_count": 29, "selected_ids": list(range(4, 9)),
+                      "media_extension_ids": [9, 10], "full_review_ids": list(range(1, 11)),
+                      "deferred_ids": list(range(11, 33))})
+    report["hosted_gpt_fallback"] = {
+        "status": "budget_or_provider_unavailable", "stop_reason": "provider_unavailable",
+        "model_calls": 4, "packet_sizes": [5, 2], "not_started_count": 6,
+        "omitted": {str(key): "reserve_stopped" for key in (1, 6, 7, 8, 9, 10)},
+        "materials": [{"raw_item_id": 5, "status": "failed", "error_type": "OpenAIReserveError",
+                       "failure_step": "prepare", "lifecycle_state": "blocked",
+                       "lifecycle_reason": "fallback_attempt_failed"}],
+    }
+    calls = []
+    for task in ("-batch_preselect", "-audit_rejection", "rank", "rank", "rank",
+                 "-rank", "-rank", "-rank", "-rank", "-rank"):
+        calls.append({"provider": "gemini", "task": task.lstrip("-"), "status": "completed"})
+        if task.startswith("-"):
+            calls[-1].update(status="failed", error_phase="http_error_5xx")
+    calls.extend({"provider": "openai", "task": task, "status": "completed"}
+                 for task in ("rank", "claims", "verify", "draft"))
+    calls[-1].update(status="failed")
+    return report, calls
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_closed_reserve_failure_allows_one_primary_probe_after_intake(
+        context, tmp_path, monkeypatch, paused, capsys):
+    store, _ = context
+    report, calls = _interrupted_reserve()
+    commands = _queue_worker(monkeypatch, report, calls)
+    env = {"ACTIONS_CUTOVER_CONFIRMED": "true", "GITHUB_REPOSITORY": runtime.REPO,
+           "GITHUB_REF": "refs/heads/main", "GH_STATE_TOKEN": "SECRET", "OPENAI_API_KEY": "fake"}
+    keys, child = [], runtime.run_child
+
+    def observe(command, environment):
+        keys.append("OPENAI_API_KEY" in environment)
+        return child(command, environment)
+
+    monkeypatch.setattr(runtime, "run_child", observe)
+    assert execute(context, tmp_path / "full", monkeypatch, mode="auto", environment=env) == 0
+    assert keys == [True] and store.state["queue_pass_pending"]
+    assert store.state["queue_series"]["kind"] == "primary_probe"
+    full = datetime.fromisoformat(store.state["last_editorial_at"])
+    assert not runtime.queue_pass_due(store.state, full + timedelta(minutes=11))
+    clock = [full + timedelta(minutes=6)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(runtime, "datetime", Clock)
+    assert execute(context, tmp_path / "intake", monkeypatch, mode="auto", environment=env) == 0
+    assert commands[-1][2].endswith("intake_batch")
+    assert not runtime.queue_pass_due(store.state, full + timedelta(minutes=9))
+    assert not runtime.queue_pass_due(store.state, full + timedelta(minutes=22))
+    clock[0] += timedelta(minutes=5)
+    report["queue_recovery_paused"] = paused
+    assert execute(context, tmp_path / "check", monkeypatch, mode="auto", environment=env) == 0
+    assert {"--queue-only", "--queue-first", "--queue-check"} <= set(commands[-1])
+    assert "--queue-prior-calls" not in commands[-1] and "--queue-reserve" not in commands[-1]
+    assert not keys[-1] and env["OPENAI_API_KEY"] == "fake"
+    assert store.state["last_editorial_at"] == full.isoformat()
+    assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+    expected = "gemini_recheck_paused" if paused else "primary_probe_complete"
+    assert expected in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("stop", "sizes", "allowed"), [
+    ("provider_unavailable", [4], True),
+    ("call_budget", [7, 6, 6], True),
+    ("call_budget", [6, 6, 6], False),
+])
+def test_primary_probe_verifies_each_preceding_decision_and_limit(stop, sizes, allowed):
+    report, calls = _interrupted_reserve()
+    probe = runtime.queue_cadence.primary_probe_after_stop
+    hosted = report["hosted_gpt_fallback"]
+    unavailable = stop == "provider_unavailable"
+    if not unavailable:
+        del calls[-4:]
+        hosted.update(stop_reason=stop, model_calls=0, materials=[])
+    for key, size in enumerate(sizes, 6):
+        row = {"raw_item_id": key, "call_offset": hosted["model_calls"] - (4 if unavailable else 0),
+               "call_count": size, "status": "human_review",
+               "reason": "policy_requires_human_review", "lifecycle_state": "waiting",
+               "lifecycle_reason": "waiting_for_owner_review_preparation"}
+        tasks = ["rank", "claims", "verify"] + ["draft"] * (size - 3)
+        position = len(calls) - (4 if unavailable else 0)
+        calls[position:position] = [{"provider": "openai", "task": task, "status": "completed"}
+                                    for task in tasks]
+        hosted["materials"].insert(len(hosted["materials"]) - int(unavailable), row)
+        hosted["model_calls"] += size
+        del hosted["omitted"][str(key)]
+    if not unavailable:
+        hosted["omitted"]["5"] = "reserve_stopped"
+    hosted["not_started_count"] = len(hosted["omitted"])
+    assert probe(report, calls) is allowed
+    row["call_offset"] += 1
+    assert not probe(report, calls)
+
+
+def test_interrupted_reserve_requires_a_closed_attempt_and_complete_evidence(tmp_path):
+    report, calls = _interrupted_reserve()
+    probe = runtime.queue_cadence.primary_probe_after_stop
+    assert probe(report, calls)
+    hosted = report["hosted_gpt_fallback"]
+    row = hosted["materials"][0]
+    for change in ({"failure_step": "commit"}, {"error_type": "OpenAIQuotaUnavailable"},
+                   {"lifecycle_state": "processing"}, {"lifecycle_reason": "claim_lost"}):
+        changed = {**hosted, "materials": [{**row, **change}]}
+        assert not probe({**report, "hosted_gpt_fallback": changed}, calls)
+    for change in ({"model_calls": True}, {"stop_reason": "time_budget"}, {"omitted": {}},
+                   {"not_started_count": 5}, {"packet_sizes": [5, 1]}, {"model_calls": 25}):
+        assert not probe({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    for change in ({"queue_only": True}, {"submissions_only": True}, {"scope_limited": True},
+                   {"processed_raw_item_ids": []}, {"remaining_eligible_count": 9},
+                   {"quota_deferred_count": 1}, {"first_attempts": {"started": 0}},
+                   {"lifecycle_fallback_ids": [1, 11]}, {"deferred_audit_ids": []},
+                   {"deferred_audit_ids": [2]}):
+        assert not probe({**report, **change}, calls)
+    for index, change in ((0, {"status": "completed"}), (5, {"error_phase": "http_error_429"}),
+                          (-1, {"status": "completed"}), (-2, {"status": "failed"}),
+                          (-3, {"provider": "gemini"})):
+        changed = calls.copy()
+        changed[index] = {**calls[index], **change}
+        assert not probe(report, changed)
+    assert not probe(report, calls[:-1])
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert not runtime._schedule_queue({}, tmp_path, queue_only=False, calls=calls,
+                                       quota={"reports": []})[0]
+
+
 @pytest.mark.parametrize("phase", ["http_error_429", "http_error_5xx"])
 def test_recheck_only_after_pause_and_intake(context, tmp_path, monkeypatch, phase, capsys):
     store, _ = context

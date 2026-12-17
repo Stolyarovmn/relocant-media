@@ -115,6 +115,7 @@ def _history(runs: Iterable[dict[str, Any]]) -> tuple[set[int], Counter[int]]:
 
 def rotate_media(
     items: list[MediaItem], shortlist: list[int], runs: Iterable[dict[str, Any]],
+    *, preferred: set[int] | None = None,
 ) -> tuple[dict[int, int], dict[str, int]]:
     """До пяти новых тем за счёт повторно отложенных, без изменения размера окна."""
     seen, deferred = _history(runs)
@@ -124,14 +125,17 @@ def rotate_media(
     represented = {topic for key, topic in topics.items() if key in occupied}
     candidates = []
     slots = []
+    once = []
     for row in items:
         key = row.key
         title, lead = texts[key]
         text = title + " " + lead
         service = _service(title, text)
-        if (key in shortlist and row.movable and deferred[key] >= 2 and not service
-                and not _CHANGE.search(title)):
-            slots.append(row)
+        if (key in shortlist and row.movable and not service and not _CHANGE.search(title)):
+            if deferred[key] >= 2:
+                slots.append(row)
+            elif deferred[key] == 1 and not row.local and key not in (preferred or ()):
+                once.append(row)
         if key in occupied or topics[key] in represented:
             continue
         useful = service and (row.local or bool(_DISTRICT.search(text)))
@@ -150,8 +154,19 @@ def rotate_media(
             slots.remove(slot)
             swaps[slot.key] = key
             represented.add(topics[key])
+    # Допускаем одну новую тему к независимому сравнению за счёт общей,
+    # уже отложенной темы. Срок новой темы не позже исходной.
+    promoted = False
+    if preferred and once and len(swaps) < 5:
+        target = max(once, key=lambda row: row.deadline)
+        for _, _, deadline, key in sorted(candidates):
+            if key in preferred and topics[key] not in represented and deadline <= target.deadline:
+                swaps[target.key] = key
+                promoted = True
+                break
     sizes = Counter(topics.values())
     return swaps, {
+        **({"promoted": 1} if promoted else {}),
         "evaluated": len(items), "topics": len(sizes),
         "grouped": sum(size for size in sizes.values() if size > 1),
         "unseen": sum(row.key not in seen for row in items), "rotated": len(swaps),
