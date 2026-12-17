@@ -127,6 +127,7 @@ from relocant_media.ops.newsroom_triage import triage_queue
 from relocant_media.ops.primary_cycle import run_cycle
 from relocant_media.ops.queue_cadence import (
     outage_media_target,
+    quota_spare_target,
     ranked_quota_target,
     recheck_spares,
     valid_reserve_target,
@@ -1833,6 +1834,12 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
         saved = session.get(SchedulerRun, origin)
         details = saved.details if saved and saved.status == "partial" else {}
         ranked = ranked_quota_target(details)
+        quota_spares = quota_spare_target(details)
+        if quota_spares and quota_spares == target:
+            ranked = quota_spares
+        elif "quota_spare_ids" in details and target and (
+                not quota_spares or not set(target[1:]).isdisjoint(quota_spares[1:])):
+            raise ValueError("Состав отложенных тем после 429 изменился")
         outage = outage_media_target(details)
         if "recheck_spare_ids" in details:
             prior = session.scalar(select(SchedulerRun).where(

@@ -268,14 +268,16 @@ def _comparison_outage(batch: dict[str, Any]) -> bool:
             and batch.get("error_phase") == "http_error_5xx" and "retry_reason" not in batch)
 
 
-def verified_deferred_media(previous: dict[str, Any], *, paused: bool) -> set[int]:
+def verified_deferred_media(previous: dict[str, Any], *, paused: bool,
+                            quota: bool = False) -> set[int]:
     """Сверить состав предыдущего сравнения, включая исходный список при 5xx."""
     batch = previous.get("batch_preselection")
     if (previous.get("status") != "PRIMARY_PARTIAL" or previous.get("queue_only")
             or previous.get("submissions_only") or previous.get("scope_limited")
             or type(previous.get("run_id")) is not int or previous["run_id"] <= 0
             or not isinstance(batch, dict) or not (
-                batch.get("status") == "ranked" or paused and _comparison_outage(batch))):
+                batch.get("status") == "ranked" or paused and _comparison_outage(batch)
+                or quota and gemini_preselection_phase(previous) == "http_error_429")):
         return set()
     selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
     full, extra = batch.get("full_review_ids"), batch.get("media_extension_ids", [])
@@ -787,6 +789,79 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
             return False
     phases = [c.get("error_phase") for c in failed if c["task"] != "audit_rejection"]
     return phases == [e["error_phase"] for e in errors]
+
+
+def quota_spare_target(report: dict[str, Any]) -> list[int] | None:
+    """Повторно проверяем исходное сравнение и непересечение при чтении из БД."""
+    ids = report.get("quota_spare_ids")
+    offered = report.get("quota_fallback_ids")
+    batch = report.get("batch_preselection")
+    if (not isinstance(ids, list) or not valid_reserve_target([report.get("run_id"), *ids])
+            or not isinstance(batch, dict) or "retry_reason" in batch
+            or gemini_preselection_phase(report) != "http_error_429"
+            or type(batch.get("quota_screened")) is not int
+            or not len(ids) <= batch["quota_screened"] <= 30
+            or report.get("processed_raw_item_ids") != [] or report.get("processing_errors") != []
+            or report.get("flight_review_ids") or report.get("deferred_audit_ids")
+            or report.get("outage_media_ids") or report.get("recheck_spare_ids")
+            or not isinstance(offered, list) or not 1 <= len(offered) <= MAX_PRIMARY_ITEMS
+            or not all(type(k) is int and k > 0 for k in offered)
+            or type(report.get("quota_fallback_count")) is not int
+            or type(report.get("quota_deferred_count")) is not int
+            or not len(set(offered)) == len(offered) == report["quota_fallback_count"]
+            or report["quota_deferred_count"] < len(offered)
+            or (available_events(report) or 0) < LARGE_QUEUE):
+        return None
+    deferred = verified_deferred_media(report, paused=False, quota=True)
+    pending = report.get("lifecycle_fallback_ids", [])
+    if (not deferred or not set(ids) <= deferred or not isinstance(pending, list)
+            or not all(type(k) is int and k > 0 for k in pending)
+            or len(set(pending)) != len(pending)
+            or not set(offered) <= deferred.union(batch["full_review_ids"])
+            or not set(ids).isdisjoint(offered + pending)):
+        return None
+    return [report["run_id"], *ids]
+
+
+def verified_quota_spares(report: dict[str, Any], calls: list[Any]) -> list[int] | None:
+    """Один 429 на сравнении. Пропуск из-за срока не возвращает тему в резерв."""
+    target = quota_spare_target(report)
+    hosted = report.get("hosted_gpt_fallback")
+    if (not target or not isinstance(hosted, dict) or not 1 <= len(calls) <= MAX_CALLS + 1
+            or not isinstance(calls[0], dict) or calls[0].get("provider") != "gemini"
+            or calls[0].get("task") != "batch_preselect" or calls[0].get("status") != "failed"
+            or calls[0].get("error_phase") != "http_error_429"
+            or hosted.get("stop_reason") or hosted.get("not_started_count")):
+        return None
+    rows = hosted.get("materials")
+    if (not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows)
+            or type(hosted.get("model_calls")) is not int
+            or hosted["model_calls"] != len(calls) - 1):
+        return None
+    expected = set(report["quota_fallback_ids"]).union(report.get("lifecycle_fallback_ids", []))
+    tasks = _reserve_tasks(hosted, calls)
+    if (not tasks.keys() <= expected or len(expected) > MAX_PRIMARY_ITEMS
+            or hosted.get("omitted", {}) != {str(i): "deadline" for i in expected - tasks.keys()}):
+        return None
+    if not rows:
+        return target if (hosted.get("status") == "no_pending_candidates"
+                          and len(calls) == 1 and not hosted.get("packet_sizes")) else None
+    if (not tasks or hosted.get("status") != "processed"
+            or hosted.get("packet_sizes") != [min(5, len(rows) - pos)
+                                             for pos in range(0, len(rows), 5)]
+            or not all(type(size) is int for size in hosted["packet_sizes"])):
+        return None
+    for row in rows:
+        sequence = tasks[row["raw_item_id"]]
+        ready = (row.get("status") == row.get("lifecycle_state") == "ready"
+                 and row.get("lifecycle_reason") == "reviewed_ready"
+                 and {"independent_facts", "independent_utility"} <= set(sequence))
+        closed = (row.get("settled_for_queue") is True and row.get("lifecycle_state") == "blocked"
+                  and row.get("status") in ("skipped", "blocked", "human_review"))
+        if sequence[0] != "rank" or not (ready or closed or _translation_held(row, tasks)
+                                        or _assigned_decision(row, tasks, allow_rank_retry=True)):
+            return None
+    return target
 
 
 def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None:

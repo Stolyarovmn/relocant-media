@@ -511,12 +511,17 @@ def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> 
     stats = panel.get("stats") if isinstance(panel, dict) else None
     for name, data, fields in (
         ("media_triage", details.get("media_triage"),
-         ("screened", "evaluated", "topics", "grouped", "unseen", "rotated")),
+         ("screened", "evaluated", "topics", "grouped", "unseen", "rotated",
+          "statements", "similar_slots", "similar_replaced", "statement_slots",
+          "statement_replaced")),
         ("jev_media", stats, (
             "eligible", "cached", "submitted", "questions", "duration_ms", "input_tokens",
             "output_tokens", "controls_passed", "positive", "pairs", "repeats", "updates",
             "flagged", "hits", "missed", "ready", "compared", "picked", "matched", "overlooked",
-            "checked", "promoted", "advanced",
+            "checked", "promoted", "advanced", "criteria", "reviewed_high", "useful_high",
+            "reviewed_other", "useful_other",
+            "reviewed_held", "useful_held", "repeat_candidates", "politics_candidates",
+            "repeat_held", "politics_held",
         )),
     ):
         if isinstance(data, dict):
