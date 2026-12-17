@@ -43,10 +43,12 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
     kind = series.get("kind")
     recovery = kind in ("urgent_after_recheck", "reserve_after_recheck", "large_after_recheck")
     probe = kind in ("recheck", "primary_probe")
+    after_reserve = kind == "probe_after_reserve"
     if (type(done) is not int or not 0 <= done < MAX_EXTRA_PASSES
-            or (not recovery and not probe and kind not in ("backlog", "reserve", "after_recheck"))
+            or (not recovery and not probe and not after_reserve
+                and kind not in ("backlog", "reserve", "after_recheck"))
             or ((probe or kind == "reserve") and done)
-            or ((recovery or kind == "after_recheck") and done != 1)
+            or ((recovery or after_reserve or kind == "after_recheck") and done != 1)
             or (kind in ("reserve", "reserve_after_recheck")
                 and not valid_reserve_target(series.get("target")))):
         return False
@@ -57,6 +59,7 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
     delay = timedelta(minutes=10) if probe else PASS_DELAY
     window = URGENT_RECOVERY_WINDOW if recovery else SERIES_WINDOW
     return (last.tzinfo is not None and full <= last < intake <= now
+            and (not after_reserve or (full < last and now - full >= timedelta(minutes=10)))
             and (not recovery or timedelta(minutes=10) <= last - full < SERIES_WINDOW - PASS_DELAY)
             and now - last >= delay and now - full < window)
 
@@ -829,6 +832,63 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
     return target
 
 
+def verified_fresh_reserve(series: dict[str, Any], report: dict[str, Any],
+                           calls: list[Any]) -> bool:
+    """Вернуться к Gemini только после полного учёта отдельной группы свежих СМИ."""
+    target = series.get("target")
+    hosted = report.get("hosted_gpt_fallback")
+    if (series.get("kind") != "reserve" or series.get("done") != 0
+            or series.get("large_outage") is not True or series.get("last") != series.get("full")
+            or not isinstance(target, list) or not valid_reserve_target(target)
+            or report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only") is not True
+            or report.get("reserve_from_outage") is not True or report.get("reserve_from_ranked")
+            or report.get("submissions_only") or report.get("processing_errors") != []
+            or report.get("processed_raw_item_ids") != [] or not isinstance(hosted, dict)
+            or type(report.get("run_id")) is not int or report["run_id"] <= target[0]
+            or report.get("lifecycle_fallback_ids") != target[1:]):
+        return False
+    rows = hosted.get("materials")
+    if (not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows)
+            or not 1 <= len(calls) <= MAX_CALLS or hosted.get("model_calls") != len(calls)
+            or hosted.get("call_limit") is not None
+            or not isinstance(hosted.get("packet_sizes"), list)
+            or not all(type(size) is int for size in hosted["packet_sizes"])
+            or hosted["packet_sizes"] != [min(5, len(target) - 1 - i)
+                                           for i in range(0, len(target) - 1, 5)]):
+        return False
+    tasks = _reserve_tasks(hosted, calls)
+    if not tasks or not tasks.keys() <= set(target[1:]):
+        return False
+    stopped = set(target[1:]).difference(tasks)
+    if stopped:
+        if (hosted.get("status") != "budget_or_provider_unavailable"
+                or hosted.get("stop_reason") != "call_budget"
+                or len(calls) + MIN_CALLS_TO_START <= MAX_CALLS
+                or type(hosted.get("not_started_count")) is not int
+                or hosted["not_started_count"] != len(stopped)
+                or hosted.get("omitted") != {str(k): "reserve_stopped" for k in stopped}):
+            return False
+    elif not _complete_reserve(hosted, tasks):
+        return False
+    finished = 0
+    for row in rows:
+        sequence = tasks[row["raw_item_id"]]
+        ready = (row.get("status") == row.get("lifecycle_state") == "ready"
+                 and row.get("lifecycle_reason") == "reviewed_ready"
+                 and sequence[:1] == ["rank"] and {"verify", "draft", "independent_facts",
+                                                    "independent_utility"} <= set(sequence))
+        if ready or _assigned_decision(row, tasks, allow_rank_retry=True):
+            finished += 1
+            continue
+        if not (row.get("status") == "failed" and row.get("failure_step") == "prepare"
+                and row.get("error_type") == "ReviewEvidenceChanged"
+                and row.get("lifecycle_state") == "blocked"
+                and row.get("lifecycle_reason") == "fallback_attempt_failed"
+                and sequence[:1] == ["rank"] and "verify" in sequence and "draft" in sequence):
+            return False
+    return finished > 0 and len(rows) - finished <= 1
+
+
 def _complete_reserve(hosted: dict[str, Any], tasks: dict[int, list[str]], *,
                       late_audit: int | None = None) -> bool:
     omitted = hosted.get("omitted")
@@ -846,13 +906,15 @@ def _evidence_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
             and tasks.get(row["raw_item_id"], [])[:1] == ["rank"])
 
 
-def _claim_blocked(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+def _claim_blocked(row: dict[str, Any], tasks: dict[int, list[str]], *,
+                   allow_rank_retry: bool = False) -> bool:
     sequence = tasks.get(row["raw_item_id"], [])
     if (row.get("status") != "blocked" or row.get("lifecycle_state") != "blocked"
             or row.get("lifecycle_reason") != "separate_publication_approval_required"):
         return False
     if row.get("reason") == "ungrounded_citation":
-        return sequence == ["rank", "claims", "claims"]
+        return (sequence == ["rank", "claims", "claims"]
+                or (allow_rank_retry and sequence == ["rank", "rank", "claims", "claims"]))
     return (row.get("reason") == "unsupported_material_claim"
             and sequence[:1] == ["rank"] and "claims" in sequence and sequence[-1] == "verify")
 
@@ -1125,6 +1187,24 @@ def _selection_held(row: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
             and tasks.get(row["raw_item_id"]) == ["rank", "rank"])
 
 
+def _closed_audit_batch(report: dict[str, Any], tasks: dict[int, list[str]],
+                        processed: list[int], failed: list[int], rows: list[Any]) -> bool:
+    """№23843. Один повтор оценки в полностью закрытом пакете с отдельным аудитом."""
+    audit = report.get("deferred_audit_ids")
+    pending = report.get("lifecycle_fallback_ids")
+    if (report.get("scheduled_audit_retry_ids") or ranking_result(report) != "ranked"
+            or not isinstance(pending, list)
+            or not isinstance(audit, list) or len(audit) != 1
+            or any(type(i) is not int or i <= 0 for i in pending + audit)
+            or len(pending) != len(set(pending)) or audit[0] not in processed
+            or set(pending).difference(failed) != set(audit) or set(tasks) != set(failed + audit)
+            or sum(seq[:2] == ["rank", "rank"] for seq in tasks.values()) != 1):
+        return False
+    return all(row.get("lifecycle_state") == "blocked" and (
+        _assigned_decision(row, tasks, allow_rank_retry=True)
+        or _claim_blocked(row, tasks, allow_rank_retry=True)) for row in rows)
+
+
 def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
                      tasks: dict[int, list[str]], stopped: set[int] | None = None) -> bool:
     """При массовом сбое проверяем каждое решение резерва до разрешения пробы."""
@@ -1144,18 +1224,20 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
     # Для продолжения сверяем весь исходный отбор и точный состав резерва.
     batch = report.get("batch_preselection")
     full = batch.get("full_review_ids") if isinstance(batch, dict) else None
-    checked_ranks = (complete and not stopped and not report.get("lifecycle_fallback_ids")
-                     and not report.get("quota_fallback_ids") and not report.get("queue_only")
+    checked_full = (complete and not stopped and not report.get("quota_fallback_ids")
+                    and not report.get("queue_only") and made_progress(report, calls)
+                    and all(error.get("scope") == "gemini_5xx" for error in errors)
+                    and isinstance(full, list) and all(type(i) is int for i in full)
+                    and len(full) == len(processed) + len(failed)
+                    and set(full) == set(processed + failed))
+    checked_ranks = (checked_full and not report.get("lifecycle_fallback_ids")
                      and ranking_result(report) in ("ranked", "http_error_5xx")
-                     and made_progress(report, calls) and set(tasks) == set(failed)
-                     and all(error.get("scope") == "gemini_5xx" for error in errors)
-                     and isinstance(full, list) and all(type(i) is int for i in full)
-                     and len(full) == len(processed) + len(failed)
-                     and set(full) == set(processed + failed))
+                     and set(tasks) == set(failed))
+    audited = checked_full and _closed_audit_batch(report, tasks, processed, failed, materials)
     return (len(set(processed + failed)) == len(processed) + len(failed)
             and all(type(i) is int and i > 0 for i in reserved)
             and len(set(reserved)) == len(reserved)
-            and all(error["raw_item_id"] in (stopped or ())
+            and all(audited or error["raw_item_id"] in (stopped or ())
                     or resolved_by_reserve(hosted, error["raw_item_id"], calls)
                     or _expired_retry(error, hosted, tasks)
                     or any(row["raw_item_id"] == error["raw_item_id"] and (

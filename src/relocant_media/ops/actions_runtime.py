@@ -1240,7 +1240,16 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     if queue_only:
         # Новую пробу не назначаем. Если восстановление доказано, допустим
         # один обычный смешанный разбор в оставшееся время прежнего окна.
-        if previous.get("kind") == "primary_probe":
+        if (previous.get("kind") == "reserve" and quota is None
+                and previous.get("full") == ready.get("last_editorial_at")
+                and queue_cadence.verified_fresh_reserve(previous, report, calls)):
+            start = ready["last_editorial_at"]
+            if not queue_cadence.has_time_for_extra(start, ready.get("finished_at", "")):
+                return False, "queue_window_closed"
+            ready["queue_series"] = {"kind": "probe_after_reserve", "done": 1,
+                                     "full": start, "last": ready["finished_at"]}
+            return True, "primary_probe_after_fresh_reserve"
+        if previous.get("kind") in ("primary_probe", "probe_after_reserve"):
             # После отказа резерва разрешена только одна изолированная проверка Gemini.
             if report.get("queue_recovery_paused"):
                 return False, "gemini_recheck_paused"
@@ -1345,6 +1354,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         if diagnostics is not None:
             diagnostics["reserve_pending_count"] = len(target) - 1
         if outage:
+            if available >= len(outage) - 1 + 2 * queue_cadence.LARGE_QUEUE:
+                # Единственная следующая проверка после 5xx без 429 и без нового GPT.
+                ready["queue_series"]["large_outage"] = True
             return True, "reserve_fresh_after_outage"
         if report.get("processed_raw_item_ids"):
             if queue_cadence.ranking_result(report) == "http_error_5xx":
@@ -1513,12 +1525,12 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
         if queue_only:
             if "queue_series" in state:
                 series = state["queue_series"]
-                primary_probe = series["kind"] == "primary_probe"
+                primary_probe = series["kind"] in ("primary_probe", "probe_after_reserve")
                 queue_check = series["kind"] == "recheck" or primary_probe
                 if series["kind"] in ("reserve", "reserve_after_recheck"):
                     reserve_target = series["target"]
                 else:
-                    queue_first = (series["done"] in (0, 2)
+                    queue_first = (primary_probe or series["done"] in (0, 2)
                                    or series["kind"] == "urgent_after_recheck")
             _runtime_phase("queue_pass_selected")
     slot = (due_digest_slot(datetime.now(UTC)) if mode in {"digest", "editorial", "intake"}

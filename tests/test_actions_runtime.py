@@ -2366,6 +2366,64 @@ def test_failed_comparison_and_only_the_verified_media_tail_unclaimed(tmp_path):
         target[key] = original
 
 
+@pytest.mark.parametrize("retried", [1, 4])
+def test_closed_rank_retry_in_reserve_with_audited_item(tmp_path, retried):
+    # №23843. Для открытого журнала обе разбивки дают те же 16 вызовов.
+    # На раннере у каждой новости есть точные смещения, их проверяем отдельно.
+    approval = "separate_publication_approval_required"
+    reject = "fallback_editorial_rejection"
+    failed = {"status": "failed", "error_phase": "http_error_5xx"}
+    calls = [dict(provider="gemini", task=task,
+                  **(failed if i in (4, 5, 6, 7, 8) else {"status": "completed"}))
+             for i, task in enumerate(["batch_preselect", *(["rank"] * 6),
+                                       "audit_rejection", "rank", "rank", "rank"])]
+    rows = []
+    offset = 0
+    for key, (status, reason, why, tasks) in enumerate((
+        ("skipped", "ranking_rejected", approval, ["rank"]),
+        ("skipped", "ranking_rejected", reject, ["rank"]),
+        ("skipped", "ranking_rejected", reject, ["rank"]),
+        ("blocked", "ungrounded_citation", approval, ["rank", "claims", "claims"]),
+        ("human_review", "package_requires_review", approval, [
+            "rank", "claims", "verify", "draft", "independent_facts", "independent_utility",
+            "repair_draft", "independent_facts", "independent_utility"]),
+    ), 1):
+        if key == retried:
+            tasks.insert(0, "rank")
+        rows.append(dict(raw_item_id=key, status=status, reason=reason,
+                         lifecycle_state="blocked", lifecycle_reason=why,
+                         call_offset=offset, call_count=len(tasks)))
+        calls.extend(dict(provider="openai", status="completed", task=t) for t in tasks)
+        offset += len(tasks)
+    assert offset == 16
+    hosted = dict(status="processed", model_calls=offset, packet_sizes=[5], materials=rows)
+    batch = dict(status="ranked", submitted_count=25, full_review_ids=list(range(1, 11)))
+    report = _busy_report(135)
+    report.update(processing_errors=[dict(raw_item_id=k, scope="gemini_5xx",
+        error_type="GeminiWorkerError", error_phase="http_error_5xx") for k in (1, 2, 4, 5)],
+        first_attempts={"started": 8}, processed_raw_item_ids=[3, 6, 7, 8, 9, 10],
+        deferred_audit_ids=[3], lifecycle_fallback_ids=[1, 3], hosted_gpt_fallback=hosted,
+        batch_preselection=batch)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False,
+                                   calls=calls, quota=None) == (True, "gemini_recheck")
+    assert "settled_reserve" not in ready["queue_series"]
+    gate = runtime.queue_cadence.can_recheck
+    assert not gate(report, calls, {"reports": []})
+    for target, key, wrong in (
+        (rows[retried - 1], "lifecycle_state", "waiting"),
+        (rows[retried - 1], "reason", "other"), (rows[2], "call_offset", 42),
+        (calls[11], "status", "failed"), (calls[16], "task", "rank"),
+        (hosted, "packet_sizes", [4]), (batch, "full_review_ids", list(range(1, 10))),
+        (report, "lifecycle_fallback_ids", [3, 7]), (report, "deferred_audit_ids", [2]),
+    ):
+        original = target[key]
+        target[key] = wrong
+        assert not gate(report, calls, None)
+        target[key] = original
+
+
 def test_confirm_blocked_citation_inside_a_mixed_reserve_packet(tmp_path):
     # №22831. Сравнение, пять карточек и один аудит получили HTTP 5xx.
     report = _busy_report(169)
@@ -3070,6 +3128,105 @@ def test_reserve_requires_complete_call_and_outcome_evidence():
         assert target({**report, **change}, calls) is None
     assert target(report, calls[1:]) is None
     assert target(report, [*calls[:-1], {**calls[-1], "status": "failed"}]) is None
+
+
+def _fresh_reserve_result():
+    # №23826. Шесть отказов, два согласования, одно изменение источника.
+    # На десятую тему в бюджете не хватило вызовов. Порядок взят из журнала.
+    full = datetime.now(UTC)
+    series = {"kind": "reserve", "done": 0, "last": full.isoformat(), "full": full.isoformat(),
+              "large_outage": True, "target": [100, *range(1, 11)]}
+    calls = []
+    rows = []
+    for i, size in enumerate([1, 5, 1, 1, 1, 1, 2, 4, 5], 1):
+        row = {"raw_item_id": i, "call_count": size, "call_offset": len(calls)}
+        if i in (2, 8):
+            tasks = ["rank", "claims", "verify", "draft"] + ["draft"] * (size - 4)
+            row.update(status="human_review", reason="policy_requires_human_review",
+                       lifecycle_state="waiting",
+                       lifecycle_reason="waiting_for_owner_review_preparation")
+        elif i == 9:
+            tasks = ["rank", "claims", "claims", "verify", "draft"]
+            row.update(status="failed", failure_step="prepare", error_type="ReviewEvidenceChanged",
+                       lifecycle_state="blocked", lifecycle_reason="fallback_attempt_failed")
+        else:
+            tasks = ["rank"] * size
+            row.update(status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+                       lifecycle_reason="fallback_editorial_rejection")
+        rows.append(row)
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+    packet = {"status": "budget_or_provider_unavailable", "stop_reason": "call_budget",
+              "packet_sizes": [5, 5], "materials": rows, "model_calls": 21,
+              "not_started_count": 1, "omitted": {"10": "reserve_stopped"}}
+    report = {"run_id": 110, "status": "PRIMARY_PARTIAL", "queue_only": True,
+              "reserve_from_outage": True, "processing_errors": [], "processed_raw_item_ids": [],
+              "lifecycle_fallback_ids": list(range(1, 11)), "hosted_gpt_fallback": packet}
+    return full, series, report, calls
+
+
+def test_large_queue_returns_to_gemini_after_fresh_reserve(context, tmp_path, monkeypatch):
+    full, series, report, calls = _fresh_reserve_result()
+    store, _ = context
+    ready = {"last_editorial_at": full.isoformat(), "queue_series": series,
+             "finished_at": (full + timedelta(minutes=9)).isoformat()}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    for changed, quota in (({"finished_at": (full + timedelta(minutes=18)).isoformat()}, None),
+                           ({}, {"cooldown": 10})):
+        assert not runtime._schedule_queue({**ready, **changed}, tmp_path, queue_only=True,
+                                           calls=calls, quota=quota)[0]
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls, quota=None) == (
+        True, "primary_probe_after_fresh_reserve")
+    store.state.update(ready, queue_pass_pending=True)
+    current = full + timedelta(minutes=14)
+    assert not runtime.queue_pass_due(store.state, current)
+    store.state["last_intake_ok_at"] = (full + timedelta(minutes=11)).isoformat()
+    assert not runtime.queue_pass_due(store.state, full + timedelta(minutes=12))
+    assert not runtime.queue_pass_due(store.state, full + timedelta(minutes=22))
+    assert runtime.queue_pass_due(store.state, current)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    monkeypatch.setattr(runtime, "datetime", Clock)
+    commands = _queue_worker(monkeypatch, _busy_report(60), [])
+    child = runtime.run_child
+
+    def observe(command, environment):
+        assert "OPENAI_API_KEY" not in environment
+        return child(command, environment)
+
+    monkeypatch.setattr(runtime, "run_child", observe)
+    env = {"ACTIONS_CUTOVER_CONFIRMED": "true", "GITHUB_REPOSITORY": runtime.REPO,
+           "GITHUB_REF": "refs/heads/main", "GH_STATE_TOKEN": "SECRET", "OPENAI_API_KEY": "fake"}
+    assert execute(context, tmp_path / "probe", monkeypatch, mode="auto", environment=env) == 0
+    assert {"--queue-only", "--queue-first", "--queue-check"} <= set(commands[-1])
+    assert "--queue-reserve" not in commands[-1] and "--queue-prior-calls" not in commands[-1]
+    assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+
+
+def test_unconfirmed_reserve_never_starts_an_extra_probe():
+    _, series, report, calls = _fresh_reserve_result()
+    check = runtime.queue_cadence.verified_fresh_reserve
+    assert check(series, report, calls)
+    for change in ({"large_outage": False}, {"done": 1}, {"target": [100, 1]},
+                   {"kind": "reserve_after_recheck"}):
+        assert not check({**series, **change}, report, calls)
+    for change in ({"run_id": 100}, {"reserve_from_ranked": True}, {"queue_only": False},
+                   {"processed_raw_item_ids": [1]}, {"lifecycle_fallback_ids": [1]}):
+        assert not check(series, {**report, **change}, calls)
+    packet = report["hosted_gpt_fallback"]
+    for change in ({"not_started_count": 0}, {"packet_sizes": [5, 4]}, {"model_calls": 20},
+                   {"omitted": {"1": "reserve_stopped"}}, {"stop_reason": "time_budget"}):
+        altered = {**report, "hosted_gpt_fallback": {**packet, **change}}
+        assert not check(series, altered, calls)
+    for change in ({"failure_step": "commit"}, {"lifecycle_reason": "claim_lost"},
+                   {"call_offset": 1}, {"error_type": "OpenAIReserveError"}):
+        rows = [*packet["materials"][:-1], {**packet["materials"][-1], **change}]
+        altered = {**report, "hosted_gpt_fallback": {**packet, "materials": rows}}
+        assert not check(series, altered, calls)
+    assert not check(series, report, [*calls[:-1], {**calls[-1], "status": "failed"}])
 
 
 def _interrupted_reserve():

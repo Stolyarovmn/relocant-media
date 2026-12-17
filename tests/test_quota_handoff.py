@@ -1051,6 +1051,13 @@ def test_rank_quota_reserve_for_other_fresh_media(
     if outage:
         assert _schedule_queue(ready, tmp_path, queue_only=False, calls=calls, quota=None) == (
             True, "reserve_fresh_after_outage")
+        assert ready["queue_series"]["large_outage"] is True
+        small = {"last_editorial_at": now.isoformat()}
+        (tmp_path / "server-report.json").write_text(json.dumps({
+            **report, "remaining_eligible_count": 29}))
+        _schedule_queue(small, tmp_path, queue_only=False, calls=calls, quota=None)
+        assert "large_outage" not in small.get("queue_series", {})
+        (tmp_path / "server-report.json").write_text(json.dumps(report))
         target = ready["queue_series"]["target"]
         assert target == [run_id, *range(20, 10, -1)]
         _check_outage_plan(tmp_path, report, calls)
