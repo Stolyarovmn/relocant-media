@@ -31,7 +31,7 @@ from relocant_media.ops.material_errors import (
     lifecycle_at_error,
     material_failure,
 )
-from relocant_media.ops.queue_cadence import verified_deferred_media
+from relocant_media.ops.queue_cadence import quota_spare_target, verified_deferred_media
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
@@ -210,16 +210,24 @@ def _reserve_candidates(
     occupied = {row["raw_item_id"] for row in selected}
     remaining = [key for key in dict.fromkeys(deferred)
                  if key in available and key not in occupied]
+    if batch.get("quota_screened") and _error_tail_order(batch, pool, quota=True):
+        # Свободные места заполняет _offer_quota_tail после проверки срока и
+        # допуска. Одна неподходящая тема не должна занимать место в десятке.
+        return [available[key] for key in remaining
+                if available[key]["source"].get("auto_publish") is True
+                and available[key]["source"].get("high_risk") is False
+                and not available[key].get("local_road_closure")]
     return [available[key] for key in sorted(remaining, key=deadlines.__getitem__)[:slots]]
 
 
-def _error_tail_order(batch: dict[str, Any], pool: list[dict[str, Any]]) -> bool:
-    """После 5xx сравнения доступен только исходный проверенный список."""
-    if batch.get("status") == "ranked":
+def _error_tail_order(batch: dict[str, Any], pool: list[dict[str, Any]], *,
+                      quota: bool = False) -> bool:
+    """При сбое сравнения доступен только исходный проверенный список."""
+    if not quota and batch.get("status") == "ranked":
         return True
     if (batch.get("status") != "fallback" or batch.get("error_stage") != "provider"
             or batch.get("error_type") != "GeminiWorkerError" or "retry_reason" in batch
-            or batch.get("error_phase") != "http_error_5xx"
+            or batch.get("error_phase") != ("http_error_429" if quota else "http_error_5xx")
             or type(batch.get("submitted_count")) is not int):
         return False
     groups = (batch.get("selected_ids"), batch.get("deferred_ids"),
@@ -230,6 +238,32 @@ def _error_tail_order(batch: dict[str, Any], pool: list[dict[str, Any]]) -> bool
     return (all(type(i) is int and i > 0 for i in keys)
             and 1 <= len(keys) == len(set(keys)) == batch["submitted_count"] <= 30
             and set(keys) <= {row["raw_item_id"] for row in pool})
+
+
+def _quota_order(pool: list[dict[str, Any]], selected: list[dict[str, Any]],
+                 audit: dict[str, Any], deadlines: dict[int, datetime],
+                 now: datetime, preferred: set[int]) -> list[dict[str, Any]]:
+    """После 429 сравнить все доступные СМИ на раннере, сохранив остальные места."""
+    if (not selected or not _error_tail_order(audit, pool, quota=True)
+            or [r["raw_item_id"] for r in selected] != audit["selected_ids"]):
+        return selected
+    by_id = {r["raw_item_id"]: r for r in pool}
+    order = audit["selected_ids"] + audit["deferred_ids"]
+    positions = [i for i, key in enumerate(order)
+                 if key in deadlines and _public_media(by_id[key])
+                 and by_id[key]["source"].get("auto_publish") is True
+                 and by_id[key]["source"].get("high_risk") is False
+                 and not by_id[key].get("local_road_closure")]
+    # Решение о сроке ещё раз проверит резерв при захвате. При равном
+    # сроке учитываем только оценки, прошедшие контроль качества.
+    minimum = now + RESERVE_MIN_REMAINING
+    ranked = sorted((order[i] for i in positions),
+                    key=lambda k: (deadlines[k] < minimum, deadlines[k], k not in preferred))
+    for pos, key in zip(positions, ranked, strict=True):
+        order[pos] = key
+    audit.update(selected_ids=order[:len(selected)], deferred_ids=order[len(selected):],
+                 quota_screened=len(positions))
+    return [by_id[key] for key in audit["selected_ids"]]
 
 
 def _outage_media(
@@ -286,20 +320,14 @@ def _comparison_media(
     batch: dict[str, Any], deadlines: dict[int, datetime],
     offer: Callable[[int], bool], now: datetime,
 ) -> list[int]:
-    """При одном 5xx сохранить защищённые позиции и проверенный состав сравнения."""
-    selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
-    if (batch.get("retry_block") not in ("server_delay", "unconfirmed_5xx", "slow_response")
-            or "retry_reason" in batch or batch.get("status") != "fallback"
-            or batch.get("error_type") != "GeminiWorkerError"
-            or batch.get("error_stage") != "provider"
-            or batch.get("error_phase") != "http_error_5xx"
-            or not isinstance(selected, list) or not isinstance(deferred, list)):
+    """При одном 5xx или 429 сохранить проверенный состав сравнения."""
+    quota = batch.get("error_phase") == "http_error_429"
+    if (batch.get("status") != "fallback" or batch.get("media_extension_ids")
+            or (not quota and batch.get("retry_block") not in (
+                "server_delay", "unconfirmed_5xx", "slow_response"))
+            or not _error_tail_order(batch, pool, quota=quota)):
         return []
-    ids = [*selected, *deferred]
-    if (not 1 <= len(ids) <= 30 or batch.get("submitted_count") != len(ids)
-            or not all(type(i) is int and i > 0 for i in ids) or len(set(ids)) != len(ids)
-            or not set(ids) <= {row["raw_item_id"] for row in pool}):
-        return []
+    ids = batch["selected_ids"] + batch["deferred_ids"]
     # Срочные позиции уже отобраны до сравнения и в его запрос не входили.
     waiting = protected + [row for row in pool if row["raw_item_id"] in ids]
     return _offer_quota_tail(waiting, deadlines, slots=MAX_PRIMARY_ITEMS,
@@ -675,6 +703,13 @@ def run_cycle(
                     panel.score(pool)
                     heartbeat["jev_media"] = panel.record
                 selected, audit = preselect(pool, batch_slots)
+                if (not queue_check and not submissions_only and deadlines and offer_waiting_media
+                        and gemini_preselection_phase({"batch_preselection": audit})
+                        == "http_error_429"):
+                    selected = _quota_order(
+                        pool, selected, audit, deadlines,
+                        now + timedelta(seconds=monotonic() - cycle_started),
+                        panel.preferred() if panel is not None else set())
                 if panel is not None:
                     panel.compare(audit)
                     if (not queue_check and audit.get("status") == "fallback"
@@ -1066,6 +1101,18 @@ def run_cycle(
             pending_ids = lifecycle_fallback_items() if lifecycle_fallback_items else set()
             ordered = pending_ids if isinstance(pending_ids, list) else sorted(pending_ids)
             fallback_ids = ordered[:limit + len(extra_ids)]
+            if (not queue_only and not submissions_only and close_window and deadlines
+                    and offer_waiting_media and quota_fallback and not processing_errors
+                    and not processed and gemini_preselection_phase(heartbeat) == "http_error_429"
+                    and heartbeat["batch_preselection"].get("quota_screened")):
+                # Сроки и разрешения перепроверяются при захвате после приёма заявок.
+                # Здесь только сохраняем нетронутые темы, не создавая попытку.
+                spares = _outage_media(
+                    pool, heartbeat["batch_preselection"], deadlines,
+                    set(fallback_ids).union(quota_fallback, gpt_deferred, isolated),
+                    now + timedelta(seconds=monotonic() - cycle_started))
+                if spares:
+                    heartbeat["quota_spare_ids"] = spares
             # Проверочное сравнение остаётся коротким. Из прошлого полного сбора
             # запоминаем только ещё доступные темы, не захватывая их для GPT.
             paused = heartbeat.get("queue_recovery_paused") is True
@@ -1073,6 +1120,7 @@ def run_cycle(
                     and previous and verified_deferred_media(previous, paused=paused)
                     and not quota_deferred and "extension_stop" not in heartbeat
                     and ((paused
+                          and heartbeat["batch_preselection"].get("error_phase") == "http_error_5xx"
                           and heartbeat.get("comparison_fallback_count") == MAX_PRIMARY_ITEMS)
                          or (2 <= len(processing_errors) <= SMALL_PASS
                              and all(e.get("scope") == "gemini_5xx" for e in processing_errors)
@@ -1160,6 +1208,8 @@ def run_cycle(
                 missing_published_at_count=remaining["missing_published_at_count"],
                 review_required=collection.get("review_required", 0),
                 revision_snapshots=revision_count)
+            if "quota_spare_ids" in heartbeat and not quota_spare_target(heartbeat):
+                del heartbeat["quota_spare_ids"]
         except Exception as error:
             # Do not persist exception messages: API errors can contain secrets.
             heartbeat["error_type"] = type(error).__name__

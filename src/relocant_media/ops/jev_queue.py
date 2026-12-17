@@ -7,16 +7,23 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
 from relocant_media.ai.jev import jev_enabled
 from relocant_media.ai.jev_media import MAX_ITEMS, _excerpt, evaluate
 from relocant_media.domain.media_triage import MediaItem
-from relocant_media.storage.models import RawItem, Source
+from relocant_media.storage.models import EditorialRun, RawItem, Source
 
 _HOSTS = {
     "media_danas": "danas.rs", "media_n1_srbija": "n1info.rs",
     "media_nova": "nova.rs", "media_rts": "rts.rs",
 }
-_VERSION = 1
+_VERSION = 2
+
+
+def _fingerprint(source: str, key: int, title: str, lead: str) -> str:
+    return hashlib.sha256(f"{source}\0{key}\0{title}\0{lead}".encode()).hexdigest()
 
 
 def _public(url: str, domain: str) -> bool:
@@ -69,20 +76,27 @@ class MediaPanel:
         title, lead = _excerpt(item.title, 160), _excerpt(item.body, 280)
         if not title or not lead:
             return
-        fingerprint = hashlib.sha256(
-            f"{source.id}\0{row.key}\0{title}\0{lead}".encode()).hexdigest()
+        fingerprint = _fingerprint(source.id, row.key, title, lead)
         if row.movable and not row.local:
             self.movable[row.key] = row.deadline
         self.items[row.key] = fingerprint, {"title": title, "lead": lead}
 
-    def restore(self, history: list[dict[str, Any]]) -> None:
+    def restore(self, history: list[dict[str, Any]], *, session: Session) -> None:
         # Используем только первые независимые сравнения уникальных версий.
         high = low = hit = missed = 0
+        versions: dict[int, str] = {}
         for run in reversed(history):
             panel = run.get("jev_media")
             if not isinstance(panel, dict) or panel.get("version") != _VERSION:
                 continue
-            self.flags.update(_read_flags(panel.get("signals")))
+            signals = _read_flags(panel.get("signals"))
+            self.flags.update(signals)
+            keys = panel.get("versions")
+            if isinstance(keys, dict) and len(keys) <= MAX_ITEMS:
+                for raw_id, digest in keys.items():
+                    if (isinstance(raw_id, str) and re.fullmatch("[1-9][0-9]{0,17}", raw_id)
+                            and isinstance(digest, str) and digest in signals):
+                        versions[int(raw_id)] = digest
             for key, selected in _read_flags(panel.get("comparisons")).items():
                 if key in self.labelled or key not in self.flags:
                     continue
@@ -95,7 +109,36 @@ class MediaPanel:
                     missed += selected
         self.ready = (self.assist and high + low >= 20 and high >= 4 and low >= 4
                       and hit >= 2 and hit * low > missed * high)
-        self.stats.update(checked=high + low, flagged=high, hits=hit, missed=missed,
+        # Сравнение списка не подтверждает ценность новости. Сверяем также
+        # реальные решения Gemini и GPT, включая более поздние проходы.
+        reviewed = [0, 0]
+        useful = [0, 0]
+        if versions:
+            rows = session.execute(select(
+                RawItem.id, RawItem.source_id, RawItem.title, RawItem.body,
+                EditorialRun.outcome, EditorialRun.delivery_status,
+            ).join(EditorialRun, EditorialRun.raw_item_id == RawItem.id).where(
+                RawItem.id.in_(list(versions)), RawItem.source_id.in_(list(_HOSTS))))
+            for item_id, source, title, body, outcome, delivery in rows:
+                if (type(item_id) is not int or not isinstance(source, str)
+                        or not isinstance(title, str) or not isinstance(body, str)):
+                    continue
+                digest = _fingerprint(source, item_id, _excerpt(title, 160), _excerpt(body, 280))
+                if versions.get(item_id) != digest or not isinstance(outcome, dict):
+                    continue
+                passed = delivery == "sent" or (
+                    outcome.get("status") in ("ready", "human_review")
+                    and isinstance(outcome.get("_package"), dict) and bool(outcome["_package"]))
+                if not passed and outcome.get("status") != "skipped":
+                    continue
+                group = int(self.flags[digest])
+                reviewed[group] += 1
+                useful[group] += int(passed)
+        self.ready = (self.ready and useful[1] >= 1 and reviewed[0] >= 1
+                      and useful[1] * reviewed[0] > useful[0] * reviewed[1])
+        self.stats.update(criteria=_VERSION, reviewed_high=reviewed[1], useful_high=useful[1],
+                          reviewed_other=reviewed[0], useful_other=useful[0],
+                          checked=high + low, flagged=high, hits=hit, missed=missed,
                           ready=int(self.ready))
 
     def preferred(self) -> set[int]:
@@ -124,6 +167,7 @@ class MediaPanel:
                 return
             signals = {self.items[k][0]: flag for k, flag in zip(keys, flags, strict=True)}
             self.record["signals"] = signals
+            self.record["versions"] = {str(k): self.items[k][0] for k in keys}
             self.flags.update(signals)
             self.stats["positive"] = sum(flags)
         except Exception:

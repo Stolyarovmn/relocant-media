@@ -1226,6 +1226,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
         count = batch.get("submitted_count") if isinstance(batch, dict) else None
         if type(count) is int and 0 <= count <= 30:
             diagnostics["compared"] = count
+        screened = batch.get("quota_screened") if isinstance(batch, dict) else None
+        if type(screened) is int and 0 <= screened <= 30:
+            diagnostics["quota_screened"] = screened
         if (queue_only and previous.get("kind") == "recheck" and isinstance(batch, dict)
                 and batch.get("retry_reason") in CHECK_RETRY_REASONS):
             diagnostics["comparison_retry"] = batch["retry_reason"]
@@ -1347,12 +1350,19 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
             and gate in ("reserve_status", "reserve_result", "reserve_unconfirmed",
                          "audit_unconfirmed")):
         outage = queue_cadence.verified_outage_target(report, calls)
-    if not queue_only and (target := outage or queue_cadence.reserve_target(report, calls)):
+    target = (outage or queue_cadence.reserve_target(report, calls)) if not queue_only else None
+    quota_spares = None
+    if not queue_only and not target and "quota_spare_ids" in report:
+        quota_spares = queue_cadence.verified_quota_spares(report, original)
+        target = quota_spares
+    if target:
         full = ready["last_editorial_at"]
         ready["queue_series"] = {"kind": "reserve", "full": full, "last": full,
                                  "done": 0, "target": target}
         if diagnostics is not None:
             diagnostics["reserve_pending_count"] = len(target) - 1
+        if quota_spares:
+            return True, "reserve_after_batch_quota"
         if outage:
             if available >= len(outage) - 1 + 2 * queue_cadence.LARGE_QUEUE:
                 # Единственная следующая проверка после 5xx без 429 и без нового GPT.

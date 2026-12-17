@@ -13,7 +13,7 @@ from relocant_media.ops import jev_queue
 from relocant_media.ops.editorial_cycle_observation import _triage_counts
 from relocant_media.ops.jev_queue import MediaPanel
 from relocant_media.ops.primary_cycle import run_cycle
-from relocant_media.storage.models import RawItem, Source
+from relocant_media.storage.models import EditorialRun, RawItem, Source
 from relocant_media.storage.sqlite_schema import initialize_sqlite
 
 NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)
@@ -65,7 +65,8 @@ def test_scopes_and_switches(monkeypatch):
 
 def test_controls_and_contextual_repeats(monkeypatch):
     yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
-           "scope_0", "change_0", "scope_1", "action_1", "scope_2", "action_2", "repeat_0"}
+           "noise_statement", "city_concert", "scope_0", "change_0", "action_0",
+           "scope_1", "change_1", "action_1", "scope_2", "change_2", "city_2", "repeat_0"}
 
     def request(state, questions, *, model_id):
         return {"status": "ok", "model": model_id,
@@ -75,21 +76,71 @@ def test_controls_and_contextual_repeats(monkeypatch):
     assert jev_media.evaluate([{}] * 3)[1] == [True, False, True]
     yes.add("update_2")
     assert jev_media.evaluate([{}] * 3)[1] == [True, True, True]
+    yes.add("noise_1")
+    yes.remove("action_0")
+    assert jev_media.evaluate([{}] * 3)[1] == [False, False, True]
+    yes.remove("change_2")
+    assert not any(jev_media.evaluate([{}] * 3)[1])
     yes.add("repeat_test2")
     info, flags = jev_media.evaluate([{}] * 3)
     assert info["status"] == "control_failed" and not flags
 
 
 def history(good=True):
-    signals = {f"{i:064x}": i < 5 for i in range(20)}
-    labels = {f"{i:064x}": (i < 3 if good else i >= 5) for i in range(20)}
-    return {"jev_media": {"signals": signals, "comparisons": labels, "version": 1}}
+    panel = MediaPanel(assist=False, cached_only=True)
+    for i in range(50, 70):
+        panel.include(item(i), article(i), source())
+    versions = {str(k): v[0] for k, v in panel.items.items()}
+    signals = {v: i < 5 for i, v in enumerate(versions.values())}
+    labels = {v: (i < 3 if good else i >= 5) for i, v in enumerate(versions.values())}
+    return {"jev_media": {"signals": signals, "comparisons": labels,
+                          "version": 2, "versions": versions}}
+
+
+@pytest.fixture
+def outcomes(tmp_path):
+    path = tmp_path / "quality.sqlite"
+    initialize_sqlite(path)
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    with Session(engine) as session:
+        session.add(source())
+        session.flush()
+        session.add_all([article(50), article(60)])
+        session.flush()
+        session.add_all([
+            EditorialRun(raw_item_id=50, outcome={"status": "ready", "_package": {"id": 1}},
+                         evidence={}),
+            EditorialRun(raw_item_id=60, outcome={"status": "skipped"}, evidence={})])
+        session.commit()
+        yield session
+    engine.dispose()
+
+
+def test_queue_requires_editorial_results_and_unchanged_versions(outcomes):
+    def check(run):
+        panel = MediaPanel(assist=True, cached_only=True)
+        panel.restore([run] * 4, session=outcomes)
+        return panel
+
+    run = history()
+    assert check(run).stats["useful_high"] == 1
+    run["jev_media"]["version"] = 1
+    assert check(run).stats["checked"] == 0
+    run = history()
+    outcomes.get(EditorialRun, 50).outcome = {"status": "skipped"}
+    assert not check(run).ready
+    outcomes.get(EditorialRun, 50).outcome = {"status": "human_review"}
+    assert not check(run).ready
+    outcomes.get(EditorialRun, 50).delivery_status = "sent"
+    assert check(run).ready
+    outcomes.get(RawItem, 50).title = "Исправленный заголовок"
+    assert not check(run).ready
 
 
 @pytest.mark.parametrize("assist,good", [(True, True), (True, False), (False, True)])
-def test_unique_decisions_cache_freshness_and_fallback_order(assist, good, monkeypatch):
+def test_unique_decisions_cache_freshness_and_fallback_order(assist, good, monkeypatch, outcomes):
     panel = MediaPanel(assist=assist, cached_only=False)
-    panel.restore([history(good)] * 4)
+    panel.restore([history(good)] * 4, session=outcomes)
     assert panel.stats["checked"] == 20
     assert panel.ready == (assist and good)
     for i in range(1, 5):
@@ -107,7 +158,7 @@ def test_unique_decisions_cache_freshness_and_fallback_order(assist, good, monke
     assert panel.stats["matched"] == panel.stats["overlooked"] == 1
     assert "Vest" not in json.dumps(panel.record)
     cached = MediaPanel(assist=True, cached_only=True)
-    cached.restore([{"jev_media": panel.record}, history(good)])
+    cached.restore([{"jev_media": panel.record}, history(good)], session=outcomes)
     assert cached.stats["checked"] == 24
     cached.include(item(3), article(3), source())
     cached.score([])

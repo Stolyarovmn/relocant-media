@@ -411,7 +411,7 @@ def select_candidates(
                 SchedulerRun.finished_at <= until,
             ).order_by(SchedulerRun.started_at.desc(), SchedulerRun.id.desc()).limit(32)))
             if media_panel is not None:
-                media_panel.restore(history)
+                media_panel.restore(history, session=session)
         if media and rotate:
             swaps, stats = rotate_media(
                 media, [g[0].raw_item_id for g in shortlist], history,
