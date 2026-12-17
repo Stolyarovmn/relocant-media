@@ -143,6 +143,7 @@ def ranked_reserve_balance(
             or target != ranked_quota_target(report)
             or len(report["processing_errors"]) != 1 or report.get("deferred_audit_ids")
             or not isinstance(hosted, dict) or hosted.get("status") != "processed"
+            or hosted.get("omitted")
             or not _ranked_quota_verified(report, calls, hosted)
             or any(row.get("reason") == "draft_requires_russian_translation"
                    for row in hosted["materials"])
@@ -742,7 +743,31 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
     pending.update(report.get("lifecycle_fallback_ids", []))
     # При обработке повтора его номер может уже быть среди первичных решений.
     pending.update(tasks.keys() & set(report["processed_raw_item_ids"]))
-    sizes = [min(5, len(pending) - start) for start in range(0, len(pending), 5)]
+    # №24015. При сборке пакета GPT уже не мог начать часть материалов.
+    # Сверяем ВСЕ пропуски и все вызовы до перехода к другим, нетронутым темам.
+    deadline_only = hosted.get("status") == "processed" and bool(hosted.get("omitted"))
+    if deadline_only:
+        missing = pending - tasks.keys()
+        if (not missing or len(errors) != 1 or report.get("lifecycle_fallback_ids")
+                or report.get("flight_review_ids") or report.get("deferred_audit_ids")
+                or report["batch_preselection"].get("status") != "ranked"
+                or len(pending) > MAX_PRIMARY_ITEMS
+                or hosted["omitted"] != {str(i): "deadline" for i in missing}
+                or hosted.get("stop_reason") or hosted.get("not_started_count")):
+            return False
+        # Размеры пакетов записаны до обращения к модели. Пропуск непосредственно
+        # перед вызовом входит в размер, пропуск при сборке не входит.
+        packets = hosted.get("packet_sizes")
+        if (not isinstance(packets, list) or not 1 <= len(packets) <= 2
+                or not all(type(n) is int and 1 <= n <= 5 for n in packets)):
+            return False
+        if not len(tasks) <= sum(packets) <= len(pending):
+            return False
+        packet_total = sum(packets)
+        pending.difference_update(missing)
+    else:
+        packet_total = len(pending)
+    sizes = [min(5, packet_total - start) for start in range(0, packet_total, 5)]
     if (not tasks.keys() <= pending or hosted.get("packet_sizes") != sizes
             or not all(type(size) is int for size in hosted["packet_sizes"])):
         return False
@@ -755,7 +780,7 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                 or hosted["not_started_count"] != len(pending)
                 or hosted.get("omitted") != {str(i): "reserve_stopped" for i in pending}):
             return False
-    elif (hosted.get("status") != "processed" or hosted.get("omitted")
+    elif (hosted.get("status") != "processed" or (hosted.get("omitted") and not deadline_only)
           or hosted.get("stop_reason") or hosted.get("not_started_count")):
         return False
     primary = calls[:-hosted["model_calls"]]
