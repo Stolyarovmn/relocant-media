@@ -124,11 +124,20 @@ def test_queue_requires_editorial_results_and_unchanged_versions(outcomes):
 
     run = history()
     assert check(run).stats["useful_high"] == 1
+    other = outcomes.get(EditorialRun, 60)
+    other.outcome = {"status": "blocked", "reason": "lifecycle_material_deadline_exceeded"}
+    assert check(run).stats["reviewed_other"] == 0
+    other.outcome = {**other.outcome, "_lifecycle_block": {
+        "previous_status": "skipped", "previous_reason": "ranking_rejected"}}
+    assert check(run).stats["reviewed_other"] == 1 and check(run).ready
     run["jev_media"]["version"] = 1
     assert check(run).stats["checked"] == 0
     run = history()
     outcomes.get(EditorialRun, 50).outcome = {"status": "skipped"}
     assert not check(run).ready
+    outcomes.get(EditorialRun, 50).outcome = {"status": "blocked", "_lifecycle_block": {
+        "previous_status": "skipped", "previous_reason": "ranking_rejected"}}
+    assert check(run).stats["reviewed_high"] == 1 and not check(run).ready
     outcomes.get(EditorialRun, 50).outcome = {"status": "human_review"}
     assert not check(run).ready
     outcomes.get(EditorialRun, 50).delivery_status = "sent"

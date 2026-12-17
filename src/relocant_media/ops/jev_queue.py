@@ -129,7 +129,15 @@ class MediaPanel:
                 passed = delivery == "sent" or (
                     outcome.get("status") in ("ready", "human_review")
                     and isinstance(outcome.get("_package"), dict) and bool(outcome["_package"]))
-                if not passed and outcome.get("status") != "skipped":
+                # Закрытие по сроку или по правилам публикации меняет статус
+                # карточки. Учитываем только явно сохранённый исходный отказ.
+                block = outcome.get("_lifecycle_block")
+                declined = outcome.get("status") == "skipped" or (
+                    outcome.get("status") == "blocked" and isinstance(block, dict)
+                    and block.get("previous_status") == "skipped"
+                    and block.get("previous_reason") in (
+                        "ranking_rejected", "gpt_ranking_rejected"))
+                if not passed and not declined:
                     continue
                 group = int(self.flags[digest])
                 reviewed[group] += 1
