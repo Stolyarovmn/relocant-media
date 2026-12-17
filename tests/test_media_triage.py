@@ -71,6 +71,36 @@ def test_max_five_swaps_and_empty_vectors():
     assert len({swaps.get(key, key) for key in window}) == 30
 
 
+def test_prioritize_more_frequent_cause_without_waiting_for_gemini():
+    match = "Pobeda košarkaša na međunarodnom turniru"
+    items = [item(1, match), item(2, match), item(3, match),
+             item(4, "Председник: Опозиција критикује владу"),
+             item(5, "Samostalna izložba u Beogradu", local=True)]
+    swaps, stats = rotate_media(items, [1, 2, 3, 4], [])
+    assert swaps == {3: 5} and stats["similar_slots"] == 2
+    assert stats["similar_replaced"] == stats["statement_slots"] == 1
+    second = [*items[:2], *items[3:], item(6, "Ministar poručio da su izbori važni")]
+    swaps, stats = rotate_media(second, [1, 2, 4, 6], [])
+    assert swaps == {6: 5} and stats["statement_slots"] == 2
+    assert stats["statement_replaced"] == stats["similar_slots"] == 1
+    # Остаётся один источник даже при повторных откладываниях.
+    more = [*items, item(7, "Rezultat plivača"), item(8, "Vesti"), item(9, "Dan muzeja")]
+    assert 1 not in rotate_media(more, [1, 2, 3, 4], [history([1])] * 2)[0]
+
+
+def test_priority_preserves_measures_new_figures_and_urgent_or_preferred_slots():
+    title = "Pobeda košarkaša na međunarodnom turniru"
+    items = [item(1, title, lead="Rezultat 82"), item(2, title, lead="Rezultat 83"),
+             item(3, "Ministar: kritika opozicije", lead="Usvojen zakon o boravku stranaca"),
+             item(4, "Председник: нова тарифа за превоз"),
+             item(5, "Poslanik: odgovor", movable=False),
+             item(6, "Premijer: opozicija se oglasila"),
+             item(7, "Lokalni sajam u Beogradu")]
+    assert not rotate_media(items, [1, 2, 3, 4, 5, 6], [], preferred={6})[0]
+    later = MediaItem(8, "Najava sezone", "", NOW + timedelta(hours=5), False, True)
+    assert not rotate_media([items[5], later], [6], [])[0]
+
+
 @pytest.mark.parametrize("mode", ["normal", "queue_only", "small", "stale", "urgent"])
 def test_real_selector_uses_one_history_read_only_on_full_pass(tmp_path, mode):
     path = tmp_path / "media.db"

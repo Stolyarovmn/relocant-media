@@ -817,7 +817,7 @@ def test_queue_comparison_retry_before_any_claim(
     monkeypatch.setattr(server_cycle, "run_cycle", run)
     if second != "ranked":
         monkeypatch.setenv("OPENAI_API_KEY", "fake")
-        if second in ("delay", "unknown"):
+        if second in ("delay", "unknown", "quota"):
             from relocant_media.ai.openai_responses import (
                 OpenAIQuotaUnavailable,
                 OpenAIResponsesProvider,
@@ -857,11 +857,16 @@ def test_queue_comparison_retry_before_any_claim(
     assert not pending
     assert reason == ("queue_pass_complete" if second == "ranked" else "gemini_recheck_paused")
     assert diagnostics.get("comparison_retry") == (None if single else "http_error_5xx")
-    if second in ("delay", "unknown"):
+    if second in ("delay", "unknown", "quota"):
         from relocant_media.services.material_lifecycle import lifecycle_state
 
-        assert diagnostics["comparison_retry_block"] == (
-            "server_delay" if second == "delay" else "unconfirmed_5xx")
+        if second == "quota":
+            assert diagnostics["ranking"] == "http_error_429"
+            assert "comparison_retry_block" not in diagnostics
+            assert "recheck_spare_ids" not in report and "quota_spare_ids" not in report
+        else:
+            assert diagnostics["comparison_retry_block"] == (
+                "server_delay" if second == "delay" else "unconfirmed_5xx")
         assert diagnostics["comparison_reserve_offered"] == 10
         offered = set(report["lifecycle_fallback_ids"])
         assert len(offered) == 10 and offered <= set(ids)

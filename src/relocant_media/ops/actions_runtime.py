@@ -1236,6 +1236,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
                 and batch.get("retry_block") in (
                     "server_delay", "unconfirmed_5xx", "slow_response")):
             diagnostics["comparison_retry_block"] = batch["retry_block"]
+        if (queue_only and previous.get("kind") == "recheck" and isinstance(batch, dict)
+                and ("comparison_retry_block" in diagnostics
+                     or batch.get("error_phase") == "http_error_429")):
             offered = report.get("comparison_fallback_count")
             if type(offered) is int and 0 < offered <= MAX_PRIMARY_ITEMS:
                 diagnostics["comparison_reserve_offered"] = offered

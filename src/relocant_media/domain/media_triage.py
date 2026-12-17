@@ -29,6 +29,27 @@ _SERVICE = re.compile(
 )
 _DISTRICT = re.compile(r"\b(?:baric(?:a|u|em)?|umk[aeui]|umci|obrenov(?:ac|c\w*)|"
                        r"cukaric\w*|sremcic\w*|beograd\w*)\b")
+_POLITICS = re.compile(
+    r"\b(?:politic|izbor|vladajuc|opozici|strank|poslani|parlament|mandat|koalicij|"
+    r"sns\b|sps\b|ssp\b|zlf\b|vucic|dacic|brnabic|djilas|vlad[aeiu]\b|ministr|ministar|"
+    r"predsedni|skupstin|premijer|protest)"
+)
+_STATEMENT = re.compile(
+    r"\b(?:izjav|poruc|ocen|rekao|rekla|kaze|kazao|optuz|reagov|odgovor|kritik|"
+    r"saopst|tvrdi|smatra|ostavk|rasprav|izbor|opozicij)"
+)
+_IMPACT = re.compile(
+    r"\b(?:saobrac|prevoz|most|ulic|zatvor|bezbed|upozor|prekid|obustav|izmen|prijav|rok|"
+    r"cen[aeiu]\b|racun|plat[ae]|penzij|stranc|borav|viz[aeu]\b|zakon|odluk|donel|doneo|"
+    r"usvoj|stupa|porez|sajam|isplat|dokument|skol|zdrav|vod[aeui]\b|struj|evakua|zagad|"
+    r"blokad|linij|otkaz|odloz|pomoc|pozar|radov|pravil|tarif|najam|dozvol|koncert|festival)"
+)
+
+
+def _statement(title: str, text: str, original: str) -> bool:
+    """Признак для порядка сравнения. При указании последствий сохраняем место."""
+    return bool(_POLITICS.search(title) and (":" in original or _STATEMENT.search(text))
+                and not _IMPACT.search(text) and not _service(title, text))
 
 
 @dataclass(frozen=True)
@@ -123,6 +144,15 @@ def rotate_media(
     topics = _topics(texts)
     occupied = set(shortlist) | seen
     represented = {topic for key, topic in topics.items() if key in occupied}
+    # Оставляем в окне хотя бы одного представителя каждой темы, отдавая
+    # предпочтение защищённому месту, затем ближайшему сроку.
+    leaders: dict[int, int] = {}
+    for row in sorted(items, key=lambda r: (r.movable, r.deadline, r.key)):
+        if row.key in shortlist:
+            leaders.setdefault(topics[row.key], row.key)
+    in_window = Counter(topics[i] for i in shortlist if i in topics)
+    early: dict[int, str] = {}
+    statements: set[int] = set()
     candidates = []
     slots = []
     once = []
@@ -131,25 +161,41 @@ def rotate_media(
         title, lead = texts[key]
         text = title + " " + lead
         service = _service(title, text)
+        if _statement(title, text, row.title):
+            statements.add(key)
         if (key in shortlist and row.movable and not service and not _CHANGE.search(title)):
-            if deferred[key] >= 2:
+            leader = leaders[topics[key]]
+            if leader == key and in_window[topics[key]] > 1:
+                continue
+            if (not row.local and key not in (preferred or ())
+                    and not _IMPACT.search(text) and not _CHANGE.search(lead)):
+                if leader != key:
+                    original = " ".join(texts[leader])
+                    if re.findall(r"\d+", text) == re.findall(r"\d+", original):
+                        early[key] = "similar"
+                elif key in statements:
+                    early[key] = "statement"
+            if key in early or deferred[key] >= 2:
                 slots.append(row)
             elif deferred[key] == 1 and not row.local and key not in (preferred or ()):
                 once.append(row)
-        if key in occupied or topics[key] in represented:
+        if key in occupied or topics[key] in represented or key in statements:
             continue
         useful = service and (row.local or bool(_DISTRICT.search(text)))
         candidates.append((not useful, not row.local, row.deadline, key))
-    slots.sort(key=lambda row: (deferred[row.key], row.deadline, shortlist.index(row.key)),
-               reverse=True)
+    # Что заняло больше обычных мест в текущей группе, то и проверяем первым.
+    pressure = Counter(early.values())
+    slots.sort(key=lambda r: (pressure[early.get(r.key, "")], deferred[r.key],
+                              r.deadline, shortlist.index(r.key)), reverse=True)
     swaps: dict[int, int] = {}
-    for ordinary, _, _, key in sorted(candidates):
+    for ordinary, _, deadline, key in sorted(candidates):
         if len(swaps) >= 5 or not slots:
             break
         if topics[key] in represented:
             continue
         # Местная спортивная заметка уступает место только местной полезной теме.
-        slot = next((s for s in slots if not s.local or not ordinary), None)
+        slot = next((s for s in slots if (not s.local or not ordinary)
+                     and (s.key not in early or deadline <= s.deadline)), None)
         if slot is not None:
             slots.remove(slot)
             swaps[slot.key] = key
@@ -166,6 +212,9 @@ def rotate_media(
                 break
     sizes = Counter(topics.values())
     return swaps, {
+        **({"statements": len(statements)} if statements else {}),
+        **{f"{kind}_slots": n for kind, n in pressure.items()},
+        **{f"{kind}_replaced": sum(early.get(i) == kind for i in swaps) for kind in pressure},
         **({"promoted": 1} if promoted else {}),
         "evaluated": len(items), "topics": len(sizes),
         "grouped": sum(size for size in sizes.values() if size > 1),
