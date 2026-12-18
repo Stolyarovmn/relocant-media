@@ -3036,6 +3036,54 @@ def test_stop_after_first_rank_requires_decision_on_failed_material(tmp_path):
     assert target(report, calls) is None
 
 
+def test_one_late_reserve_item_allows_only_new_media_after_5xx(tmp_path):
+    # №24114. Семь первичных решений, два ответа резерва, один пропуск до захвата.
+    report = _busy_report(33)
+    batch = dict(status="ranked", full_review_ids=list(range(1, 11)),
+                 selected_ids=list(range(2, 11)), deferred_ids=list(range(11, 31)),
+                 submitted_count=29)
+    before = dict(attempts=1, fallback_attempts=0, audit_attempts=0,
+                  state="waiting", reason="processing_error")
+    errors = [dict(raw_item_id=i, scope="gemini_5xx", error_type="GeminiWorkerError",
+                   error_phase="http_error_5xx", lifecycle_at_error=before) for i in range(1, 4)]
+    rows = [
+        dict(raw_item_id=2, status="ready", reason="package_independently_reviewed",
+             lifecycle_state="ready", lifecycle_reason="reviewed_ready",
+             call_offset=0, call_count=6),
+        dict(raw_item_id=3, status="human_review", reason="package_requires_review",
+             lifecycle_state="blocked", lifecycle_reason="separate_publication_approval_required",
+             call_offset=6, call_count=6),
+    ]
+    hosted = dict(status="processed", model_calls=12, materials=rows, packet_sizes=[2],
+                  omitted={"1": "deadline"})
+    report.update(processing_errors=errors, processed_raw_item_ids=list(range(4, 11)),
+                  batch_preselection=batch, first_attempts={"started": 10},
+                  hosted_gpt_fallback=hosted)
+    calls = [dict(provider="gemini", task="batch_preselect", status="completed")]
+    calls.extend(dict(provider="gemini", task="rank", status="failed", error_phase="http_error_5xx")
+                 for _ in errors)
+    calls.extend(dict(provider="gemini", task="rank", status="completed") for _ in range(7))
+    calls.extend(dict(provider="openai", task=task, status="completed") for task in (
+        "rank", "claims", "verify", "draft", "independent_facts", "independent_utility") * 2)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(state, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "primary_probe_after_reserve_stop")
+    assert state["queue_series"]["kind"] == "primary_probe"
+    assert not runtime._schedule_queue({}, tmp_path, queue_only=False, calls=calls, quota={})[0]
+    for obj, key, wrong in (
+        (before, "attempts", 2), (before, "state", "blocked"), (hosted, "packet_sizes", [3]),
+        (hosted, "omitted", {"2": "deadline"}), (hosted, "omitted", {"1": "not_pending"}),
+        (hosted, "omitted", {"1": "deadline", "4": "deadline"}), (rows[1], "call_offset", 5),
+        (rows[0], "lifecycle_state", "waiting"), (batch, "deferred_ids", [1] + list(range(12, 31))),
+        (calls[-1], "status", "failed"), (calls[1], "error_phase", "http_error_429"),
+    ):
+        original = obj[key]
+        obj[key] = wrong
+        assert not runtime.queue_cadence.primary_probe_after_stop(report, calls)
+        obj[key] = original
+
+
 def test_quota_budget_mid_item_resumes_only_verified_untouched_tail(tmp_path):
     # №24097. Третья тема уже возвращена в ожидание. Допустимы только остальные семь.
     report, _ = _reserve_stop()

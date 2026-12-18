@@ -617,6 +617,29 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
         return False
     offered = set(failed + pending)
     stopped = offered.difference(claimed)
+    # №24114. До формирования пакета у одной темы закончился срок резерва.
+    # Она уже проходила первичную обработку и не должна попасть в пробу.
+    if (not settled_only and len(stopped) == 1 and not pending and not audits
+            and not formats and ranking_result(report) == "ranked"
+            and report["first_attempts"]["started"] == len(done + failed)
+            and set(done + failed) == set(report["batch_preselection"]["full_review_ids"])
+            and set(claimed) < set(failed) and len(deferred) >= LARGE_QUEUE):
+        key, = stopped
+        error = next(e for e in errors if e["raw_item_id"] == key)
+        before = error.get("lifecycle_at_error")
+        tasks = _reserve_tasks(hosted, calls)
+        if (isinstance(before, dict) and before.get("state") == "waiting"
+                and before.get("reason") == "processing_error"
+                and all(type(before.get(k)) is int and before[k] == n for k, n in (
+                    ("attempts", 1), ("fallback_attempts", 0), ("audit_attempts", 0)))
+                and _complete_reserve(hosted, tasks, omitted_deadline=key)
+                and all(type(n) is int for n in hosted["packet_sizes"])
+                and all(_assigned_decision(r, tasks) or (
+                    r.get("status") == r.get("lifecycle_state") == "ready"
+                    and r.get("lifecycle_reason") == "reviewed_ready"
+                    and {"rank", "independent_facts", "independent_utility"}
+                    <= set(tasks[r["raw_item_id"]])) for r in rows)):
+            return True
     if (not set(done + failed) <= set(report["batch_preselection"]["full_review_ids"])
             or not set(audits) <= set(done).intersection(pending)
             or not offered.isdisjoint(deferred) or not set(claimed) <= offered
@@ -1042,10 +1065,11 @@ def verified_fresh_reserve(series: dict[str, Any], report: dict[str, Any],
 
 
 def _complete_reserve(hosted: dict[str, Any], tasks: dict[int, list[str]], *,
-                      late_audit: int | None = None) -> bool:
+                      omitted_deadline: int | None = None) -> bool:
     omitted = hosted.get("omitted")
     return (bool(tasks) and hosted.get("status") == "processed" and not hosted.get("stop_reason")
-            and (not omitted if late_audit is None else omitted == {str(late_audit): "deadline"})
+            and (not omitted if omitted_deadline is None
+                 else omitted == {str(omitted_deadline): "deadline"})
             and not hosted.get("not_started_count")
             and hosted.get("packet_sizes") == [
                 min(5, len(tasks) - i) for i in range(0, len(tasks), 5)])
@@ -1261,7 +1285,7 @@ def _separate_audits(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                 or not all(_assigned_decision(row, tasks) for row in hosted["materials"])):
             return False
         late_audit = ids[0]
-    return (_complete_reserve(hosted, tasks, late_audit=late_audit)
+    return (_complete_reserve(hosted, tasks, omitted_deadline=late_audit)
             and _confirmed_batch(report, calls, hosted, tasks))
 
 

@@ -76,6 +76,7 @@ class MediaPanel:
         self.items: dict[int, tuple[str, dict[str, str]]] = {}
         self.movable: dict[int, datetime] = {}
         self.deferrable: set[int] = set()
+        self.noise_only: set[int] = set()
         self.statements: set[int] = set()
         self.past: dict[str, dict[str, str]] = {}
         self.noise: set[str] = set()
@@ -106,6 +107,8 @@ class MediaPanel:
             self.movable[row.key] = row.deadline
             if can_defer_media(row):
                 self.deferrable.add(row.key)
+            elif can_defer_media(row, noise=True):
+                self.noise_only.add(row.key)
         self.items[row.key] = article
 
     def _recent(self, session: Session, now: datetime) -> None:
@@ -305,7 +308,8 @@ class MediaPanel:
         candidates: list[tuple[str, str | None]] = []
         leaders = {v for v in self.screening.values() if v in present}
         for digest, key in present.items():
-            if (key not in self.deferrable or digest in self.held
+            movable = key in self.deferrable or (digest in self.noise and key in self.noise_only)
+            if (not movable or digest in self.held
                     or (digest not in self.screening and digest not in self.noise)
                     or digest in leaders or self.flags.get(digest) is not False):
                 continue

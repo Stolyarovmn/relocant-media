@@ -38,6 +38,34 @@ def item(i, movable=True):
                      False, movable)
 
 
+def test_negation_in_commentary_only_allows_confirmed_noise_to_yield_once():
+    panel = MediaPanel(assist=True, cached_only=True)
+    rows = [
+        ("Mišljenje komentatora", "Želi da ne bude u centru pažnje."),
+        ("Ne prihvata predlog", "Mišljenje komentatora."),
+        ("Mišljenje komentatora", "Prelaz ne radi."),
+        ("Mišljenje komentatora", "Most ne bude otvoren."),
+        ("Mišljenje komentatora", "Želi da ne bude u centru pažnje."),
+        ("Mišljenje komentatora", "Želi da ne bude u centru pažnje."),
+        ("Mišljenje komentatora", "Odlazak je otkazan."),
+        ("Mišljenje komentatora", "Путници не могу да прођу."),
+    ]
+    for i, (title, lead) in enumerate(rows, 1):
+        raw = article(i)
+        raw.title, raw.body = title, lead
+        panel.include(MediaItem(i, title, lead, item(i).deadline, False, i != 6), raw, source())
+        digest = panel.items[i][0]
+        panel.flags[digest] = False
+        if i == 5:
+            panel.screening[digest] = None
+        else:
+            panel.noise.add(digest)
+    pool = [{"raw_item_id": i} for i in range(1, 16)]
+    assert panel.screen(pool) == pool[1:]
+    assert panel.stats["noise_held"] == 1
+    assert panel.screen(pool) == pool
+
+
 def test_scopes_and_switches(monkeypatch):
     monkeypatch.setenv("JEV_MEDIA_MODE", "assist")
     monkeypatch.setenv("JEV_ENABLED", "true")
