@@ -83,8 +83,12 @@ class VerificationResult(BaseModel):
 
 
 class RussianDraft(BaseModel):
-    title: str = Field(min_length=1)
-    body: str = Field(min_length=1)
+    title: str = Field(min_length=1, description="Главный факт публикации.")
+    body: str = Field(
+        min_length=1,
+        description="Продолжи заголовок. С первой фразы дай новую проверенную подробность "
+                    "без повтора заголовка и обращения к читателю. Сохрани условия и атрибуцию.",
+    )
     claim_ids: tuple[str, ...] = Field(min_length=1)
 
 
