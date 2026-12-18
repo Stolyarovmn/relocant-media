@@ -296,8 +296,63 @@ def test_render_uses_compact_html_one_hashtag_and_grouped_map():
     digest = render(slot, entries, "https://t.me/relocant_media_belgrade_bot/map")
     assert digest is not None and digest.map_url is not None
     assert is_map_event_url(digest.map_url) and first in digest.map_url and second in digest.map_url
-    assert "<b>Отключения света</b>" in digest.html and "⚡" not in digest.html
+    assert "<b>⚡ Отключения света</b>" in digest.html
     assert "&lt;Центр&gt;" in digest.html and digest.html.count("#Сводка") == 1
+
+
+def test_morning_two_roads_stay_together_with_source_and_map_per_entry():
+    slot = due_slot(datetime(2026, 12, 18, 6, 30, tzinfo=UTC))
+    roads = [Entry("🚧 Перекрытия", title, f"https://www.bgprevoz.rs/{i}",
+                   map_id=map_event_id(f"https://www.bgprevoz.rs/{i}"),
+                   address_rows=(f"Участок {i}",), evidence_sha=str(i),
+                   source_url=f"https://www.bgprevoz.rs/{i}", continuation_text="Продолжаются.")
+             for i, title in enumerate(("Теодора Херцла до 22 декабря.",
+                                        "Топчидерска до 1 июня 2027 года."))]
+    entries = [Entry("🌦 Погода", "Туман.", "https://example.org/weather"), roads[0],
+               Entry("🚋 Транспорт", "Линии 604, 605.",
+                     "https://t.me/eduvbelgrad/107", "Подробнее"),
+               roads[1], Entry("🚧 Перекрытия", "Лишняя", "https://example.org/other")]
+    app = "https://t.me/relocant_media_belgrade_bot/map"
+    result = render(slot, entries, app)
+    html = result.html
+    assert html.count("🚧 Перекрытия") == 1 and "Лишняя" not in html
+    assert html.index("Туман") < html.index("Теодора") < html.index("Участок 0")
+    assert html.index("Участок 0") < html.index("• Топчидерска") < html.index("Участок 1")
+    assert html.index("Участок 1") < html.index("🚋") < html.index("604, 605")
+    assert all(r.map_id in result.map_url and r.url in html for r in roads)
+    assert len(result.full_transport_revisions) == 2
+    cover, photo = belgrade_digests._with_cover(slot, entries, result, app)
+    assert photo and formatted_text_units(cover.html) <= 1024
+    assert "1 июня 2027 года" in cover.html and cover.map_url == result.map_url
+
+
+def test_outage_groups_keep_separate_addresses_and_tomorrow_labels():
+    slot = due_slot(datetime(2026, 12, 18, 19, 30, tzinfo=UTC))
+    entries = [Entry(label, f"Район {i}.", f"https://example.org/{i}", reminder=True,
+                     address_rows=(f"Адрес {i}",), original=200+i)
+               for i, label in enumerate(["💧 Отключения воды", "⚡ Отключения света"] * 2)]
+    html = render(slot, entries).html
+    assert html.count("💧") == html.count("⚡") == html.count("#Коммуналка") == 1
+    assert html.index("Адрес 0") < html.index("Район 2") < html.index("Адрес 2") < html.index("⚡")
+    for entry in entries:
+        assert entry.url in html and f"/{entry.original}" in html
+    mixed = render(slot, [*entries[:3], replace(entries[0], reminder=False)]).html
+    assert mixed.count("Завтра · 💧") == 1 and mixed.count("💧") == 2
+    assert mixed.count("#Сводка") == 1
+
+
+def test_spare_morning_slot_can_include_another_route(monkeypatch):
+    a = Entry("🚋 Транспорт", "Линия 71.", "https://example.org/a", source_url="https://example.org/a")
+    b = replace(a, text="Линия 42.", url="https://example.org/b", source_url="https://example.org/b")
+    monkeypatch.setattr(belgrade_digests, "_incidents", lambda *_: [])
+    monkeypatch.setattr(belgrade_digests, "_routes", lambda *_: [a, a, b])
+    monkeypatch.setattr(belgrade_digests, "_link_to_published", lambda _, row, now: row)
+    slot = due_slot(datetime(2026, 12, 18, 6, 30, tzinfo=UTC))
+    entries = belgrade_digests.morning_entries(None, slot.scheduled, None)
+    assert entries == [a, b]
+    html = render(slot, entries).html
+    assert html.count("🚋") == 1 and html.count("• Линия") == 2
+    assert a.url in html and b.url in html
 
 
 def test_long_roadworks_keep_the_end_year():

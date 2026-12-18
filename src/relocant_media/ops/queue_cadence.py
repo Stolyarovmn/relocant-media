@@ -917,10 +917,27 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
     if not group or len(group) > MAX_PRIMARY_ITEMS or not tasks.keys() <= group:
         return None
     finished = hosted["status"] == "processed"
+    # №24048 и №24058. Решение по одной теме может требовать участия
+    # редактора. Возобновляем только нетронутый остаток после 429 на сравнении.
+    budget_tail = (
+        not finished and hosted.get("stop_reason") == "call_budget"
+        and len(calls) == hosted["model_calls"] + 1
+        and not report.get("lifecycle_fallback_ids") and not report.get("deferred_audit_ids")
+        and not report.get("flight_review_ids")
+        and hosted.get("packet_sizes") == [min(5, len(group)-i) for i in range(0, len(group), 5)]
+        and all(type(n) is int for n in hosted["packet_sizes"])
+        and hosted.get("omitted") == {str(i): "reserve_stopped" for i in group - tasks.keys()}
+    )
     for row in rows:
         ready = row.get("status") == "ready" and row.get("lifecycle_state") == "ready"
         # Решение о ручной проверке сохраняется. К этой теме больше не обращаемся.
         held = finished and _evidence_held(row, tasks)
+        if budget_tail and tasks[row["raw_item_id"]][0] == "rank":
+            closed = (row.get("settled_for_queue") is True
+                      and row.get("lifecycle_state") == "blocked"
+                      and row.get("status") in ("skipped", "blocked", "human_review"))
+            if closed or _evidence_held(row, tasks) or _translation_held(row, tasks):
+                continue
         if not ready and not held and not _assigned_decision(row, tasks):
             return None
     if finished:

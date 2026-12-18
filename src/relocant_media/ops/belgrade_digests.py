@@ -93,6 +93,7 @@ _LABELS = {
         "water": "Отключения воды", "power": "Отключения света", "event": "Событие",
     }.items()
 }
+_SECTIONS = {_LABELS[key] for key in ("road", "route", "water", "power")}
 _TITLE = {"morning": "Белград сегодня", "evening": "Главное за день",
           "reminder": "Напоминание на завтра"}
 _EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u200D\uFE0F\u20E3]+")
@@ -182,6 +183,7 @@ class Entry:
     address_rows: tuple[str, ...] = ()
     address_link: str = ""
     continuation_text: str = ""
+    recap_section: str = ""
 
 
 @dataclass(frozen=True)
@@ -588,13 +590,22 @@ def morning_entries(session: Session, now: datetime, forecast: Forecast | None,
     roads = [_link_to_published(session, entry, now) for entry in roads]
     utility = [_link_to_published(session, entry, now)
                for entry in notices if entry.label != _LABELS["road"]]
+    weather = [Entry(_LABELS["weather"], forecast.text, FORECAST_URL, "РХМЗ")] if forecast else []
     if warning:
         weather = [Entry(_LABELS["weather"], warning, WARNING_URL, "РХМЗ / MeteoAlarm")]
-        return (weather + roads[:1] + routes[:1] + utility + roads[1:2])[:4]
-    weather = [Entry(_LABELS["weather"], forecast.text, FORECAST_URL, "РХМЗ")] if forecast else []
-    if forecast and forecast.hazardous:
-        return (weather + roads[:1] + routes[:1] + utility + roads[1:2])[:4]
-    return (roads[:1] + routes[:1] + weather + utility + roads[1:2])[:4]
+    traffic = roads[:1] + routes[:1]
+    first = weather + traffic if warning or (forecast and forecast.hazardous) else traffic + weather
+    chosen = (first + utility + roads[1:2])[:4]
+    # Дополнительный маршрут занимает только свободное место и не повторяет
+    # выбранное сообщение о работах из того же источника.
+    seen = {url for e in chosen for url in (e.source_url, e.url) if url}
+    for route in routes[1:]:
+        if len(chosen) == 4:
+            break
+        if route.url not in seen and route.source_url not in seen:
+            chosen.append(route)
+            seen.update((route.url, route.source_url))
+    return chosen
 
 
 def evening_entries(session: Session, now: datetime) -> list[Entry]:
@@ -642,8 +653,13 @@ def evening_entries(session: Session, now: datetime) -> list[Entry]:
         if (published.body.lstrip().startswith("#") or "https://" in lead
                 or lead.casefold().rstrip(".") == title.casefold()):
             lead = ""
+        # Сохраняем подтверждённый маркер до удаления эмодзи из текста.
+        # Общая категория транспорта включает, например, и авиарейсы.
+        keys = {"transport": ("road", "route"), "utilities": ("water", "power")}
+        section = next((_LABELS[k] for k in keys.get(post.category, ())
+                        if published.title.startswith(NEWS_SECTION_MARKERS[k] + " ")), "")
         entry = Entry(title, lead, f"{_CHANNEL}/{post.telegram_message_id}", "Подробнее",
-                      source_url=source_url)
+                      source_url=source_url, recap_section=section)
         candidates.append((_PRIORITY.get(post.category, 4), (title_key, flight), message_id, entry))
     seen = set()
     used_messages: set[int] = set()
@@ -852,6 +868,30 @@ def _morning_continuations(
     return result
 
 
+def _section_rows(entries: list[Entry]) -> list[tuple[Entry, str | None]]:
+    """Группируем уже отобранные пункты. Напоминания на завтра идут отдельно."""
+    groups: list[list[Entry]] = []
+    sections: dict[tuple[str, bool], list[Entry]] = {}
+    for item in entries[:4]:
+        label = item.recap_section or item.label
+        if label not in _SECTIONS:
+            groups.append([item])
+            continue
+        key = label, item.reminder
+        if key not in sections:
+            sections[key] = []
+            groups.append(sections[key])
+        sections[key].append(item)
+    rows: list[tuple[Entry, str | None]] = []
+    for group in groups:
+        if len(group) == 1:
+            rows.append((group[0], None))
+        else:
+            header = group[0].recap_section or group[0].label
+            rows.extend((item, header if i == 0 else "") for i, item in enumerate(group))
+    return rows
+
+
 def render(slot: Slot, entries: list[Entry], telegram_app: str | None = None) -> Digest | None:
     if not entries or (len(entries) < 2 and slot.kind != "morning"
                        and not any(entry.reminder for entry in entries)):
@@ -861,15 +901,9 @@ def render(slot: Slot, entries: list[Entry], telegram_app: str | None = None) ->
     day = slot.scheduled.date() + timedelta(days=1 if reminder_only else 0)
     lines = [f"<b>{title} · {_day(day)}</b>"]
     details: dict[int, tuple[str, tuple[str, ...]]] = {}
-    used_emoji = 0
-    for entry in entries[:4]:
-        label = entry.label
-        if label in _LABELS.values():
-            used_emoji += 1
-            if used_emoji > 3:
-                label = label.partition(" ")[2]
-        if entry.reminder and not reminder_only:
-            label = f"Завтра · {label}"
+    displayed = _section_rows(entries)
+    for entry, header in displayed:
+        tomorrow = "Завтра · " if entry.reminder and not reminder_only else ""
         text = f" — {escape(entry.text)}" if entry.text else ""
         original = (f' · <a href="{_CHANNEL}/{entry.original}">Первый пост</a>'
                     if entry.original else "")
@@ -877,15 +911,22 @@ def render(slot: Slot, entries: list[Entry], telegram_app: str | None = None) ->
         if entry.place and entry.map_id:
             url = map_event_url(entry.url, telegram_app=telegram_app, places=True)
             location = f' · <a href="{escape(url, quote=True)}">На карте</a>'
-        label_html = f"<b>{escape(label)}</b>"
+        label_html = f"<b>{escape(tomorrow + entry.label)}</b>"
         link = f' <a href="{escape(entry.url, quote=True)}">{entry.link_text}</a>'
         if entry.address_link:
             link += f' · <a href="{escape(entry.address_link, quote=True)}">Все адреса</a>'
-        if entry.label in {_LABELS["road"], _LABELS["route"]} and entry.link_text == "Источник":
+        if header is not None:
+            label_html = f"<b>{escape(tomorrow + header)}</b>\n" if header else ""
+            label_html += "• "
+            if entry.recap_section:
+                label_html += f"<b>{escape(entry.label)}</b>"
+            else:
+                text = escape(entry.text)
+        elif entry.label in {_LABELS["road"], _LABELS["route"]} and entry.link_text == "Источник":
             label_html = f'<a href="{escape(entry.url, quote=True)}">{label_html}</a>'
             link = ""
-        lines.append(f'{label_html}{text}{link}'
-                     f'{original}{location}')
+        gap = "\n" if header == "" else "\n\n"
+        lines.append(f"{gap}{label_html}{text}{link}{original}{location}")
         if entry.address_rows:
             heading = ("Адреса и время работ" if entry.label in {_LABELS["power"], _LABELS["water"]}
                        else "Подробнее")
@@ -893,8 +934,8 @@ def render(slot: Slot, entries: list[Entry], telegram_app: str | None = None) ->
     tag = ("#Коммуналка" if reminder_only and all(
         item.label in {_LABELS["water"], _LABELS["power"]} for item in entries
     ) else "#Сводка")
-    lines.append(tag)
-    units = formatted_text_units("\n\n".join(lines))
+    lines.append("\n\n" + tag)
+    units = formatted_text_units("".join(lines))
     remaining_rows = sum(len(rows) for _, rows in details.values())
     remaining_units = TELEGRAM_TEXT_LIMIT - units
     full_details = set()
@@ -920,11 +961,11 @@ def render(slot: Slot, entries: list[Entry], telegram_app: str | None = None) ->
             if quote[-1] != overflow:
                 full_details.add(index)
     revisions = tuple(dict.fromkeys(
-        revision for index, entry in enumerate(entries[:4], start=1)
+        revision for index, (entry, _) in enumerate(displayed, start=1)
         if (not entry.address_rows or index in full_details)
         and (revision := _transport_revision(entry))
     )) if slot.kind == "morning" else ()
-    return Digest("\n\n".join(lines), map_digest_url(
+    return Digest("".join(lines), map_digest_url(
         tuple(dict.fromkeys(item.map_id for item in entries[:4] if item.map_id and not item.place)),
         telegram_app=telegram_app,
     ), revisions)
@@ -967,7 +1008,7 @@ def _with_cover(
         return replace(digest, html=digest.html + suffix), photo
 
     compact = [
-        replace(entry, text=_complete_text(entry.text, 125))
+        entry if entry.label in _SECTIONS else replace(entry, text=_complete_text(entry.text, 125))
         for entry in entries[:4]
     ]
     utility = {_LABELS["water"], _LABELS["power"]}

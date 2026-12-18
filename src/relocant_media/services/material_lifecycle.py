@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -203,6 +204,33 @@ def _find_record(session: Session, city: str, raw_id: int) -> SchedulerRun | Non
     ).order_by(SchedulerRun.id.desc()).limit(1))
 
 
+def _processing_window(raw: RawItem, source: Source, now: datetime) -> timedelta:
+    """Запас для первого разбора. Отдельная проверка свежести остаётся обязательной."""
+    if (source.city != "belgrade" or source.source_type != "news_media"
+            or source.ownership != "media" or source.high_risk or not source.auto_publish):
+        return MATERIAL_TTL
+    title = raw.title.casefold()
+    if re.search(r"\b(?:udar|sudar|udes\b|nesreć|nesrec|požar|pozar|eksploz|upozoren|"
+                 r"страдал|судар|удес\b|несрећ|пожар|експлоз|упозорен|хитн|hitn|"
+                 r"ponovo|поново|evaku|еваку|otkaz|отказ|odlož|одлож|obustav|обустав)", title):
+        return MATERIAL_TTL
+    if re.search(r"\b(?:prevoz|превоз|autobus|аутобус|tramvaj|трамвај|bg voz|бг воз|"
+                 r"železnic|железниц|pruzi|прузи|linij[aeu]\s+\d|линиј[аеу]\s+\d)", title):
+        return timedelta(hours=8)
+    if re.search(r"\b(?:dom zdravlja|дом здравља|pacijent|пацијент|rfzo|рфзо|"
+                 r"ambulant|амбулант|terapij|терапиј|zdravstven|здравствен)", title):
+        return timedelta(hours=10)
+    if re.search(r"\b(?:penzij|пензиј|porez|порез|subvencij|субвенциј|minimalac|минималац|"
+                 r"cenovnik|ценовник|tarif|тариф|naknad[aeu]\b|накнад[аеу]\b)", title):
+        return timedelta(hours=12)
+    if re.search(r"\b(?:koncert|концерт|izložb|изложб|festival|фестивал|predstava\b|представа\b)",
+                 title):
+        end = _fresh(raw, source, now).event_expires_at
+        if end and end > now + MATERIAL_TTL:
+            return min(timedelta(hours=18), end - now)
+    return MATERIAL_TTL
+
+
 def _record(session: Session, raw: RawItem, source: Source, now: datetime) -> SchedulerRun:
     record = _find_record(session, source.city, raw.id)
     if record is not None:
@@ -212,12 +240,13 @@ def _record(session: Session, raw: RawItem, source: Source, now: datetime) -> Sc
             if root is not None and not root.details.get("lifecycle_root_raw_id"):
                 return root
         return record
+    deadline = now + _processing_window(raw, source, now)
     record = SchedulerRun(
         task_key=_key(source.city, raw.id), task_type=TASK_TYPE, city=source.city,
         scheduled_for=now, started_at=now, status="waiting", attempt=1,
         details={"schema_version": 1, "policy_version": POLICY_VERSION,
                  "raw_item_id": raw.id, "state": "waiting", "next_action": "prepare",
-                 "next_attempt_at": now.isoformat(), "deadline_at": (now+MATERIAL_TTL).isoformat(),
+                 "next_attempt_at": now.isoformat(), "deadline_at": deadline.isoformat(),
                  "first_seen_at": now.isoformat(), "attempts": 0, "fallback_attempts": 0,
                  "rejection_audits": 0, "audit_attempts": 0, "delivery_attempts": 0,
                  "reason": "awaiting_first_attempt", "fingerprint": _fingerprint(raw),
