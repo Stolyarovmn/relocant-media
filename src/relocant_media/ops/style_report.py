@@ -33,6 +33,12 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
+def _openings(flags: list[StyleFlags]) -> dict[str, int]:
+    counts = Counter(item.opening for item in flags)
+    return {"if_you": counts["if_you"] + counts["follow"],
+            "follow": counts["follow"], "for_those": counts["for_those"]}
+
+
 def _category_summary(flags: list[StyleFlags]) -> dict[str, Any]:
     terms: Counter[str] = Counter()
     for item in flags:
@@ -44,6 +50,7 @@ def _category_summary(flags: list[StyleFlags]) -> dict[str, Any]:
         "under_range": sum(1 for item in flags if item.under_range),
         "with_long_paragraph": sum(1 for item in flags if item.long_paragraphs),
         "with_bureaucratese": sum(1 for item in flags if item.bureaucratese),
+        "openings": _openings(flags),
         "bureaucratese_terms": dict(sorted(terms.items())),
     }
 
@@ -84,6 +91,7 @@ def build_report(session: Session, *, now: datetime, days: int,
     written_with_matrix = {
         version: {
             "posts": sum(len(flags) for flags in categories.values()),
+            "openings": _openings([item for group in categories.values() for item in group]),
             "categories": {key: _category_summary(flags)
                            for key, flags in sorted(categories.items())},
         }
@@ -94,6 +102,7 @@ def build_report(session: Session, *, now: datetime, days: int,
             "measured_with_matrix": CHANNEL_STYLE_VERSION,
             "long_paragraph_words": LONG_PARAGRAPH_WORDS,
             "posts": sum(len(flags) for flags in groups.values()),
+            "openings": _openings([item for group in groups.values() for item in group]),
             "reader_posts_excluded": reader_posts,
             "categories": {key: _category_summary(flags) for key, flags in sorted(groups.items())},
             "written_with_matrix": written_with_matrix,
@@ -120,6 +129,13 @@ def markdown(report: dict[str, Any]) -> str:
             f"| {category} | {stats['posts']} | {low}–{high} | {stats['median_words']} | "
             f"{stats['over_range']} | {stats['under_range']} | "
             f"{stats['with_long_paragraph']} | {stats['with_bureaucratese']} |")
+    if "openings" in report:
+        lines += ["", "| Версия при написании | Постов | «Если вы» | В том числе «Если вы "
+                  "следите за» | «Для тех, кто» |", "|---|---|---|---|---|"]
+        for label, cohort in [("Все", report), *report.get("written_with_matrix", {}).items()]:
+            openings = cohort["openings"]
+            lines.append(f"| {label} | {cohort['posts']} | {openings['if_you']} | "
+                         f"{openings['follow']} | {openings['for_those']} |")
     terms: Counter[str] = Counter()
     for stats in report["categories"].values():
         terms.update(stats["bureaucratese_terms"])

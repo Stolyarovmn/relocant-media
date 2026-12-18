@@ -50,6 +50,7 @@ from relocant_media.domain.policy import (
     requires_human_review,
 )
 from relocant_media.domain.sensitivity import personal_detail_reason, sensitive_topic_reason
+from relocant_media.domain.style_lint import opening_code
 
 
 def _json_payload(value: object) -> str:
@@ -475,7 +476,10 @@ class EditorialPipeline:
             "category": ranking.category,
             "writing_calendar": writing_context(profile, draft_time),
             **profile_payload,
-            **({"selection": ranking.selection.model_dump(mode="json")}
+            # Портрет аудитории и мотивы отбора провоцируют обращения и выводы
+            # о пользе. Полное обоснование остаётся в ranking для проверки.
+            **({"selection": ranking.selection.model_dump(
+                mode="json", include={"rubric_id", "locality", "value_kind"})}
                if ranking.selection else {}),
             "source_local_dates":[dict(source_id=d.source_id,
                 **publication_date_context(d.published_at, d.published_at_precision,
@@ -488,6 +492,14 @@ class EditorialPipeline:
             ],
         }
         style = writing_instruction(ranking.category, evergreen=evergreen)
+        if not (reader_report or evergreen) and any(
+            opening_code(item.get("body", "")) for item in (recent_publications or [])[:10]
+        ):
+            style += (
+                "\nВ соседних постах уже было обращение к читателю. Начни сразу с самого "
+                "события или его детали. Проверь, что следующее предложение добавляет факт "
+                "и не объясняет читателю, зачем ему эта новость.\n"
+            )
         if reader_report:
             draft_payload["content_type"] = "reader_report"
             style += READER_REPORT_DRAFT

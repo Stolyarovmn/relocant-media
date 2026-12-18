@@ -77,7 +77,7 @@ def test_report_holds_only_aggregates_of_recent_editorial_posts(reviewed):
              body=f"{secret}. В связи с работами {_words(120)}")
     report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
     stats = report["categories"]["transport"]
-    assert report["posts"] == 1 and report["measured_with_matrix"] == "ru-local-news-v4"
+    assert report["posts"] == 1 and report["measured_with_matrix"] == "ru-local-news-v5"
     assert report["written_with_matrix"] == {} and report["writing_matrix_unknown"] == 1
     assert stats["over_range"] == 1 and stats["with_long_paragraph"] == 1
     assert stats["bureaucratese_terms"] == {"в связи с": 1}
@@ -92,10 +92,37 @@ def test_writing_matrix_version_is_not_replaced_by_measurement_version(reviewed)
              body=_words(62), writing_matrix_version="ru-local-news-v3")
     report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
     cohort = report["written_with_matrix"]["ru-local-news-v3"]
-    assert report["measured_with_matrix"] == "ru-local-news-v4"
+    assert report["measured_with_matrix"] == "ru-local-news-v5"
     assert report["writing_matrix_unknown"] == 0 and cohort["posts"] == 1
     assert cohort["categories"]["city"]["median_words"] == 62
     assert "ru-local-news-v3 — 1" in style_report.markdown(report)
+
+
+@pytest.mark.parametrize("text,code", [
+    ("  🏀 Если\u00a0вы следите за командой, матч уже завтра.", "follow"),
+    ("ЕСЛИ вы выбираете, куда пойти вечером…", "if_you"),
+    ("Для тех, кто ходит на стадион…", "for_those"),
+    ("Если вы следите заранее за расписанием…", "if_you"),
+    ("Вход свободный. Если вы следите за командой…", None),
+    ("Если выход закрыт, откроют второй.", None),
+    ("В городе откроют стадион.", None),
+])
+def test_openings_only_at_start(text, code):
+    assert lint(text, (1, 80)).opening == code
+
+
+def test_report_counts_openings_once_by_original_matrix_without_text(reviewed):
+    session, run = reviewed
+    body = "Если вы следите за командой, в пятницу она играет в гостях."
+    _publish(session, run, category="sport", when=NOW, body=body,
+             writing_matrix_version="ru-local-news-v4")
+    report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
+    cohort = report["written_with_matrix"]["ru-local-news-v4"]
+    expected = {"if_you": 1, "follow": 1, "for_those": 0}
+    assert report["openings"] == cohort["openings"] == expected
+    assert cohort["categories"]["sport"]["openings"] == expected
+    assert "| ru-local-news-v4 | 1 | 1 | 1 | 0 |" in style_report.markdown(report)
+    assert "командой" not in json.dumps(report, ensure_ascii=False) + style_report.markdown(report)
 
 
 def test_report_skips_old_and_reader_posts(reviewed):
@@ -104,9 +131,10 @@ def test_report_skips_old_and_reader_posts(reviewed):
              body=_words(60))
     assert style_report.build_report(session, now=NOW, days=7, city="belgrade")["posts"] == 0
     _publish(session, run, category="city", when=datetime(2026, 11, 22, tzinfo=UTC),
-             body=_words(60), _reader_submission_id=5)
+             body="Если вы следите за каналом…", _reader_submission_id=5)
     report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
     assert report["posts"] == 0 and report["reader_posts_excluded"] == 1
+    assert report["openings"]["if_you"] == 0
     assert "Канцелярит: не найден" in style_report.markdown(report)
 
 
