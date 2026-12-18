@@ -89,6 +89,26 @@ def editorial(session, *, status="skipped", category="transport", post=False, **
     return record
 
 
+@pytest.mark.parametrize(("title", "hours"), [
+    ("Нове аутобуске линије у Београду", 8),
+    ("Dom zdravlja na Umci zatvoren, pacijenti idu u Sremčicu", 10),
+    ("RFZO dodao nove terapije", 10), ("Исплата пензија", 12),
+    ("Koncert sutra u Beogradu", 18), ("Koncert bez datuma", 6),
+    ("Udes autobusa", 6), ("Обустава превоза", 6), ("Otkazan koncert sutra", 6),
+])
+def test_media_budget_fixed_at_first_registration(session, title, hours):
+    source = session.get(Source, "city")
+    source.ownership = "media"
+    source.source_type = "news_media"
+    story = session.get(RawItem, 1)
+    story.title, story.body = title, "Vest."
+    story.published_at = NOW
+    session.flush()
+    deadline = lifecycle_state(session, 1, now=NOW)["deadline_at"]
+    assert datetime.fromisoformat(deadline) == NOW + timedelta(hours=hours)
+    assert lifecycle_state(session, 1, now=NOW + timedelta(minutes=10))["deadline_at"] == deadline
+
+
 def test_new_material_has_finite_window_not_based_on_old_ingestion(session):
     session.get(RawItem, 1).ingested_at = NOW-timedelta(days=30)
     result = sweep_materials(session, city="belgrade", now=NOW)
@@ -820,7 +840,8 @@ def _collect_changed_media(session, change, deferred):
     media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
     sync_source(session, "belgrade", media)
     now = datetime.now(UTC) - timedelta(minutes=5)
-    start = now - MATERIAL_TTL if change == "expired" else now
+    # У зарегистрированного материала о транспорте теперь восемь часов.
+    start = now - timedelta(hours=8) if change == "expired" else now
     item = Collected(source_id=media.id, external_id="article-1",
                      url="https://nova.rs/vesti/grad/" if change != "foreign"
                      else "https://example.test/vesti/grad/",
@@ -830,6 +851,8 @@ def _collect_changed_media(session, change, deferred):
     row = session.scalar(select(RawItem).where(RawItem.source_id == media.id))
     key = row.id
     old = lifecycle_state(session, key, now=start)
+    if change == "expired":
+        assert datetime.fromisoformat(old["deadline_at"]) == now
     assert old["next_action"] == "prepare"
     if deferred:
         session.commit()

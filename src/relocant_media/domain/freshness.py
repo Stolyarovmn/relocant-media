@@ -82,6 +82,21 @@ _NON_DEADLINE_PHRASE = re.compile(
     r"|podne(?:o|la|li|le)\s+krivi[čc]nu\s+prijavu"
     r"|подне(?:о|ла|ли|ле)\s+кривичну\s+пријаву)\b"
 )
+# Дата сообщения или прошедшего заседания не задаёт окончание услуги.
+# Удаляем только привязку к дню, сохраняя второй срок в том же предложении.
+_REPORTING_DAY = re.compile(
+    r"\b(?:saopštio|saopštil[aeio]|objavio|objavila|objavilo|odlučio|odlučila|"
+    r"pozvao|pozvala|izjavio|izjavila|саопштио|саопштила|саопштило|објавио|објавила|"
+    r"објавило|одлучио|одлучила|позвао|позвала|изјавио|изјавила|сообщил[аои]?|объявил[аои]?)"
+    r"(?:\s+(?:je|su|је|су))?\s+(?:danas|данас|сегодня)\b"
+)
+_PAST_MEETING = re.compile(
+    r"\b(?:sastanak|sednica|састанак|седница|заседани[ея])\b[^,;.!?]{0,100}?"
+    r"\b(?:održan[ao]?|одржан[ао]?|состоял[ао]?сь)\b(?:\s+(?:je|је))?\s+(?:danas|данас|сегодня)\b"
+    r"|\b(?:danas|данас|сегодня)\s+(?:je\s+|је\s+)?(?:održan[ao]?|одржан[ао]?)"
+    r"(?:\s+\w+){0,2}\s+(?:sastanak|sednica|састанак|седница)\b"
+)
+_REPRESENTATIVE = re.compile(r"\b(?:predstavni|представни)\w*")
 _DRAFT_SCHEDULE = re.compile(
     r"^(?:когда|время(?:\s+(?:работ|отключения|перекрытия|начала|окончания))?)\s*:\s*(.*)",
     re.IGNORECASE,
@@ -179,6 +194,9 @@ def _relative_deadlines(text: str, published: datetime,
         if not _RELATIVE.search(clause):
             continue
         clause = _NON_DEADLINE_PHRASE.sub(" ", clause)
+        clause = _REPORTING_DAY.sub(" ", clause)
+        clause = _PAST_MEETING.sub(lambda m: _RELATIVE.sub(" ", m[0]), clause)
+        clause = _REPRESENTATIVE.sub(" ", clause)
         if not (_SERVICE.search(clause) or _EVENT.search(clause)):
             continue
         # Relative dates belong to the source's publication day, never the run day.
@@ -241,6 +259,7 @@ def _event_deadlines(text: str, published: datetime) -> list[date]:
     # Do not join separate sentences: an unrelated historical date must not
     # become a deadline merely because another sentence mentions an event.
     for clause in re.split(r"[\n;!?]|(?<=[а-яa-z])\.\s+", text.casefold()):
+        clause = _REPRESENTATIVE.sub(" ", clause)
         performance = _DATED_PERFORMANCE.search(clause)
         if not (_EVENT.search(clause) or performance):
             continue

@@ -197,6 +197,11 @@ def test_performance_announcements_need_an_explicit_unambiguous_date(lead, expec
     "Pokret je danas podneo krivičnu prijavu.",
     "Организација је данас поднела кривичну пријаву.",
     "Danas je poznat uzrok promene.",
+    "Dom zdravlja zatvoren, objavila je danas opština Čukarica.",
+    "Пријава на портал је поново омогућена, саопштила је данас канцеларија.",
+    "Prvi sastanak komisije održan je danas, procena štete će početi kasnije.",
+    "Danas je održana vanredna sednica štaba.",
+    "Danas na terenu predstavnik izvođača razgovara sa novinarima.",
 ])
 def test_source_name_and_past_complaint_do_not_set_midnight_deadline(text):
     at = datetime(2026, 12, 15, 22, tzinfo=UTC)
@@ -211,6 +216,8 @@ def test_source_name_and_past_complaint_do_not_set_midnight_deadline(text):
     "Rok za prijavu je danas.",
     "Rok za prijavu je danas, a pokret je podneo krivičnu prijavu.",
     "Срок подачи заявок истекает сегодня.",
+    "Opština je saopštila danas da je rok za prijavu danas.",
+    "Представник је саопштио данас да ће данас потрошачи бити без воде.",
     "Данас је концерт - Дневни лист Данас",
 ])
 def test_real_relative_deadline_survives_source_name_and_other_phrases(text):

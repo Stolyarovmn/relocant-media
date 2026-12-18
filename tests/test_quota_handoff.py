@@ -584,6 +584,39 @@ def test_batch_quota_keeps_independent_selection_and_resumes_only_new_media(
         owner[field] = old
     assert verified_quota_spares(report, calls) == target
 
+    # №24048. После подтверждённых решений и остановки по бюджету
+    # предпочтение получают оставшиеся четыре, а не новый набор из десяти.
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    calls = calls[:1]
+    rows = []
+    for i, key in enumerate(ids[:6]):
+        seq = (["rank", "claims", "verify", "draft", "independent_facts", "independent_utility"]
+               if i < 3 else ["rank"])
+        rows.append(dict(raw_item_id=key, status="human_review" if i < 3 else "skipped",
+                         reason="draft_coverage_ungrounded" if i < 3 else "ranking_rejected",
+                         lifecycle_state="blocked", settled_for_queue=True,
+                         lifecycle_reason="draft_coverage_ungrounded" if i < 3
+                         else "fallback_editorial_rejection",
+                         call_count=len(seq), call_offset=len(calls)-1))
+        calls.extend(dict(provider="openai", task=task, status="completed") for task in seq)
+    rows[1].update(lifecycle_state="waiting", reason="selection_ungrounded_evidence",
+                   lifecycle_reason="selection_ungrounded_evidence", settled_for_queue=False)
+    rows[2].update(lifecycle_state="waiting", reason="draft_requires_russian_translation",
+                   lifecycle_reason="draft_requires_russian_translation", settled_for_queue=False)
+    hosted = dict(status="budget_or_provider_unavailable", stop_reason="call_budget",
+                  model_calls=21, materials=rows, packet_sizes=[5, 5], not_started_count=4,
+                  omitted={str(k): "reserve_stopped" for k in ids[6:]})
+    stopped = {**report, "hosted_gpt_fallback": hosted}
+    assert reserve_target(stopped, calls) == [report["run_id"], *ids[6:]]
+    for field, value in (("omitted", {}), ("not_started_count", 3), ("packet_sizes", [5, 4]),
+                         ("stop_reason", "time_budget"), ("model_calls", 22)):
+        assert not reserve_target({**stopped, "hosted_gpt_fallback": {**hosted, field: value}},
+                                  calls)
+    assert not reserve_target(stopped, [*calls[:-1], {**calls[-1], "status": "failed"}])
+    rows[0]["settled_for_queue"] = False
+    assert not reserve_target(stopped, calls)
+
     def offer(key):
         return runtime.offer_waiting_media(key, ranked_quota=True)
 
