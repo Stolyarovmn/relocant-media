@@ -103,7 +103,7 @@ def _confirmed_tail(report: dict[str, Any], rows: list[dict[str, Any]],
 
 
 def _settled_for_queue(raw_id: int, result: dict[str, Any], state: dict[str, Any]) -> bool:
-    """Решение записано. По этой версии нет попыток доставки и работы для модели."""
+    """Результат сохранён, дальнейшая работа по теме назначена отдельно."""
     if (result.get("raw_item_id") != raw_id or state.get("raw_item_id") != raw_id
             or state.get("lifecycle_root_raw_id") or state.get("replacement_raw_item_id")
             or type(state.get("delivery_attempts")) is not int or state["delivery_attempts"] != 0
@@ -111,8 +111,17 @@ def _settled_for_queue(raw_id: int, result: dict[str, Any], state: dict[str, Any
         return False
     if state.get("state") == "blocked" and state["next_action"] is None:
         return result.get("status") in ("skipped", "blocked", "human_review")
-    return (result.get("status") == "human_review" and state.get("state") == "waiting"
-            and state["next_action"] in ("owner_prepare", "owner_approval"))
+    if result.get("status") != "human_review" or state.get("state") != "waiting":
+        return False
+    if state["next_action"] in ("owner_prepare", "owner_approval"):
+        return True
+    # №24133 и №24149. Уточнение места, фактов или обоснования остаётся
+    # отдельной задачей исходной версии. Повторный захват здесь исключён.
+    return (state["next_action"] == "repair"
+            and isinstance(result.get("reason"), str) and bool(result["reason"])
+            and state.get("reason") == result["reason"]
+            and isinstance(state.get("next_attempt_at"), str) and bool(state["next_attempt_at"])
+            and state.get("retry_authorized") is False)
 
 
 def run_hosted_fallback(
