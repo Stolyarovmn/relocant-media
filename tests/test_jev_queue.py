@@ -81,6 +81,9 @@ def test_controls_and_contextual_repeats(monkeypatch):
     yes.remove("action_0")
     assert jev_media.evaluate([{}] * 3)[1] == [False, False, True]
     yes.remove("change_2")
+    # Подтверждённое городское событие не обязано менять правила услуги.
+    assert jev_media.evaluate([{}] * 3)[1] == [False, False, True]
+    yes.remove("city_2")
     assert not any(jev_media.evaluate([{}] * 3)[1])
     yes.add("repeat_test2")
     info, flags = jev_media.evaluate([{}] * 3)
@@ -95,7 +98,7 @@ def history(good=True):
     signals = {v: i < 5 for i, v in enumerate(versions.values())}
     labels = {v: (i < 3 if good else i >= 5) for i, v in enumerate(versions.values())}
     return {"jev_media": {"signals": signals, "comparisons": labels,
-                          "version": 2, "versions": versions}}
+                          "version": 3, "versions": versions}}
 
 
 def test_early_screen_keeps_changes_and_does_not_repeat_deferral(monkeypatch, outcomes):
@@ -182,6 +185,9 @@ def test_queue_requires_editorial_results_and_unchanged_versions(outcomes):
 
     run = history()
     assert check(run).stats["useful_high"] == 1
+    run["jev_media"].update(stats={"status": "ok", "controls_passed": 18}, screening={},
+                            noise=[run["jev_media"]["versions"]["50"]])
+    assert check(run).stats["reviewed_marked"] == check(run).stats["useful_marked"] == 1
     run["jev_media"]["held"] = [run["jev_media"]["versions"]["50"]]
     assert check(run).stats["useful_held"] == 1
     other = outcomes.get(EditorialRun, 60)
@@ -204,6 +210,58 @@ def test_queue_requires_editorial_results_and_unchanged_versions(outcomes):
     assert check(run).ready
     outcomes.get(RawItem, 50).title = "Исправленный заголовок"
     assert not check(run).ready
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_jev_marks_archive_repeat_and_opinions_within_one_request(monkeypatch, outcomes, published):
+    prior = outcomes.get(RawItem, 50)
+    prior.title, prior.body = "Izbori opozicija zahteva ostavku predsednika", "Opozicija kritikuje"
+    old = outcomes.get(EditorialRun, 50)
+    if published:
+        old.delivery_status = "sent"
+    else:
+        old.outcome = {"status": "blocked", "reason": "lifecycle_rejection_confirmed",
+                       "_lifecycle_block": {"previous_reason": "ranking_rejected"}}
+    outcomes.commit()
+    pool = [{"raw_item_id": i} for i in range(1, 25)]
+    calls = []
+
+    def request(state, questions, *, model_id):
+        calls.append(state["news"])
+        assert len(state["news"]) == 24 and state["news"][0]["title"] == prior.title
+        assert all(set(row) == {"title", "lead"} for row in state["news"])
+        yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
+               "noise_statement", "politics_statement", "city_concert", "repeat_0", "noise_3"}
+        scores = {k: 0.99 if k in yes else 0.01 for k in questions}
+        scores.update(politics_2=0.86, noise_2=0.84, noise_4=0.99, action_4=0.93)
+        return {"status": "ok", "model": model_id, "probabilities": scores}
+
+    def run(history, assist=True):
+        panel = MediaPanel(assist=assist, cached_only=bool(history))
+        for i in range(1, 25):
+            raw = article(i)
+            if i == 1:
+                raw.title, raw.body = prior.title, prior.body
+            if i == 2:
+                raw.title = "Opozicija: kritika vlasti"
+            row = MediaItem(i, raw.title, raw.body, item(i).deadline, False, True)
+            panel.include(row, raw, source())
+        panel.restore(history, session=outcomes, now=NOW)
+        panel.score(pool)
+        return panel
+
+    monkeypatch.setattr(jev_media, "_request", request)
+    panel = run([])
+    assert panel.screen(pool) == pool[3:]
+    assert panel.stats["history_held"] == panel.stats["noise_held"] == 1
+    assert panel.stats["politics_held"] == 1 and panel.stats["current_items"] == 23
+    assert "Opozicija" not in json.dumps(panel.record)
+    assert run([{"jev_media": panel.record}]).screen(pool) == pool
+    assert len(calls) == 1
+    assert run([], assist=False).screen(pool) == pool
+    prior.ingested_at = NOW - timedelta(days=3)
+    outcomes.commit()
+    assert not run([{"jev_media": panel.record}]).past
 
 
 @pytest.mark.parametrize("assist,good", [(True, True), (True, False), (False, True)])

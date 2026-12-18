@@ -67,9 +67,11 @@ def _signals(questions: dict[str, dict[str, str]], key: str, item: str) -> None:
 
 
 def evaluate(news: list[dict[str, str]], *, screen: dict[int, int | None] | None = None,
+             noise: set[int] | None = None, statements: set[int] | None = None,
+             history_size: int = 0,
              ) -> tuple[dict[str, Any], list[bool]]:
     """Проверяем обе задачи на контрольных примерах в каждом ответе."""
-    if not 1 <= len(news) <= MAX_ITEMS:
+    if not 0 <= history_size < len(news) <= MAX_ITEMS:
         return {"status": "empty"}, []
     controls = [*_CONTROLS, "Mišljenje komentatora o lepoti pejzaža Perua.",
                 "Putnici u Beogradu moraju koristiti zamenski autobus 7A umesto tramvaja.",
@@ -124,10 +126,13 @@ def evaluate(news: list[dict[str, str]], *, screen: dict[int, int | None] | None
         for key, expected in tests.items()
     )
     if stats["controls_passed"] != len(tests):
+        stats["failed_controls"] = sum(
+            1 << i for i, (key, expected) in enumerate(tests.items())
+            if not (scores[key] >= 0.8 if expected else scores[key] <= 0.2))
         return {**stats, "status": "control_failed"}, []
-    high = [scores[f"scope_{i}"] >= 0.8 and scores[f"change_{i}"] >= 0.8
-            and scores[f"noise_{i}"] <= 0.2
-            and max(scores[f"action_{i}"], scores[f"city_{i}"]) >= 0.8
+    high = [scores[f"scope_{i}"] >= 0.8 and scores[f"noise_{i}"] <= 0.2
+            and (scores[f"city_{i}"] >= 0.8 or
+                 min(scores[f"change_{i}"], scores[f"action_{i}"]) >= 0.8)
             for i in range(len(news))]
     # Возможный повтор не получает дополнительного приоритета за ту же
     # информацию. Обновления и неоднозначные пары сохраняют собственную оценку.
@@ -145,17 +150,34 @@ def evaluate(news: list[dict[str, str]], *, screen: dict[int, int | None] | None
             changed_items.update((i, j))
     for index in repeated - changed_items:
         high[index] = False
+    # Архив — только для сравнения. Новый факт или неоднозначное обновление
+    # запрещает отсев, даже если другая пара помечена как повтор.
+    uncertain = {i for k, pair in enumerate(pairs)
+                 if scores[f"repeat_{k}"] >= 0.5 and scores[f"update_{k}"] > 0.1
+                 for i in pair}
+    protected = changed_items | uncertain
     if screen is not None:
         # Индексы остаются внутри процесса. Не переносим в журнал тексты или баллы.
-        for i in range(len(news)):
-            if (i not in changed_items and scores[f"politics_{i}"] >= 0.95
-                    and scores[f"noise_{i}"] >= 0.9 and scores[f"change_{i}"] <= 0.2
-                    and max(scores[f"action_{i}"], scores[f"city_{i}"]) <= 0.1):
+        for i in range(history_size, len(news)):
+            if (i in protected or high[i] or max(scores[f"action_{i}"], scores[f"city_{i}"],
+                                                scores[f"change_{i}"]) > 0.2):
+                continue
+            politics, opinion = scores[f"politics_{i}"], scores[f"noise_{i}"]
+            if ((politics >= 0.95 and opinion >= 0.9)
+                    or (statements and i in statements and politics >= 0.8 and opinion >= 0.8)):
                 screen[i] = None
+            elif noise is not None and opinion >= 0.95 and scores[f"scope_{i}"] <= 0.2:
+                noise.add(i)
         for k, (i, j) in enumerate(pairs):
-            if (scores[f"repeat_{k}"] >= 0.95 and scores[f"update_{k}"] <= 0.05
-                    and i not in changed_items and j not in changed_items
-                    and i not in screen and j not in screen):
+            if (j >= history_size and scores[f"repeat_{k}"] >= 0.9
+                    and scores[f"update_{k}"] <= 0.1 and i not in protected and j not in protected
+                    and i not in screen and j not in screen and not (noise and i in noise)):
                 screen[j] = i
+                if noise is not None:
+                    noise.discard(j)
+        stats["politics_marked"] = sum(v is None for v in screen.values())
+        stats["repeat_marked"] = len(screen) - stats["politics_marked"]
+        stats["noise_marked"] = len(noise or ())
+        stats["updates_protected"] = len(protected - set(range(history_size)))
     return {**stats, "status": "ok", "repeats": repeats, "updates": updates,
             "positive": sum(high)}, high
