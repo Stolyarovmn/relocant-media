@@ -3036,6 +3036,56 @@ def test_stop_after_first_rank_requires_decision_on_failed_material(tmp_path):
     assert target(report, calls) is None
 
 
+def test_quota_budget_mid_item_resumes_only_verified_untouched_tail(tmp_path):
+    # №24097. Третья тема уже возвращена в ожидание. Допустимы только остальные семь.
+    report, _ = _reserve_stop()
+    error = {"raw_item_id": 1, "error_type": "GeminiWorkerError",
+             "error_phase": "http_error_429", "lifecycle_at_error": {
+                 "attempts": 1, "fallback_attempts": 0, "audit_attempts": 0,
+                 "state": "waiting", "reason": "processing_error"}}
+    report.update(processing_errors=[error], quota_fallback_ids=list(range(2, 11)),
+                  quota_deferred_count=9, quota_fallback_count=9, first_attempts={"started": 1},
+                  batch_preselection={"status": "ranked", "submitted_count": 19})
+    calls = [{"provider": "gemini", "task": "batch_preselect", "status": "completed"},
+             {"provider": "gemini", "task": "rank", "status": "failed",
+              "error_phase": "http_error_429"}]
+    rows = [
+        dict(status="ready", reason="package_independently_reviewed", lifecycle_state="ready",
+             lifecycle_reason="reviewed_ready"),
+        dict(status="human_review", reason="policy_requires_human_review",
+             lifecycle_state="blocked", lifecycle_reason="separate_publication_approval_required"),
+        dict(status="waiting", reason="cycle_budget_exhausted", lifecycle_state="waiting",
+             lifecycle_reason="primary_quota_cooldown", retry_released=True),
+    ]
+    for key, row in enumerate(rows, 1):
+        row.update(raw_item_id=key, call_count=8, call_offset=(key-1)*8)
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in (
+            "rank", "claims", "verify", "draft", "independent_facts", "independent_utility",
+            "repair_draft", "independent_facts"))
+    calls.append({"provider": "openai", "task": "independent_utility", "status": "failed"})
+    hosted = report["hosted_gpt_fallback"]
+    hosted.update(model_calls=24, materials=rows, not_started_count=7,
+                  omitted={str(i): "reserve_stopped" for i in range(4, 11)})
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(state, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "reserve_call_budget")
+    assert state["queue_series"]["target"] == [report["run_id"], *range(4, 11)]
+    target = runtime.queue_cadence.reserve_target
+    for change in ({"retry_released": False}, {"call_offset": 0}, {"raw_item_id": 1},
+                   {"lifecycle_reason": "processing_error"}, {"lifecycle_state": "blocked"}):
+        altered = {**hosted, "materials": [*rows[:2], {**rows[-1], **change}]}
+        assert target({**report, "hosted_gpt_fallback": altered}, calls) is None
+    for change in ({"task": "rank"}, {"error_phase": "http_error_429"}, {"status": "completed"}):
+        assert not target(report, [*calls[:-1], {**calls[-1], **change}])
+    for change in ({"queue_only": True}, {"quota_deferred_count": 8},
+                   {"lifecycle_fallback_ids": [1]}):
+        assert not target({**report, **change}, calls)
+    for change in ({"packet_sizes": [5, 4]}, {"omitted": {}}, {"stop_reason": "time_budget"}):
+        assert not target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    assert not target(report, calls[:-1])
+
+
 def test_quota_budget_resumes_only_open_tail_after_deadline(tmp_path, capsys):
     # №23000. Сравнение и 429 на оценке. Шесть ответов, два близких срока
     # в ходе работы и две темы, до которых не дошли из-за лимита.

@@ -96,6 +96,8 @@ def _request(
         return {
             "status": "unavailable",
             "error_type": type(error).__name__,
+            **({"http_status": error.response.status_code}
+               if isinstance(error, httpx.HTTPStatusError) else {}),
             "duration_ms": round((time.monotonic() - started) * 1000),
         }
 

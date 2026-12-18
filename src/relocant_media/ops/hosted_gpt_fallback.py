@@ -227,12 +227,18 @@ def run_hosted_fallback(
                         if (str(error) == "call_budget" and model_calls
                                 and state["state"] == "waiting"
                                 and state.get("next_action") == "retry_prepare"
-                                and state.get("reason") == "processing_error"
                                 and state.get("fallback_attempts") == 0
                                 and state.get("fallback_reply_lease") is None
                                 and state.get("attempt_kind") is None):
-                            materials[-1].update(retry_released=True, call_offset=offset,
-                                                 call_count=model_calls() - offset)
+                            # В №24097 лимит прервал работу над отложенной темой
+                            # до первой попытки Gemini. Фиксируем возврат только
+                            # после проверки прежнего ожидания и снятия захвата.
+                            quota = (state.get("reason") == "primary_quota_cooldown"
+                                     and state.get("attempts") == state.get("audit_attempts") == 0
+                                     and state.get("deferred_primary_at") is not None)
+                            if quota or state.get("reason") == "processing_error":
+                                materials[-1].update(retry_released=True, call_offset=offset,
+                                                     call_count=model_calls() - offset)
                     else:
                         materials.append({"raw_item_id": raw_id, "status": "failed",
                                           "reason": "claim_lost"})

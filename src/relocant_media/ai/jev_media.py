@@ -110,6 +110,19 @@ def evaluate(news: list[dict[str, str]], *, screen: dict[int, int | None] | None
         if type(response.get(key)) is int:
             stats[key] = response[key]
     if response["status"] != "ok" or response.get("model") != MEDIA_MODEL:
+        # Не сохраняем ответ провайдера и текст исключения даже при ошибке.
+        code = response.get("http_status")
+        kind = response.get("error_type")
+        if type(code) is int and 300 <= code < 600:
+            stats["http_status"] = code
+        elif response["status"] == "ok":
+            stats["model_mismatch"] = 1
+        elif kind in ("TypeError", "ValueError", "JSONDecodeError"):
+            stats["invalid_response"] = 1
+        elif kind in ("ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"):
+            stats["timeout"] = 1
+        elif kind:
+            stats["transport_error"] = 1
         return {**stats, "status": "unavailable"}, []
     scores = response["probabilities"]
     tests = {
