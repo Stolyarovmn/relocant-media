@@ -33,6 +33,9 @@ BUREAUCRATESE: dict[str, re.Pattern[str]] = {
     "в целях": re.compile(r"\bв\s+целях\b", re.IGNORECASE),
     "является": re.compile(r"\bявля(?:ется|ются)\b", re.IGNORECASE),
     "будет приостановлен": re.compile(r"\bбуд(?:ет|ут)\s+приостановлен\w*", re.IGNORECASE),
+    "будет прекращено движение": re.compile(
+        r"\bбуд(?:ет|ут)\s+прекращен[оы]\s+движение\b", re.IGNORECASE),
+    "центр притяжения": re.compile(r"\bцентр(?:ом|а|у|е)?\s+притяжения\b", re.IGNORECASE),
 }
 
 

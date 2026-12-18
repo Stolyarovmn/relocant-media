@@ -36,6 +36,10 @@ def test_headline_already_counts_towards_the_format() -> None:
     assert "новую цену" in writing_instruction("economy")
     assert "где стоят цистерны" in writing_instruction("utilities")
     assert "кто может подать заявку" in writing_instruction("city")
+    transport = writing_instruction("transport")
+    assert "О начавшихся работах пиши в настоящем времени" in transport
+    assert "Раздели проезд и земляные работы" in transport
+    assert "Не расширяй границы работ" in transport
 
 
 def test_sensitive_formats_stay_restrained() -> None:

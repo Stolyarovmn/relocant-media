@@ -56,6 +56,17 @@ def test_bureaucratese_from_matrix_is_counted_and_ordinary_words_are_not():
         "согласно информации": 1, "будет приостановлен": 1}
 
 
+@pytest.mark.parametrize("body", [
+    "До пятницы будут прекращены движение, а также другие работы.",
+    "На мосту будет прекращено движение.",
+])
+def test_road_notice_catches_literal_translation_and_mismatched_number(body):
+    assert lint(body, (1, 100)).bureaucratese == {"будет прекращено движение": 1}
+    assert lint("Проезд закрыт до пятницы.", (1, 100)).bureaucratese == {}
+    assert lint("Город станет центром притяжения.", (1, 100)).bureaucratese == {
+        "центр притяжения": 1}
+
+
 def _publish(session, run, *, category, body, when, **outcome):
     run = session.get(EditorialRun, run.raw_item_id)
     run.delivery_status = "sent"
