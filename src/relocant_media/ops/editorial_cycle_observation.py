@@ -524,6 +524,7 @@ def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> 
             "repeat_held", "politics_held", "history_items", "current_items", "history_held",
             "repeat_marked", "politics_marked", "noise_marked", "noise_candidates", "noise_held",
             "updates_protected", "failed_controls", "reviewed_marked", "useful_marked",
+            "http_status", "model_mismatch", "invalid_response", "timeout", "transport_error",
         )),
     ):
         if isinstance(data, dict):

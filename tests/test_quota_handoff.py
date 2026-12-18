@@ -1706,6 +1706,34 @@ def _seed_unstarted_quota(database, count=1):
         return run.id
 
 
+@pytest.mark.parametrize("reason", ["time_budget", "call_budget"])
+def test_local_limit_restores_quota_wait_and_verifies_release(database, reason):
+    from relocant_media.ai.openai_responses import OpenAICycleBudgetExceeded
+
+    cycle = _seed_unstarted_quota(database, count=2)
+    used = [17]
+
+    def prepare(key):
+        used[0] = 24
+        raise OpenAICycleBudgetExceeded(reason)
+
+    result = run_hosted_fallback(database, cycle, prepare=prepare, clock=lambda: NOW,
+                                 check_access=lambda: None, can_start=lambda: True,
+                                 model_calls=lambda: used[0])
+    row, = result["materials"]
+    assert row["lifecycle_reason"] == "primary_quota_cooldown"
+    assert result["not_started_count"] == 1
+    assert bool(row.get("retry_released")) == (reason == "call_budget")
+    if reason == "call_budget":
+        assert row["call_count"] == 7 and row["call_offset"] == 17
+    with Session(database) as session:
+        for key in (2, 3):
+            state = lifecycle_state(session, key, now=NOW)
+            assert state["attempts"] == state["fallback_attempts"] == 0
+            assert state.get("fallback_reply_lease") is None
+            assert state["next_action"] == "retry_prepare"
+
+
 def test_fresh_request_for_unstarted_quota_after_four_hours(database, tmp_path, monkeypatch):
     # №22984. Пауза до конца срока, первое предложение осталось без вызова.
     from relocant_media.services.gpt_fallback import (

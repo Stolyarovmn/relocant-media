@@ -896,6 +896,11 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
     ranked = ranked_quota_target(report)
     if ranked and isinstance(hosted, dict) and _ranked_quota_verified(report, calls, hosted):
         return ranked
+    released = _released_retry(hosted, calls, quota=True) if isinstance(hosted, dict) else None
+    if released is not None:
+        # Лимит исчерпан до отправки последнего вызова. Возвращённая тема
+        # остаётся на паузе, сверяем все фактические вызовы и остаток отдельно.
+        calls = calls[:-1]
     if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
             or report.get("scope_limited") or report.get("submissions_only")
             or report.get("processed_raw_item_ids") != []
@@ -917,17 +922,22 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
     if not group or len(group) > MAX_PRIMARY_ITEMS or not tasks.keys() <= group:
         return None
     finished = hosted["status"] == "processed"
-    # №24048 и №24058. Решение по одной теме может требовать участия
-    # редактора. Возобновляем только нетронутый остаток после 429 на сравнении.
+    # №24048, №24058 и №24097. Возобновляем только нетронутый остаток.
     budget_tail = (
         not finished and hosted.get("stop_reason") == "call_budget"
-        and len(calls) == hosted["model_calls"] + 1
+        and (len(calls) == hosted["model_calls"] + 1 or released is not None)
         and not report.get("lifecycle_fallback_ids") and not report.get("deferred_audit_ids")
         and not report.get("flight_review_ids")
         and hosted.get("packet_sizes") == [min(5, len(group)-i) for i in range(0, len(group), 5)]
         and all(type(n) is int for n in hosted["packet_sizes"])
         and hosted.get("omitted") == {str(i): "reserve_stopped" for i in group - tasks.keys()}
     )
+    if released is not None:
+        if (not budget_tail or released not in offered
+                or report.get("quota_deferred_count") != len(offered)
+                or tasks[released][0] != "rank"):
+            return None
+        rows = rows[:-1]
     for row in rows:
         ready = row.get("status") == "ready" and row.get("lifecycle_state") == "ready"
         # Решение о ручной проверке сохраняется. К этой теме больше не обращаемся.
@@ -1099,7 +1109,7 @@ def _only_retry_left(report: dict[str, Any], hosted: dict[str, Any],
             and all(_assigned_decision(row, tasks) for row in materials))
 
 
-def _released_retry(hosted: dict[str, Any], calls: list[Any]) -> int | None:
+def _released_retry(hosted: dict[str, Any], calls: list[Any], *, quota: bool = False) -> int | None:
     """Последний шаг не покинул процесс. Захват снят и первичный повтор восстановлен."""
     rows = hosted.get("materials")
     if (hosted.get("status") != "budget_or_provider_unavailable"
@@ -1112,7 +1122,8 @@ def _released_retry(hosted: dict[str, Any], calls: list[Any]) -> int | None:
     if (type(key) is not int or key <= 0 or row.get("retry_released") is not True
             or row.get("status") != "waiting" or row.get("reason") != "cycle_budget_exhausted"
             or row.get("lifecycle_state") != "waiting"
-            or row.get("lifecycle_reason") != "processing_error"
+            or row.get("lifecycle_reason") != ("primary_quota_cooldown" if quota
+                                              else "processing_error")
             or last.get("provider") != "openai" or last.get("status") != "failed"
             or last.get("error_phase") or last.get("task") not in (
                 "independent_facts", "independent_utility", "draft", "repair_draft")):

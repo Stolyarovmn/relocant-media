@@ -151,3 +151,36 @@ def test_bad_api_response_fails_open_without_leaking_payload(monkeypatch, body):
     assert result["decision_effect"] == "none"
     assert "fake-key" not in json.dumps(result)
     assert "sensitive upstream body" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("failure,marker,value", [
+    ("model", "model_mismatch", 1), ("bad_json", "invalid_response", 1),
+    ("timeout", "timeout", 1), ("http", "http_status", 429),
+    ("network", "transport_error", 1),
+])
+def test_media_failure_exposes_only_fixed_counters(monkeypatch, failure, marker, value):
+    from relocant_media.ai.jev_media import evaluate
+    from relocant_media.ops.editorial_cycle_observation import _triage_counts
+
+    monkeypatch.setenv("JEV_ENABLED", "true")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fake-key")
+
+    def handle(request):
+        if failure == "network":
+            raise httpx.ConnectError("private message")
+        if failure == "timeout":
+            raise httpx.ReadTimeout("private message")
+        if failure == "bad_json":
+            return httpx.Response(200, text="private message")
+        if failure == "model":
+            answers = {key: {"type": "noul", "noul": 0.1}
+                       for key in json.loads(request.content)["questions"]}
+            return httpx.Response(200, json={"answers": answers, "model": "private message"})
+        return httpx.Response(429, text="private message")
+
+    _mock_http(monkeypatch, handle)
+    stats, flags = evaluate([{"title": "private title", "lead": "private message"}])
+    assert not flags and stats["status"] == "unavailable"
+    public = _triage_counts({"jev_media": {"stats": stats}}, [])["jev_media"]
+    assert public[marker] == value
+    assert "private" not in json.dumps(stats) and "fake-key" not in json.dumps(stats)
