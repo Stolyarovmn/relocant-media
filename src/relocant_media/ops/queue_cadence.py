@@ -621,8 +621,11 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
     # Для единственного пропуска сверяем состояние в момент ошибки, обе
     # первичные попытки и попытку резерва. Остальные решения проверяем ниже.
     closed_id = None
-    if (settled_only and len(stopped) == 1 and not pending and not audits and not formats
-            and set(claimed) < set(failed) and ranking_result(report) == "ranked"):
+    # №24219. Отдельная перепроверка из уже обработанной части того же
+    # списка допустима только с подтверждённым решением в данном пакете.
+    if (settled_only and len(stopped) == 1 and stopped <= set(failed)
+            and set(pending) <= set(done) and not audits and not formats
+            and set(claimed) < offered and ranking_result(report) == "ranked"):
         key, = stopped
         before = next(e for e in errors if e["raw_item_id"] == key).get("lifecycle_at_error")
         if (isinstance(before, dict) and before.get("state") == "blocked"
@@ -669,7 +672,7 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
         full = report["batch_preselection"]["full_review_ids"]
         tasks = _reserve_tasks(hosted, calls)
         return ((not stopped or closed_id is not None) and set(done + failed) == set(full)
-                and set(pending).difference(failed) == set(audits)
+                and (closed_id is not None or set(pending).difference(failed) == set(audits))
                 and len(deferred) >= LARGE_QUEUE
                 and (ranking_result(report) == "ranked"
                      or (not formats and ranking_result(report) == "http_error_5xx"))
