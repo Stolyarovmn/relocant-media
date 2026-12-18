@@ -116,6 +116,13 @@ def test_controls_and_contextual_repeats(monkeypatch):
     yes.add("repeat_test2")
     info, flags = jev_media.evaluate([{}] * 3)
     assert info["status"] == "control_failed" and not flags
+    assert info["controls_passed"] == 17 and info["failed_controls"] == 256
+    yes.remove("repeat_test2")
+    yes.update({"repeat_0", "update_0"})
+    screening = {}
+    info, _ = jev_media.evaluate([{}] * 3, screen=screening)
+    assert info["controls_passed"] == 18
+    assert info["updates_protected"] >= 2 and not screening
 
 
 def history(good=True):

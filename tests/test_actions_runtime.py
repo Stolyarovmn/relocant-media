@@ -3510,6 +3510,69 @@ def test_repair_is_independent_of_fresh_media_probe(tmp_path, comparison_error):
     assert not probe(report, calls, settled_only=True)
 
 
+@pytest.mark.parametrize("with_retry", [False, True])
+def test_closed_before_reserve_allows_one_fresh_probe_only_with_receipts(tmp_path, with_retry):
+    # №24191 и №24219. Один пропуск до захвата, иногда с проверенным повтором.
+    report, _ = _interrupted_reserve()
+    for field in ("extension_stop", "error_media_tail_ids", "deferred_audit_ids",
+                  "lifecycle_fallback_ids"):
+        del report[field]
+    batch = report["batch_preselection"]
+    batch["status"] = "ranked"
+    for field in ("error_type", "error_phase", "error_stage"):
+        del batch[field]
+    errors = report["processing_errors"][:5 if with_retry else 3]
+    before = dict(state="blocked", reason="attempt_budget_exhausted", attempts=2,
+                  fallback_attempts=1, audit_attempts=0)
+    errors[0]["lifecycle_at_error"] = before
+    failed = [e["raw_item_id"] for e in errors]
+    pending = [1] if with_retry else []
+    report.update(processing_errors=errors, first_attempts={"started": 8},
+                  lifecycle_fallback_ids=pending,
+                  processed_raw_item_ids=[i for i in range(1, 11) if i not in failed])
+    calls = [dict(provider="gemini", task="batch_preselect", status="completed")]
+    for i in range(1, 11):
+        call = dict(provider="gemini", task="rank", status="completed")
+        if i in failed:
+            call.update(status="failed", error_phase="http_error_5xx")
+        calls.append(call)
+    rows = []
+    for key in failed[1:] + pending:
+        tasks = ["rank", "claims", "verify", "draft"] + (["draft"] if key == 7 else [])
+        if with_retry and key != 7:
+            tasks = ["rank"]
+        rows.append(dict(raw_item_id=key, status="human_review", lifecycle_state="waiting",
+                         reason="policy_requires_human_review", settled_for_queue=True,
+                         lifecycle_reason="waiting_for_owner_review_preparation",
+                         call_offset=len(calls)-11, call_count=len(tasks)))
+        if len(tasks) == 1:
+            rows[-1].update(status="skipped", lifecycle_state="blocked", reason="ranking_rejected",
+                            lifecycle_reason="fallback_editorial_rejection")
+        calls.extend(dict(provider="openai", task=t, status="completed") for t in tasks)
+    hosted = dict(status="processed", materials=rows, packet_sizes=[len(rows)],
+                  model_calls=len(calls)-11,
+                  omitted={"5": "not_pending"})
+    report["hosted_gpt_fallback"] = hosted
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(state, tmp_path, queue_only=False, calls=calls, quota=None) == (
+        True, "primary_probe_after_decisions")
+    assert state["queue_series"]["kind"] == "primary_probe"
+    for obj, key, wrong in (
+        (before, "state", "waiting"), (before, "reason", "other"), (before, "attempts", 1),
+        (before, "fallback_attempts", 0), (before, "fallback_attempts", True),
+        (hosted, "omitted", {}), (hosted, "omitted", {"5": "deadline"}),
+        (hosted, "omitted", {"6": "not_pending"}), (hosted, "packet_sizes", [3]),
+        (rows[-1], "settled_for_queue", False), (rows[0], "call_count", 2),
+        (report, "lifecycle_fallback_ids", [12]),
+        (calls[-1], "status", "failed"), (report, "remaining_eligible_count", 19),
+    ):
+        original = obj[key]
+        obj[key] = wrong
+        assert not runtime.queue_cadence.primary_probe_after_stop(report, calls, settled_only=True)
+        obj[key] = original
+
+
 @pytest.mark.parametrize("with_format", [True, False])
 def test_only_new_topics_after_committed_reserve_decisions(tmp_path, with_format):
     # Варианты №23929 и №23965. В одном случае формат сломан только у одной темы.

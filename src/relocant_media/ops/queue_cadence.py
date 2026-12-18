@@ -617,6 +617,22 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
         return False
     offered = set(failed + pending)
     stopped = offered.difference(claimed)
+    # №24191. Закрытая до резерва тема не требует решения GPT.
+    # Для единственного пропуска сверяем состояние в момент ошибки, обе
+    # первичные попытки и попытку резерва. Остальные решения проверяем ниже.
+    closed_id = None
+    # №24219. Отдельная перепроверка из уже обработанной части того же
+    # списка допустима только с подтверждённым решением в данном пакете.
+    if (settled_only and len(stopped) == 1 and stopped <= set(failed)
+            and set(pending) <= set(done) and not audits and not formats
+            and set(claimed) < offered and ranking_result(report) == "ranked"):
+        key, = stopped
+        before = next(e for e in errors if e["raw_item_id"] == key).get("lifecycle_at_error")
+        if (isinstance(before, dict) and before.get("state") == "blocked"
+                and before.get("reason") == "attempt_budget_exhausted"
+                and all(type(before.get(k)) is int and before[k] == n for k, n in (
+                    ("attempts", 2), ("fallback_attempts", 1), ("audit_attempts", 0)))):
+            closed_id = key
     # №24114. До формирования пакета у одной темы закончился срок резерва.
     # Она уже проходила первичную обработку и не должна попасть в пробу.
     if (not settled_only and len(stopped) == 1 and not pending and not audits
@@ -640,6 +656,7 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
                     and {"rank", "independent_facts", "independent_utility"}
                     <= set(tasks[r["raw_item_id"]])) for r in rows)):
             return True
+    packet_total = len(claimed) if closed_id is not None else len(offered)
     if (not set(done + failed) <= set(report["batch_preselection"]["full_review_ids"])
             or not set(audits) <= set(done).intersection(pending)
             or not offered.isdisjoint(deferred) or not set(claimed) <= offered
@@ -647,20 +664,20 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
             or not isinstance(hosted.get("packet_sizes"), list)
             or not all(type(size) is int for size in hosted["packet_sizes"])
             or hosted.get("packet_sizes") != [
-                min(5, len(offered) - i) for i in range(0, len(offered), 5)]):
+                min(5, packet_total - i) for i in range(0, packet_total, 5)]):
         return False
     if settled_only:
         # №23929 и №23965. Отдельное решение о расписании не меняет итог
         # редакционной проверки и не даёт права повторно брать эти карточки.
         full = report["batch_preselection"]["full_review_ids"]
         tasks = _reserve_tasks(hosted, calls)
-        return (not stopped and set(done + failed) == set(full)
-                and set(pending).difference(failed) == set(audits)
+        return ((not stopped or closed_id is not None) and set(done + failed) == set(full)
+                and (closed_id is not None or set(pending).difference(failed) == set(audits))
                 and len(deferred) >= LARGE_QUEUE
                 and (ranking_result(report) == "ranked"
                      or (not formats and ranking_result(report) == "http_error_5xx"))
                 and (available_events(report) or 0) >= 2 * LARGE_QUEUE
-                and _complete_reserve(hosted, tasks)
+                and _complete_reserve(hosted, tasks, closed=closed_id)
                 and all(row.get("settled_for_queue") is True
                         and row.get("status") in ("skipped", "blocked", "human_review")
                         and (row.get("lifecycle_state") == "blocked"
@@ -1067,11 +1084,14 @@ def verified_fresh_reserve(series: dict[str, Any], report: dict[str, Any],
 
 
 def _complete_reserve(hosted: dict[str, Any], tasks: dict[int, list[str]], *,
-                      omitted_deadline: int | None = None) -> bool:
-    omitted = hosted.get("omitted")
+                      omitted_deadline: int | None = None, closed: int | None = None) -> bool:
+    expected = {}
+    if omitted_deadline is not None:
+        expected[str(omitted_deadline)] = "deadline"
+    if closed is not None:
+        expected[str(closed)] = "not_pending"
     return (bool(tasks) and hosted.get("status") == "processed" and not hosted.get("stop_reason")
-            and (not omitted if omitted_deadline is None
-                 else omitted == {str(omitted_deadline): "deadline"})
+            and (hosted.get("omitted") or {}) == expected
             and not hosted.get("not_started_count")
             and hosted.get("packet_sizes") == [
                 min(5, len(tasks) - i) for i in range(0, len(tasks), 5)])

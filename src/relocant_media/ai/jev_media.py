@@ -23,13 +23,14 @@ def _excerpt(text: str, limit: int) -> str:
 
 def compare(questions: dict[str, dict[str, str]], name: str, pair: str) -> None:
     questions["repeat_" + name] = _noul(
-        f"Are {pair} retellings of one specific incident with the same practical facts, "
-        "even in different words or scripts? Exclude changes of time, status, place, "
-        "amount, cancellation, correction or denial. A shared subject is insufficient."
+        f"Do {pair} describe one event with identical practical facts? "
+        "False for any extension, different start or end time, place, amount, status, "
+        "cancellation, correction or denial. Ignore differences in wording or script."
     )
     questions["update_" + name] = _noul(
-        f"Do {pair} refer to the same incident but differ in a material fact, such as "
-        "a corrected time, cancellation, reopening or new instruction? Exclude separate events."
+        f"Do {pair} change a practical fact about the same event, such as extending "
+        "a restriction, changing its end time, cancellation or reopening? "
+        "False for separate events or rewording alone."
     )
 
 

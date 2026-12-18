@@ -69,6 +69,11 @@ async def test_media_whitelist_clipping_pair_coverage_and_safe_logs(monkeypatch)
         assert "https" not in json.dumps(state) and "a@b.rs" not in json.dumps(state)
         assert "news[0] and news[11]" in questions["repeat_10"]["instructions"]
         assert "news[22] and news[23]" in questions["update_275"]["instructions"]
+        # Условия проверки продления одинаковы для контроля и реальных пар.
+        for field in ("repeat", "update"):
+            control = questions[field + "_test2"]["instructions"]
+            actual = questions[field + "_1"]["instructions"]
+            assert control.replace("controls[", "news[") == actual and "end time" in actual
         yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
                "noise_statement", "politics_statement", "city_concert"}
         return {"status": "ok", "model": model_id, "input_tokens": 8, "output_tokens": 4,
