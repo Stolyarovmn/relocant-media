@@ -46,6 +46,18 @@ def add_post(session, message_id, title, body, hours, *, category="transport"):
     return post
 
 
+def test_evening_groups_by_confirmed_marker_and_preserves_each_post(session):
+    add_post(session, 157, "🚧 Улица А", "Закрыта до конца месяца.", 1)
+    add_post(session, 156, "Рейс 22", "Задержан.", 2)
+    add_post(session, 155, "🚧 Улица Б", "Работы до мая.", 3)
+    add_post(session, 154, "💧 Улица В", "Водоснабжение.", 4, category="utilities")
+    html = render(Slot("evening", NOW, NOW + timedelta(minutes=45)),
+                  evening_entries(session, NOW)).html
+    assert html.count("🚧 Перекрытия") == 1
+    assert html.index("Улица А") < html.index("Улица Б") < html.index("Рейс 22")
+    assert all(f"eduvbelgrad/{n}" in html for n in range(154, 158))
+
+
 def test_real_three_public_headlines_become_one_latest_digest_entry(session):
     for args in POSTS:
         add_post(session, *args)
