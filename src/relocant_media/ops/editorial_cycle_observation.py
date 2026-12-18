@@ -174,10 +174,12 @@ def _media_first_attempts(db: sqlite3.Connection, bounds: tuple[str, str]) -> di
             quota += int(reason == "primary_quota_cooldown")
             near += int(left is not None and left <= 90 / 1440)
             continue
-        if seen is None or updated is None or seen >= updated:
+        if seen is None or updated is None or (seen >= updated and reason not in (
+                "media_story_grouped", "jev_politics", "jev_noise", "jev_repeat")):
             continue
         key = reason if reason in (
             "source_or_evidence_changed", "event_duplicate_confirmed",
+            "media_story_grouped", "jev_politics", "jev_noise", "jev_repeat",
             "related_delivery_reconciliation_required", "separate_publication_approval_required",
             "material_deadline_exceeded", "publication_outside_news_window", "event_expired",
             "disruption_already_resolved", "publication_older_than_seven_days",
@@ -523,6 +525,7 @@ def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> 
             "reviewed_held", "useful_held", "repeat_candidates", "politics_candidates",
             "repeat_held", "politics_held", "history_items", "current_items", "history_held",
             "repeat_marked", "politics_marked", "noise_marked", "noise_candidates", "noise_held",
+            "repeat_closed", "politics_closed", "noise_closed", "not_confirmed",
             "updates_protected", "failed_controls", "reviewed_marked", "useful_marked",
             "http_status", "model_mismatch", "invalid_response", "timeout", "transport_error",
         )),

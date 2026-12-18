@@ -1,0 +1,252 @@
+"""Проверки очереди на границе независимых проходов."""
+
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from test_jev_queue import NOW, article, source
+
+from relocant_media.domain.media_copies import article_text, same_media_copy
+from relocant_media.domain.media_triage import MediaItem
+from relocant_media.ops import jev_queue
+from relocant_media.ops.jev_queue import MediaPanel
+from relocant_media.ops.primary_cycle import run_cycle
+from relocant_media.services import material_lifecycle as life
+from relocant_media.services.editorial import _candidate, _event_items
+from relocant_media.storage.models import EditorialRun, RawItem, Source
+from relocant_media.storage.sqlite_schema import initialize_sqlite
+
+TITLE = "Predstavljena nova knjiga o istoriji gradskog muzeja"
+LEAD = "Pisci su razgovarali sa brojnim posetiocima na promociji knjige u gradskoj biblioteci."
+
+
+@pytest.fixture
+def db(tmp_path):
+    path = tmp_path / "queue.sqlite"
+    initialize_sqlite(path)
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    with Session(engine) as session:
+        other = source()
+        other.id, other.url = "media_danas", "https://danas.rs/"
+        session.add_all([source(), other])
+        session.commit()
+        yield session
+    engine.dispose()
+
+
+def news(i, title=TITLE, body=LEAD):
+    raw = article(i)
+    raw.title, raw.body = title, body
+    if i % 2:
+        raw.source_id, raw.url = "media_danas", f"https://danas.rs/topic/{i}"
+    return raw
+
+
+def sweep(db, now=NOW):
+    db.commit()
+    result = life.sweep_materials(db, city="belgrade", now=now)
+    db.commit()
+    return result
+
+
+def test_one_queue_slot_and_two_sources_across_retries(db):
+    db.add_all([news(1), news(2), news(3, body=LEAD + " Promocija je otkazana.")])
+    initial = sweep(db)
+    assert set(initial.first_attempt_deadlines) == {1, 3}
+    assert 2 in initial.excluded_ids and 2 not in initial.due_ids
+    assert life._read_record(db, 2).details["media_leader_raw_id"] == 1
+    assert not life.before_attempt(db, 2, now=NOW)
+    assert life.before_attempt(db, 1, now=NOW)
+    life.after_error(db, 1, "GatewayError", now=NOW)
+    followup = sweep(db, NOW + timedelta(minutes=5))
+    assert 2 in followup.excluded_ids and 2 not in followup.first_attempt_deadlines
+    sources = _event_items(db, anchor=db.get(RawItem, 1),
+                           anchor_source=db.get(Source, "media_danas"))
+    assert [raw.id for raw, _ in sources] == [1, 2]
+
+
+def test_later_copy_is_released_if_leader_never_started(db):
+    db.add_all([news(1), news(2)])
+    sweep(db)
+    leader = life._read_record(db, 1)
+    life._set(leader, now=NOW, state="blocked", action=None, reason="source_or_evidence_changed")
+    assert set(sweep(db).first_attempt_deadlines) == {2}
+    assert life.before_attempt(db, 2, now=NOW)
+
+
+@pytest.mark.parametrize("original,other", [
+    ("Od 12. maja", "Od 13. maja"), ("Cena 100 dinara", "Cena 150 dinara"),
+    ("", "Događaj je odložen."), ("Do kraja meseca", "Od kraja meseca"),
+    ("Usvojeno", "Nije usvojeno"),
+    ("Od petka", "Od ponedeljka"), ("Popust 5%", "Popust 5€"),
+    ("U Užicu", "U Nišu"), ("Temperatura -5", "Temperatura +5"),
+])
+def test_change_is_not_a_copy_even_on_jev_signal(original, other):
+    left = _candidate(news(1, body=LEAD + original))
+    right = _candidate(news(2, body=LEAD + other))
+    assert not same_media_copy(left, right, jev=True)
+
+
+def test_different_alphabets_and_site_furniture(db):
+    a = news(1, "Нова књига о Београду - Grad - Dnevni list Danas",
+             "Foto: M. M. 3 komentara Писци су се састали у Београду. "
+             "Pratite nas na našoj Facebook i Instagram stranici. 3 komentara")
+    b = news(2, "Nova knjiga o Beogradu",
+             "Foto: Arhiva autor: Beta Kultura 14. dec. 2026. 15:02 0 Podeli vest: "
+             "Postavi Nova.rs za omiljeni Google izvor Više Pisci su se sastali u Beogradu.")
+    db.add_all([a, b])
+    assert len(sweep(db).first_attempt_deadlines) == 1
+    assert article_text(b.source_id, b.body) == "Pisci su se sastali u Beogradu."
+    assert "15:02" in b.body and "komentara" in a.body
+
+
+def test_same_title_different_body_and_restricted_sweep(db):
+    db.add_all([news(1), news(2), news(4, body="Odluka suda je promenjena u ponedeljak.")])
+    db.commit()
+    scoped = life.sweep_materials(db, city="belgrade", raw_ids={1, 2}, now=NOW)
+    assert set(scoped.first_attempt_deadlines) == {1, 2}
+    assert set(sweep(db).first_attempt_deadlines) == {1, 4}
+
+
+def test_real_selection_filters_once_even_outside_window(db, monkeypatch, tmp_path):
+    monkeypatch.setenv("JEV_MEDIA_MODE", "assist")
+    monkeypatch.setenv("JEV_ENABLED", "true")
+    monkeypatch.setenv("RELOCANT_RUNTIME_PLATFORM", "github-actions")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    db.add_all(article(i) for i in range(1, 51))
+    db.add_all([news(51), news(52)])
+    initial = sweep(db)
+    assert len(initial.first_attempt_deadlines) == 51
+    ids, compared = [], []
+
+    def evaluate(rows, **kwargs):
+        ids.extend(int(row["title"].split()[1]) for row in rows
+                   if row["title"].startswith("Naslov "))
+        for i, row in enumerate(rows):
+            if row["title"].startswith("Naslov "):
+                kwargs["noise"].add(i)
+        return {"status": "ok", "controls_passed": 18}, [False] * len(rows)
+
+    def choose(pool, size):
+        compared.extend(row["raw_item_id"] for row in pool)
+        return pool[:size], {"status": "ranked", "selected_ids": compared[:size],
+                             "deferred_ids": compared[size:]}
+
+    monkeypatch.setattr(jev_queue, "evaluate", evaluate)
+    report = run_cycle(
+        db.get_bind(), city="belgrade", output=tmp_path / "cycle", now=NOW,
+        ingest=lambda: {"queue_only": False, "failures": 0, "raw_items_written": 0},
+        process=lambda key: {"status": "skipped"}, preselect=choose, limit=8,
+        close_window=True, newest_first=True, freshness_timezone="Europe/Belgrade",
+        first_attempt_deadlines=lambda: initial.first_attempt_deadlines,
+        lifecycle_due=lambda: ([], set(initial.excluded_ids)),
+    )
+    db.expire_all()
+    after = sweep(db, NOW + timedelta(minutes=3))
+    closed = {i for i in ids if life._read_record(db, i).details["reason"] == "jev_noise"}
+    assert len(closed) == report["jev_media"]["stats"]["noise_closed"] > 0
+    assert len(closed) + len(compared) > 30
+    assert not set(compared).intersection(closed | {52})
+    assert not set(report["processed_raw_item_ids"]).intersection(closed | {52})
+    assert closed | {52} <= after.excluded_ids
+    assert len(after.first_attempt_deadlines) == 51 - len(closed)
+
+
+def evaluated(db, raw):
+    panel = MediaPanel(assist=True, cached_only=True)
+    row = MediaItem(raw.id, raw.title, raw.body, NOW + timedelta(hours=5), False, True)
+    panel.include(row, raw, db.get(Source, raw.source_id))
+    digest = panel.items[raw.id][0]
+    panel.confirmed[digest] = panel.fingerprints[raw.id]
+    panel.flags[digest] = False
+    panel.noise.add(digest)
+    return panel
+
+
+def test_jev_removed_for_all_passes_and_record_preserved(db):
+    raw = news(2)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = evaluated(db, raw)
+    assert panel.apply(db, now=NOW, protected=set()) == {2}
+    assert panel.stats["noise_closed"] == 1
+    for minutes in (1, 5, 65):
+        later = NOW + timedelta(minutes=minutes)
+        current = sweep(db, later)
+        assert 2 in current.excluded_ids and 2 not in current.first_attempt_deadlines
+        assert not life.before_attempt(db, 2, now=later, channel="fallback")
+        assert not life.before_attempt(db, 2, now=later)
+        data = life._read_record(db, 2).details
+        assert data["reason"] == "jev_noise" and data["attempts"] == 0
+
+
+def test_real_impact_beyond_excerpt_overrides_model(db):
+    raw = news(2, body=LEAD * 10 + " Važna izmena saobraćaja.")
+    db.add(raw)
+    sweep(db)
+    panel = evaluated(db, raw)
+    panel.deferrable.add(2)
+    assert panel.decisions(set())
+    assert not panel.apply(db, now=NOW, protected=set())
+    assert 2 in sweep(db).first_attempt_deadlines
+
+
+@pytest.mark.parametrize("kind", ["active", "sent", "skipped", "update"])
+def test_jev_repeat_needs_working_leader_or_confirmed_history(db, kind):
+    a = news(1)
+    b = news(2, body=LEAD + (" Promocija je odložena." if kind == "update"
+                             else " Stigli su gosti."))
+    db.add_all([a, b])
+    assert len(sweep(db).first_attempt_deadlines) == 2
+    panel = evaluated(db, b)
+    digest = panel.items[2][0]
+    panel.noise.clear()
+    if kind == "active":
+        panel.include(MediaItem(1, a.title, a.body, NOW + timedelta(hours=4), False, True),
+                      a, db.get(Source, a.source_id))
+        peer = panel.items[1][0]
+        panel.confirmed[peer] = panel.fingerprints[1]
+    else:
+        db.add(EditorialRun(raw_item_id=1, outcome={"status": "skipped",
+                                                    "reason": "ranking_rejected"},
+                            delivery_status="sent" if kind != "skipped" else None, evidence={}))
+        db.commit()
+        panel.restore([], session=db, now=NOW)
+        peer = next(iter(panel.past))
+    panel.screening[digest] = peer
+    closed = panel.apply(db, now=NOW, protected=set())
+    if kind in {"skipped", "update"}:
+        assert not closed
+    else:
+        assert closed == {2}
+        data = life._read_record(db, 2).details
+        assert data["reason"] == ("media_story_grouped" if kind == "active" else "jev_repeat")
+        assert data["media_leader_raw_id"] == 1
+        assert panel.stats["repeat_closed"] == 1
+
+
+@pytest.mark.parametrize("case", ["changed", "protected", "old_cache", "observe", "failed",
+                                  "review", "quality", "started"])
+def test_jev_cannot_close_on_stale_or_unsafe_decision(db, case):
+    raw = news(2)
+    db.add(raw)
+    sweep(db)
+    panel = evaluated(db, raw)
+    if case == "changed":
+        raw.body += " Dodatak."
+        db.commit()
+    if case == "old_cache":
+        panel.confirmed.clear()
+    if case == "observe":
+        panel.assist = False
+    if case == "failed":
+        panel.stats["status"] = "unavailable"
+    if case == "review":
+        panel.flags[panel.items[2][0]] = True
+    if case == "quality":
+        panel.stats["useful_marked"] = 1
+    if case == "started":
+        assert life.before_attempt(db, 2, now=NOW)
+    assert not panel.apply(db, now=NOW, protected={2} if case == "protected" else set())
+    assert life._read_record(db, 2).status != "blocked"

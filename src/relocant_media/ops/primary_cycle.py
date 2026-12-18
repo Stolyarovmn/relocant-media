@@ -697,7 +697,18 @@ def run_cycle(
                     # Один вызов за основной проход вне читающей транзакции.
                     # Защищённые места уже отделены и не участвуют в отсеве.
                     panel.score(pool)
-                    pool = panel.screen(pool)
+                    with Session(engine) as session:
+                        closed = panel.apply(
+                            session, now=now + timedelta(seconds=monotonic() - cycle_started),
+                            protected=priority_ids | {row["raw_item_id"] for row in protected},
+                        )
+                        session.commit()
+                    if closed:
+                        pool = [row for row in pool if row["raw_item_id"] not in closed]
+                        deferred.update(closed)
+                        if deadlines:
+                            for key in closed:
+                                deadlines.pop(key, None)
                     heartbeat["jev_media"] = panel.record
                 if extend_media and prioritize_expiring and deadlines and limit == MIXED_PASS:
                     older_media = _older_media(pool, deadlines, aware_datetime(window["until"]))

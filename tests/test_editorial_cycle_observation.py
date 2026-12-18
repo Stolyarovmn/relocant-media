@@ -79,6 +79,8 @@ def test_media_first_attempts_keep_only_known_reasons_and_recent_windows():
             {"status": "waiting", "reason": "primary_quota_cooldown"},
             {"status": "waiting", "deadline_at": "2026-12-15T11:31:00Z"},
             {"source": "b"}, {"updated_at": "2026-12-15T11:45:00Z"}, {"audit_attempts": 1},
+            {"first_seen_at": end, "reason": "media_story_grouped"},
+            {"reason": "jev_repeat"}, {"reason": "jev_politics"}, {"reason": "jev_noise"},
         ), 1):
             db.execute("INSERT INTO raw_item VALUES (?, ?)", (ident, change.pop("source", "a")))
             status = change.pop("status", "blocked")
@@ -93,9 +95,12 @@ def test_media_first_attempts_keep_only_known_reasons_and_recent_windows():
     assert report == {
         "waiting": 2, "quota_waiting": 1, "within_90m": 1,
         "closed_today": {"event_duplicate_confirmed": 1, "source_or_evidence_changed": 1,
-                         "other": 1},
+                         "media_story_grouped": 1, "jev_politics": 1, "jev_noise": 1,
+                         "jev_repeat": 1, "other": 1},
         "closed_by_window": [
-            {"since_run_id": 101, "counts": {"source_or_evidence_changed": 1, "other": 1}},
+            {"since_run_id": 101, "counts": {
+                "source_or_evidence_changed": 1, "other": 1, "media_story_grouped": 1,
+                "jev_politics": 1, "jev_noise": 1, "jev_repeat": 1}},
             {"since_run_id": 100, "counts": {"event_duplicate_confirmed": 1}},
         ],
     }
