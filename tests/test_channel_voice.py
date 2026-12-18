@@ -8,9 +8,19 @@ from relocant_media.ai.prompts import DRAFT_SYSTEM
 
 
 def test_voice_reaches_draft_and_review_prompts() -> None:
-    assert CHANNEL_STYLE_VERSION == "ru-local-news-v4"
+    assert CHANNEL_STYLE_VERSION == "ru-local-news-v5"
     assert "редактор, который сам живёт в этом городе" in CHANNEL_DRAFT_STYLE
     assert CHANNEL_DRAFT_STYLE in DRAFT_SYSTEM
+
+
+def test_voice_starts_with_a_detail_and_preserves_real_conditions() -> None:
+    assert "Если вы ездите" not in CHANNEL_DRAFT_STYLE
+    assert "Не начинай с «Если вы»" in CHANNEL_DRAFT_STYLE
+    assert "Обоснование отбора оставь редакции" in CHANNEL_DRAFT_STYLE
+    assert "Условия участия, льгот и ограничений передавай точно" in CHANNEL_DRAFT_STYLE
+    assert "решающий момент" in writing_instruction("sport")
+    assert "детали программы" in writing_instruction("culture")
+    assert "что можно увидеть или услышать" in writing_instruction("events")
 
 
 def test_voice_keeps_evaluation_grounded_and_bounded() -> None:

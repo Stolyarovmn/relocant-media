@@ -12,6 +12,10 @@ from dataclasses import dataclass, field
 LONG_PARAGRAPH_WORDS = 45
 _URL = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _WORD = re.compile(r"[^\W_]+(?:[-'][^\W_]+)*", re.UNICODE)
+_OPENING = re.compile(
+    r"^[^\w]*(?:(?P<follow>если\s+вы\s+следите\s+за)|(?P<if_you>если\s+вы)"
+    r"|(?P<for_those>для\s+тех,?\s+кто))\b", re.IGNORECASE,
+)
 _LIST_LINE = re.compile(r"^\s*(?:[-–—•·*]|\d+[.)])\s+")
 # Только поля оформления из матрицы и близкие к ним; вводная «Редакция уточняет:»
 # подписью не считается.
@@ -30,6 +34,12 @@ BUREAUCRATESE: dict[str, re.Pattern[str]] = {
     "является": re.compile(r"\bявля(?:ется|ются)\b", re.IGNORECASE),
     "будет приостановлен": re.compile(r"\bбуд(?:ет|ут)\s+приостановлен\w*", re.IGNORECASE),
 }
+
+
+def opening_code(body: str) -> str | None:
+    """Возвращает только фиксированный код начала. Сам текст не копируем."""
+    opening = _OPENING.match(body)
+    return opening.lastgroup if opening else None
 
 
 def count_words(text: str) -> int:
@@ -54,6 +64,7 @@ class StyleFlags:
     under_range: bool
     long_paragraphs: int
     bureaucratese: dict[str, int] = field(default_factory=dict)
+    opening: str | None = None
 
 
 def lint(body: str, word_range: tuple[int, int]) -> StyleFlags:
@@ -68,4 +79,5 @@ def lint(body: str, word_range: tuple[int, int]) -> StyleFlags:
     found = {name: len(pattern.findall(text)) for name, pattern in BUREAUCRATESE.items()}
     return StyleFlags(words=words, word_range=word_range, over_range=words > high,
                       under_range=words < low, long_paragraphs=long_paragraphs,
+                      opening=opening_code(body),
                       bureaucratese={name: count for name, count in found.items() if count})

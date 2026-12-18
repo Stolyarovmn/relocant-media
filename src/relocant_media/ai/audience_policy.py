@@ -130,7 +130,8 @@ def profile_draft_style(profile: CityEditorialProfile) -> str:
     return (
         f"Город: {profile.city_name}. Страна: {profile.country_name}. "
         f"Читатель: {profile.audience.name}. "
-        "selection объясняет угол подачи, но не является дополнительным источником фактов. "
+        "selection задаёт рубрику и тип пользы. Не пересказывай обоснование отбора. "
+        "Факты и условия бери только из проверенных утверждений. "
         "Хештег и проверенные ссылки добавляет отдельный механизм до ревью; "
         "не добавляй их сам. " + CHANNEL_DRAFT_STYLE
     )

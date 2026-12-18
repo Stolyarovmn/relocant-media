@@ -102,6 +102,31 @@ def test_profile_selection_passes_verified_warning_and_recent_history() -> None:
     assert "Сам перевод местной новости" in rank["system_instruction"]
     assert "совпадение одного счёта" in rank["system_instruction"]
     assert "предполагаемого низкого охвата" in rank["system_instruction"]
+    draft = json.loads(provider.requests[-1]["prompt"])
+    assert draft["selection"] == {"rubric_id": "city_changes", "locality": "city",
+                                  "value_kind": "action"}
+    assert draft["claims"] == [_claims().claims[0].model_dump(mode="json")]
+    assert result.ranking.selection == brief(profile)
+
+
+@pytest.mark.parametrize("opening,remind", [
+    ("Если вы следите за матчами, сегодня финал.", True),
+    ("Для тех, кто ищет концерт, есть новость.", True),
+    ("Сегодня финал. Если вы следите за матчами…", False),
+])
+def test_draft_gets_only_a_style_hint_from_neighboring_leads(opening, remind) -> None:
+    profile = load_city_profile("belgrade")
+    provider = provider_for(profile)
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(_document(),),
+        recent_publications=[{"id": "45", "title": "События", "body": opening}],
+    )
+    assert provider.calls == ["rank", "claims", "verify", "draft"]
+    request = provider.requests[-1]
+    assert ("В соседних постах" in request["system_instruction"]) is remind
+    assert opening not in request["system_instruction"]
+    assert "recent_publications" not in json.loads(request["prompt"])
+    assert result.draft == _draft()
 
 
 def test_new_profile_requires_selection_before_claims_or_draft() -> None:
