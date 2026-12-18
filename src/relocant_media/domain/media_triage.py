@@ -52,12 +52,20 @@ def _statement(title: str, text: str, original: str) -> bool:
                 and not _IMPACT.search(text) and not _service(title, text))
 
 
-def can_defer_media(row: "MediaItem") -> bool:
+def can_defer_media(row: "MediaItem", *, noise: bool = False) -> bool:
     """Практические изменения и опровержения не уступают место по оценке модели."""
     title = _clean(row.title)
     text = title + " " + _clean(row.lead)
-    return (row.movable and not row.local and not _IMPACT.search(text)
-            and not _CHANGE.search(text) and not _service(title, text))
+    if (not row.movable or row.local or _IMPACT.search(text) or _service(title, text)
+            or _CHANGE.search(title)):
+        return False
+    if not noise:
+        return not _CHANGE.search(text)
+    # «ne» в выдержке из постороннего комментария само по себе не означает
+    # опровержения. Отрицание в заголовке, ограничения и отмены защищены.
+    return (all(word == "ne" for word in _CHANGE.findall(text))
+            and not re.search(r"\bne (?:radi|vazi|moz|mog|vozi|prima|sme|plac|ulaz|"
+                              r"prolaz|odrz|ide\b|idu\b|dolaz|potreb|dozvol|funkcion)", text))
 
 
 @dataclass(frozen=True)
