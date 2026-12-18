@@ -3439,6 +3439,77 @@ def test_primary_probe_verifies_each_preceding_decision_and_limit(stop, sizes, a
     assert not probe(report, calls)
 
 
+@pytest.mark.parametrize("comparison_error", [True, False])
+def test_repair_is_independent_of_fresh_media_probe(tmp_path, comparison_error):
+    # №24133 и №24149. Ожидание исправления, согласования и закрытие в одном пакете.
+    from relocant_media.ops.hosted_gpt_fallback import _settled_for_queue
+
+    report, _ = _interrupted_reserve()
+    for field in ("extension_stop", "error_media_tail_ids"):
+        del report[field]
+    batch = report["batch_preselection"]
+    comparison = dict(provider="gemini", task="batch_preselect", status="completed")
+    audit = [1] if comparison_error else []
+    if comparison_error:
+        comparison.update(status="failed", error_phase="http_error_5xx")
+    else:
+        batch["status"] = "ranked"
+        for field in ("error_type", "error_phase", "error_stage"):
+            del batch[field]
+    errors = report["processing_errors"][:4 if comparison_error else 3]
+    failed = [e["raw_item_id"] for e in errors]
+    report.update(processing_errors=errors, deferred_audit_ids=audit, lifecycle_fallback_ids=audit,
+                  first_attempts={"started": 8},
+                  processed_raw_item_ids=[key for key in range(1, 11) if key not in failed])
+    calls = [comparison]
+    for i in range(1, 11):
+        call = dict(provider="gemini", task="audit_rejection" if i in audit else "rank",
+                    status="completed")
+        if i in failed + audit:
+            call.update(status="failed", error_phase="http_error_5xx")
+        calls.append(call)
+    rows = []
+    for key in failed + audit:
+        reason = {5: "event_place_requires_verification", 6: "selection_ungrounded_evidence",
+                  7: "package_requires_review", 8: "selection_brief_missing"}.get(
+                      key, "policy_requires_human_review")
+        action = None if key == 7 else "owner_prepare" if key in audit else "repair"
+        state = dict(raw_item_id=key, state="waiting" if action else "blocked",
+                     next_action=action, next_attempt_at=datetime.now(UTC).isoformat(),
+                     delivery_attempts=0, retry_authorized=False, reason=reason)
+        row = dict(raw_item_id=key, status="human_review", lifecycle_state=state["state"],
+                   lifecycle_reason=reason, reason=reason, call_offset=len(calls)-11, call_count=4)
+        assert _settled_for_queue(key, row, state)
+        if action == "repair":
+            for change in (dict(next_attempt_at=None), dict(next_action="retry_prepare"),
+                           dict(reason="other"), dict(delivery_attempts=1),
+                           dict(retry_authorized=True), dict(replacement_raw_item_id=99)):
+                assert not _settled_for_queue(key, row, {**state, **change})
+        row["settled_for_queue"] = True
+        rows.append(row)
+        calls.extend(dict(provider="openai", task=t, status="completed")
+                     for t in ("rank", "claims", "verify", "draft"))
+    report["hosted_gpt_fallback"] = dict(status="processed", materials=rows,
+        packet_sizes=[len(rows)], model_calls=len(calls)-11)
+    before = json.dumps(report)
+    (tmp_path / "server-report.json").write_text(before)
+    ready = {"last_editorial_at": datetime.now(UTC).isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls, quota=None) == (
+        True, "primary_probe_after_decisions")
+    assert ready["queue_series"]["kind"] == "primary_probe"
+    assert "settled_reserve" not in ready["queue_series"]
+    assert json.dumps(report) == before
+    probe = runtime.queue_cadence.primary_probe_after_stop
+    assert not probe(report, calls[:-1], settled_only=True)
+    assert not probe({**report, "remaining_eligible_count": 19}, calls, settled_only=True)
+    assert not probe({**report, "queue_only": True}, calls, settled_only=True)
+    if comparison_error:
+        assert not probe(report, [{**comparison, "error_phase": "http_error_429"}, *calls[1:]],
+                         settled_only=True)
+    rows[0]["settled_for_queue"] = False
+    assert not probe(report, calls, settled_only=True)
+
+
 @pytest.mark.parametrize("with_format", [True, False])
 def test_only_new_topics_after_committed_reserve_decisions(tmp_path, with_format):
     # Варианты №23929 и №23965. В одном случае формат сломан только у одной темы.

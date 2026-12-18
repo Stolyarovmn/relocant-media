@@ -656,7 +656,9 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
         tasks = _reserve_tasks(hosted, calls)
         return (not stopped and set(done + failed) == set(full)
                 and set(pending).difference(failed) == set(audits)
-                and len(deferred) >= LARGE_QUEUE and ranking_result(report) == "ranked"
+                and len(deferred) >= LARGE_QUEUE
+                and (ranking_result(report) == "ranked"
+                     or (not formats and ranking_result(report) == "http_error_5xx"))
                 and (available_events(report) or 0) >= 2 * LARGE_QUEUE
                 and _complete_reserve(hosted, tasks)
                 and all(row.get("settled_for_queue") is True
