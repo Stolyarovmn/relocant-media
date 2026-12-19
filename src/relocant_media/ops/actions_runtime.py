@@ -82,7 +82,7 @@ from relocant_media.ops.sqlite_snapshot_codec import (
 )
 from relocant_media.ops.ssh_state_client import SSHConfig, SSHStateClient, _state_digest
 from relocant_media.ops.vercel_inbox import acknowledge_inbox, ingress_config, sequence_cursor
-from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, SMALL_PASS
 from relocant_media.services.cloud_discovery import batch_receipt, ingest_batch, parse_batch
 from relocant_media.services.material_lifecycle import can_admit_queued_fallback, sweep_materials
 from relocant_media.services.transport_works import (
@@ -1201,14 +1201,28 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
                   "recovered_gemini_5xx" if primary["scope"] == "gemini_5xx" else
                   "isolated_format_error" if primary["scope"] == "material_format"
                   else "isolated_material_error")
-    if available < 5:
+    if available < SMALL_PASS:
         # Небольшая очередь сама по себе не требует ещё одного прохода.
-        # Исключение только для подтверждённых местных событий без первой попытки.
         local_due = report.get("remaining_local_deadline_count")
         if (not claims_recovered and failed_id is None
                 and type(local_due) is int and 0 < local_due <= available
                 and not report.get("submissions_only") and not report.get("scope_limited")):
             return True, "local_deadline"
+        # Только после штатного полного сбора. Обычный одиночный смешанный
+        # проход после приёма, без серии и без подмены повторов первыми попытками.
+        audits = report.get("remaining_audit_count")
+        due = report.get("remaining_due_count")
+        processed = report.get("processed_raw_item_ids")
+        if (not series and not claims_recovered and failed_id is None and available >= 0
+                and type(audits) is int and type(due) is int and SMALL_PASS <= audits <= due
+                and not report.get("submissions_only") and not report.get("scope_limited")
+                and not report.get("fallback_required") and not report.get("gpt_deferred_count")
+                and hosted.get("status") in ("no_pending_candidates", "not_configured")
+                and batch.get("status") in ("ranked", "not_needed")
+                and isinstance(processed, list) and 0 < len(processed) <= MAX_PRIMARY_ITEMS
+                and all(type(i) is int and i > 0 for i in processed) and calls
+                and any(call.get("provider") == "gemini" for call in calls)):
+            return True, "rejection_audit_backlog"
         return False, "insufficient_backlog"
     return True, reason
 

@@ -2370,6 +2370,7 @@ def main() -> None:
             cooldown_remaining=routed.cooldown_remaining,
         )
         first_deadlines: dict[int, datetime] = {}
+        due_audits: set[int] = set()
 
         def lifecycle_due() -> tuple[list[int], set[int]]:
             # Резерв открывает цикл, который формирует запрос после сохранения состояния.
@@ -2378,6 +2379,8 @@ def main() -> None:
             scope["resumed_media_ids"] = sweep.resumed_media_ids
             first_deadlines.clear()
             first_deadlines.update(sweep.first_attempt_deadlines)
+            due_audits.clear()
+            due_audits.update(sweep.rejection_audit_ids)
             return lifecycle_due_order(sweep.rejection_audit_ids, sweep.due_ids), set(
                 sweep.excluded_ids)
 
@@ -2392,6 +2395,7 @@ def main() -> None:
                 lambda selected_id: prepare_reviewed(engine, selected_id,
                     lifecycle.provider_for(selected_id), args.output)),
             lifecycle_due=lifecycle_due,
+            rejection_audits=lambda: due_audits,
             lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
             renew_unstarted=bool(gpt_fallback_enabled and hosted_key),
             first_attempt_deadlines=lambda: first_deadlines,

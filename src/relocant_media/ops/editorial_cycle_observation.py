@@ -676,6 +676,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                 **({"first_attempt_rescue_scope": rescue_scope}
                    if rescue_scope in ("local", "city_source", "media") else {}),
                 **{key: details[key] for key in ("remaining_eligible_count", "remaining_due_count",
+                                                "remaining_audit_count", "spare_audit_count",
                                                 "remaining_gpt_event_count",
                                                 "remaining_local_deadline_count",
                                                 "remaining_city_source_deadline_count",
