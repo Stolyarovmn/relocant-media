@@ -1095,6 +1095,7 @@ def verified_fresh_reserve(series: dict[str, Any], report: dict[str, Any],
     elif not _complete_reserve(hosted, tasks):
         return False
     finished = 0
+    held = 0
     for row in rows:
         sequence = tasks[row["raw_item_id"]]
         ready = (row.get("status") == row.get("lifecycle_state") == "ready"
@@ -1104,13 +1105,19 @@ def verified_fresh_reserve(series: dict[str, Any], report: dict[str, Any],
         if ready or _assigned_decision(row, tasks, allow_rank_retry=True):
             finished += 1
             continue
+        # №24690. Неподтверждённая цитата остаётся на проверке. Она не
+        # мешает начать другие темы, когда завершены только оценки отбора.
+        if (_evidence_held(row, tasks) and sequence in (["rank"], ["rank", "rank"])
+                and not row.get("failure_step") and not row.get("error_type")):
+            held += 1
+            continue
         if not (row.get("status") == "failed" and row.get("failure_step") == "prepare"
                 and row.get("error_type") == "ReviewEvidenceChanged"
                 and row.get("lifecycle_state") == "blocked"
                 and row.get("lifecycle_reason") == "fallback_attempt_failed"
                 and sequence[:1] == ["rank"] and "verify" in sequence and "draft" in sequence):
             return False
-    return finished > 0 and len(rows) - finished <= 1
+    return finished > 0 and len(rows) - finished - held <= 1
 
 
 def _complete_reserve(hosted: dict[str, Any], tasks: dict[int, list[str]], *,

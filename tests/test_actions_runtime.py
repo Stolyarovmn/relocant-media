@@ -3304,6 +3304,52 @@ def test_large_queue_returns_to_gemini_after_fresh_reserve(context, tmp_path, mo
     assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
 
 
+def test_fresh_reserve_keeps_evidence_review_and_continues_other_media(tmp_path):
+    # №24690. Реконструкция по девяти исходам, 22 вызова, один остаток.
+    full, series, report, _ = _fresh_reserve_result()
+    packet = report["hosted_gpt_fallback"]
+    rows = packet["materials"]
+    calls = []
+    for i, size in enumerate([1, 1, 2, 5, 1, 4, 1, 2, 5]):
+        row = {"raw_item_id": i + 1, "call_count": size, "call_offset": len(calls)}
+        if i in (3, 5, 8):
+            tasks = ["rank", "claims", "verify", "draft"] + ["draft"] * (size - 4)
+            row.update(status="human_review", reason="policy_requires_human_review",
+                       lifecycle_state="waiting",
+                       lifecycle_reason="waiting_for_owner_review_preparation")
+        elif i == 7:
+            tasks = ["rank"] * size
+            row.update(status="human_review", reason="selection_ungrounded_evidence",
+                       lifecycle_state="waiting", lifecycle_reason="selection_ungrounded_evidence")
+        else:
+            tasks = ["rank"] * size
+            row.update(status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+                       lifecycle_reason="fallback_editorial_rejection")
+        if i in (1, 2, 3):
+            row.update(lifecycle_state="blocked",
+                       lifecycle_reason="separate_publication_approval_required")
+        rows[i] = row
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+    packet["model_calls"] = len(calls)
+    ready = {"last_editorial_at": full.isoformat(), "queue_series": series,
+             "finished_at": (full + timedelta(minutes=11)).isoformat()}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls, quota=None) == (
+        True, "primary_probe_after_fresh_reserve")
+    assert ready["queue_series"]["kind"] == "probe_after_reserve"
+    assert "target" not in ready["queue_series"]
+    check = runtime.queue_cadence.verified_fresh_reserve
+    held = rows[7]
+    for change in ({"lifecycle_state": "processing"}, {"reason": "other"},
+                   {"lifecycle_reason": "claim_lost"}, {"error_type": "OpenAIReserveError"},
+                   {"failure_step": "prepare"}, {"call_count": 1}):
+        rows[7] = {**held, **change}
+        assert not check(series, report, calls)
+    rows[7] = held
+    calls[held["call_offset"] + 1]["task"] = "claims"
+    assert not check(series, report, calls)
+
+
 def test_unconfirmed_reserve_never_starts_an_extra_probe():
     _, series, report, calls = _fresh_reserve_result()
     check = runtime.queue_cadence.verified_fresh_reserve
