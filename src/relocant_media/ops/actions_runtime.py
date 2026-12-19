@@ -1152,6 +1152,7 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
         return False, "processing_error"
     primary = report["processing_errors"][0] if failed_id else {}
     claims_recovered = "recovered_claims_at" in report
+    audit_recovered = False
     if claims_recovered:
         if not recovered_claims(report, calls):
             return False, "model_or_observation_failure"
@@ -1164,7 +1165,9 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
                     report, calls, primary["raw_item_id"]))):
             return False, "fallback_unconfirmed"
     elif calls is not None and _failed_calls(calls):
-        return False, "model_or_observation_failure"
+        if series or not queue_cadence.small_queue_audit_recovered(report, calls):
+            return False, "model_or_observation_failure"
+        audit_recovered = True
     materials = hosted.get("materials", [])
     if not isinstance(materials, list) or any(not isinstance(row, dict) for row in materials):
         return False, "fallback_error"
@@ -1204,7 +1207,7 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
     if available < SMALL_PASS:
         # Небольшая очередь сама по себе не требует ещё одного прохода.
         local_due = report.get("remaining_local_deadline_count")
-        if (not claims_recovered and failed_id is None
+        if (not claims_recovered and not audit_recovered and failed_id is None
                 and type(local_due) is int and 0 < local_due <= available
                 and not report.get("submissions_only") and not report.get("scope_limited")):
             return True, "local_deadline"
@@ -1216,13 +1219,16 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
         if (not series and not claims_recovered and failed_id is None and available >= 0
                 and type(audits) is int and type(due) is int and SMALL_PASS <= audits <= due
                 and not report.get("submissions_only") and not report.get("scope_limited")
-                and not report.get("fallback_required") and not report.get("gpt_deferred_count")
-                and hosted.get("status") in ("no_pending_candidates", "not_configured")
+                and not report.get("gpt_deferred_count")
+                and (audit_recovered or (not report.get("fallback_required")
+                     and hosted.get("status") in ("no_pending_candidates", "not_configured")))
                 and batch.get("status") in ("ranked", "not_needed")
                 and isinstance(processed, list) and 0 < len(processed) <= MAX_PRIMARY_ITEMS
                 and all(type(i) is int and i > 0 for i in processed) and calls
                 and any(call.get("provider") == "gemini" for call in calls)):
-            return True, "rejection_audit_backlog"
+            return True, "recovered_audit_backlog" if audit_recovered else "rejection_audit_backlog"
+        if audit_recovered:
+            return False, "model_or_observation_failure"
         return False, "insufficient_backlog"
     return True, reason
 

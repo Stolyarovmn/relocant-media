@@ -527,6 +527,7 @@ def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> 
             "reviewed_held", "useful_held", "repeat_candidates", "politics_candidates",
             "repeat_held", "politics_held", "history_items", "current_items", "history_held",
             "repeat_marked", "politics_marked", "noise_marked", "noise_candidates", "noise_held",
+            "politics_signals", "politics_ambiguous", "politics_updates", "politics_changes",
             "repeat_closed", "politics_closed", "noise_closed", "not_confirmed",
             "updates_protected", "failed_controls", "reviewed_marked", "useful_marked",
             "repeat_quality_blocked", "noise_quality_blocked", "politics_quality_blocked",

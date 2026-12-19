@@ -172,13 +172,22 @@ def evaluate(news: list[dict[str, str]], *, screen: dict[int, int | None] | None
     protected = changed_items | uncertain
     if screen is not None:
         # Индексы остаются внутри процесса. Не переносим в журнал тексты или баллы.
+        political_signals = ambiguous = protected_updates = protected_changes = 0
         for i in range(history_size, len(news)):
-            if (i in protected or high[i] or max(scores[f"action_{i}"], scores[f"city_{i}"],
-                                                scores[f"change_{i}"]) > 0.2):
-                continue
             politics, opinion = scores[f"politics_{i}"], scores[f"noise_{i}"]
-            if ((politics >= 0.95 and opinion >= 0.9)
-                    or (statements and i in statements and politics >= 0.8 and opinion >= 0.8)):
+            rhetoric = ((politics >= 0.95 and opinion >= 0.9)
+                        or (i in (statements or ()) and politics >= 0.8 and opinion >= 0.8))
+            if politics >= 0.8:
+                political_signals += 1
+                ambiguous += int(not rhetoric)
+            if i in protected:
+                protected_updates += int(rhetoric)
+                continue
+            if high[i] or max(scores[f"action_{i}"], scores[f"city_{i}"],
+                              scores[f"change_{i}"]) > 0.2:
+                protected_changes += int(rhetoric)
+                continue
+            if rhetoric:
                 screen[i] = None
             elif noise is not None and opinion >= 0.95 and scores[f"scope_{i}"] <= 0.2:
                 noise.add(i)
@@ -190,6 +199,8 @@ def evaluate(news: list[dict[str, str]], *, screen: dict[int, int | None] | None
                 if noise is not None:
                     noise.discard(j)
         stats["politics_marked"] = sum(v is None for v in screen.values())
+        stats.update(politics_signals=political_signals, politics_ambiguous=ambiguous,
+                     politics_updates=protected_updates, politics_changes=protected_changes)
         stats["repeat_marked"] = len(screen) - stats["politics_marked"]
         stats["noise_marked"] = len(noise or ())
         stats["updates_protected"] = len(protected - set(range(history_size)))

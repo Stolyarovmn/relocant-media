@@ -1311,6 +1311,59 @@ def test_small_queue_with_audits_gets_one_mixed_pass_after_clean_full_cycle(
             assert not runtime._queue_decision(tmp_path, calls=bad)[0]
 
 
+def test_audit_pass_after_recovered_5xx_requires_same_task_and_closed_reserve(tmp_path):
+    done = list(range(1, 9))
+    row = dict(raw_item_id=1, status="skipped", reason="ranking_rejected",
+               lifecycle_state="blocked", lifecycle_reason="fallback_editorial_rejection",
+               settled_for_queue=True, call_offset=0, call_count=1)
+    hosted = dict(status="processed", materials=[row], model_calls=1, packet_sizes=[1])
+    report = dict(status="PRIMARY_PARTIAL", processing_errors=[], processed_raw_item_ids=done,
+                  remaining_eligible_count=0, remaining_audit_count=20, remaining_due_count=20,
+                  gpt_deferred_count=0, fallback_required=True, lifecycle_fallback_ids=[1],
+                  deferred_audit_ids=[1], hosted_gpt_fallback=hosted,
+                  batch_preselection={"status": "not_needed", "full_review_ids": done})
+    audit = dict(provider="gemini", task="audit_rejection", status="completed")
+    failed = dict(audit, status="failed", error_phase="http_error_5xx")
+    rank = dict(audit, task="rank")
+    reserve = dict(rank, provider="openai")
+    calls = [failed, audit, *[rank] * 6, audit, rank, reserve]
+
+    def schedule(data=report, log=calls, quota=None, extra=False):
+        (tmp_path / "server-report.json").write_text(json.dumps(data))
+        ready = {}
+        result = runtime._schedule_queue(ready, tmp_path, queue_only=extra, calls=log, quota=quota)
+        assert "queue_series" not in ready
+        return result
+
+    assert schedule() == (True, "recovered_audit_backlog")
+    assert not schedule(quota={"retry_after_seconds": 60})[0]
+    assert not schedule(dict(report, queue_only=True), extra=True)[0]
+    for change in (
+        {"remaining_audit_count": 4}, {"remaining_due_count": 19},
+        {"remaining_eligible_count": 5}, {"remaining_local_deadline_count": 1,
+                                         "remaining_eligible_count": 1, "remaining_audit_count": 0},
+        {"deferred_audit_ids": [2]}, {"lifecycle_fallback_ids": [1, 2]},
+        {"scheduled_audit_retry_ids": [3]}, {"processing_errors": [_LOCAL_ERROR]},
+        {"processed_raw_item_ids": done[:-1]}, {"extension_stop": "time"},
+        {"scope_limited": True}, {"submissions_only": True}, {"quota_deferred_count": 1},
+    ):
+        assert not schedule({**report, **change})[0], change
+    for log in (
+        [failed, rank, reserve], [audit, failed, rank, reserve], [failed, failed, audit, reserve],
+        [dict(failed, error_phase="http_error_429"), audit, reserve],
+        [dict(failed, task="rank"), audit, reserve], [failed, audit, dict(reserve, task="claims")],
+        [failed, audit], [failed, audit, dict(reserve, status="failed")],
+    ):
+        assert not schedule(log=log)[0]
+    for changes in (
+        {"materials": [dict(row, raw_item_id=2)]}, {"materials": [dict(row, call_offset=1)]},
+        {"materials": [dict(row, settled_for_queue=False)]}, {"materials": [None]},
+        {"materials": [dict(row, lifecycle_state="waiting")]}, {"stop_reason": "call_budget"},
+        {"omitted": {"2": "deadline"}}, {"packet_sizes": [2]},
+    ):
+        assert not schedule(dict(report, hosted_gpt_fallback={**hosted, **changes}))[0]
+
+
 def _isolated_worker_report():
     stamp = "2026-12-13T09:21:01+00:00"
     primary = {"raw_item_id": 7, "scope": "gemini_response", "error_type": "GeminiWorkerError",
