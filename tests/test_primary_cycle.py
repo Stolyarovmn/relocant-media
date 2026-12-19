@@ -1277,6 +1277,46 @@ def test_retry_tail_stays_out_of_first_attempts_and_counts_once(queue, tmp_path,
     assert report["remaining_count"] == 7
 
 
+@pytest.mark.parametrize(("extra", "fresh", "status", "spare"), [
+    (False, 4, "ranked", 2), (True, 4, "not_needed", 2),
+    (False, 0, "not_needed", 3), (True, 6, "ranked", 0),
+    (True, 3, "fallback", 0),
+])
+def test_spare_slots_only_take_live_audits_after_regular_selection(
+    queue, tmp_path, extra, fresh, status, spare,
+):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    due = ids[:len(ids) - fresh]
+    audits = set(due) - {ids[0], ids[2]}
+    seen = []
+
+    def handle(raw_id):
+        seen.append(raw_id)
+        return process(raw_id)
+
+    def reconcile():
+        return [i for i in due if i not in seen], audits
+
+    result = run_cycle(
+        engine, city="belgrade", output=tmp_path / "audits", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": extra}, close_window=not extra,
+        process=handle, limit=8, extend_media=True, lifecycle_due=reconcile,
+        rejection_audits=lambda: audits | {ids[-1]},
+        preselect=lambda pool, n: (pool[:n], {"status": status}),
+    )
+    assert seen[:2] == due[:2]
+    assert set(seen[2:2 + fresh]) == set(ids[len(due):])
+    assert seen[2 + fresh:] == due[3:3 + spare]
+    assert result["batch_preselection"]["full_review_ids"] == seen
+    assert result["queue_selection"] == {
+        "fresh": fresh, "retries_and_audits": 2 + spare, "reassessments": 0}
+    assert result.get("spare_audit_count", 0) == spare
+    assert result["remaining_due_count"] == len(due) - len(seen) + fresh
+    assert result["remaining_audit_count"] == len(audits) - 1 - spare
+
+
 def test_correction_cannot_escape_allowed_scope(queue, tmp_path):
     engine, process = queue
     with Session(engine) as session:

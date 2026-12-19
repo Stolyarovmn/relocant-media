@@ -465,6 +465,7 @@ def run_cycle(
                         tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
     defer_failed_batch: bool = False,
     lifecycle_due: Callable[[], tuple[list[int], set[int]]] | None = None,
+    rejection_audits: Callable[[], set[int]] | None = None,
     lifecycle_fallback_items: Callable[[], set[int] | list[int]] | None = None,
     first_attempt_deadlines: Callable[[], dict[int, datetime]] | None = None,
     offer_waiting_media: Callable[[int], bool] | None = None,
@@ -933,6 +934,22 @@ def run_cycle(
                 if offer_waiting_media:
                     quota_candidates = _reserve_candidates(
                         pool, batch, manifest["candidates"], deadlines)
+            # Сначала весь обычный отбор, включая срочные темы и исправления.
+            # Свободные места в конце не меняют первые пять и не расширяют пакет.
+            spare = min(limit - len(manifest["candidates"]), SMALL_PASS - len(retry_ids))
+            if (spare > 0 and rejection_audits and len(retry_ids) == lifecycle_retry_slots == 2
+                    and limit == MIXED_PASS and extend_media and preselect is not None
+                    and allowed is None and not submissions_only and (close_window or queue_only)
+                    and heartbeat["batch_preselection"].get("status") in ("ranked", "not_needed")):
+                audits = rejection_audits()
+                occupied = {c["raw_item_id"] for c in manifest["candidates"]}
+                extra_audits = [i for i in due if i in audits and i not in occupied][:spare]
+                if extra_audits:
+                    retry_ids.extend(extra_audits)
+                    manifest["candidates"].extend(
+                        {"raw_item_id": i, "lifecycle_retry": True} for i in extra_audits)
+                    manifest["candidate_count"] = len(manifest["candidates"])
+                    heartbeat["spare_audit_count"] = len(extra_audits)
             reassessments = sum(c.get("reassessment") is True for c in manifest["candidates"])
             heartbeat["queue_selection"] = {
                 "fresh": len(manifest["candidates"]) - len(retry_ids) - reassessments,
@@ -1134,6 +1151,8 @@ def run_cycle(
                 remaining_allowed = allowed_items() if allowed_items else None
                 due_tail = {i for i in remaining_due
                             if remaining_allowed is None or i in remaining_allowed}
+                if rejection_audits and lifecycle_due:
+                    heartbeat["remaining_audit_count"] = len(due_tail & rejection_audits())
                 remaining = select_candidates(session, city=city,
                     since=aware_datetime(window["since"]),
                     until=aware_datetime(window["until"]), limit=1,

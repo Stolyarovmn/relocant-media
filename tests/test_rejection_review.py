@@ -212,7 +212,25 @@ def test_unrequired_city_life_condition_is_refuted_even_with_exact_source_quote(
     assert not set(review.model_dump()) & {"ready", "approved", "publish", "category"}
 
 
+@pytest.mark.parametrize("category", ["sport", "culture", "politics", "city"])
+def test_audit_requests_only_profile_rubrics_even_for_geography(category):
+    doc = document()
+    expected = [r.id for r in PROFILE.rubrics if category in r.categories]
+    assert expected
+    provider = Provider(response(doc, decision="confirm_rejection", basis="supported_rejection",
+                                 rubric_id=expected[0], criterion="outside_geography"))
+    result = run(provider, doc, ranking(category=category))
+    assert result.decision == "confirm_rejection" and not result.policy_issues
+    call, = provider.calls
+    assert json.loads(call["prompt"])["compatible_rubric_ids"] == expected
+    assert call["response_schema"]["properties"]["rubric_id"] == {
+        "type": "string", "enum": expected}
+    assert "outside_geography" in call["system_instruction"]
+
+
 @pytest.mark.parametrize("rubric,criterion,details,issue", [
+    (None, "outside_geography", [], "rubric_not_identified"),
+    (None, "insufficient_reader_interest", [], "rubric_not_identified"),
     (None, "no_applicable_rubric", [], "compatible_rubric_exists"),
     ("unknown_rubric", "insufficient_reader_interest", [], "rubric_not_identified"),
     ("weekend", "missing_required_details", ["price"], "rubric_category_mismatch"),
@@ -256,9 +274,12 @@ def test_world_sports_without_local_connection_may_still_be_rejected():
 
 def test_no_compatible_rubric_can_be_confirmed_only_when_profile_has_none():
     doc = document()
-    review = run(Provider(response(doc, decision="confirm_rejection", basis="supported_rejection",
-        rubric_id=None, criterion="no_applicable_rubric")),
-        doc, ranking(category="unsupported_topic"))
+    provider = Provider(response(doc, decision="confirm_rejection", basis="supported_rejection",
+        rubric_id=None, criterion="no_applicable_rubric"))
+    review = run(provider, doc, ranking(category="unsupported_topic"))
+    call, = provider.calls
+    assert json.loads(call["prompt"])["compatible_rubric_ids"] == []
+    assert {"type": "null"} in call["response_schema"]["properties"]["rubric_id"]["anyOf"]
     assert review.decision == "confirm_rejection" and not review.policy_issues
 
 

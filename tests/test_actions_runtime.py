@@ -1273,6 +1273,44 @@ def test_small_queue_pass_requires_a_confirmed_local_deadline(tmp_path, changes,
     assert not runtime._queue_decision(tmp_path, calls=[{"status": "failed"}])[0]
 
 
+@pytest.mark.parametrize(("change", "expected"), [
+    ({}, True), ({"remaining_eligible_count": 0, "remaining_audit_count": 5,
+                  "batch_preselection": {"status": "not_needed"}}, True),
+    ({"remaining_audit_count": 4}, False), ({"remaining_due_count": 18}, False),
+    ({"remaining_audit_count": True}, False), ({"remaining_due_count": "19"}, False),
+    ({"remaining_eligible_count": -1}, False), ({"quota_deferred_count": 1}, False),
+    ({"gpt_deferred_count": 1}, False), ({"fallback_required": True}, False),
+    ({"queue_only": True}, False), ({"scope_limited": True}, False),
+    ({"submissions_only": True}, False), ({"processed_raw_item_ids": [False]}, False),
+    ({"processing_errors": [_LOCAL_ERROR]}, False),
+    ({"hosted_gpt_fallback": {"status": "processed"}}, False),
+    ({"batch_preselection": {"status": "fallback"}}, False),
+])
+def test_small_queue_with_audits_gets_one_mixed_pass_after_clean_full_cycle(
+    tmp_path, change, expected,
+):
+    report = {"status": "PRIMARY_PARTIAL", "processing_errors": [],
+              "processed_raw_item_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+              "remaining_eligible_count": 4, "remaining_audit_count": 19,
+              "remaining_due_count": 19, "gpt_deferred_count": 0,
+              "batch_preselection": {"status": "ranked"},
+              "hosted_gpt_fallback": {"status": "no_pending_candidates"}, **change}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    calls = [{"provider": "gemini", "status": "completed"}]
+    ready = {}
+    decision = runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls, quota=None)
+    assert decision[0] is expected
+    assert "queue_series" not in ready
+    if expected:
+        assert decision[1] == "rejection_audit_backlog"
+        assert not runtime._schedule_queue(
+            {}, tmp_path, queue_only=True, calls=calls, quota=None)[0]
+        assert not runtime._schedule_queue({}, tmp_path, queue_only=False, calls=calls, quota={})[0]
+        for bad in ([], [{"provider": "gemini", "status": "failed"}],
+                    [{"provider": "openai", "status": "completed"}]):
+            assert not runtime._queue_decision(tmp_path, calls=bad)[0]
+
+
 def _isolated_worker_report():
     stamp = "2026-12-13T09:21:01+00:00"
     primary = {"raw_item_id": 7, "scope": "gemini_response", "error_type": "GeminiWorkerError",
