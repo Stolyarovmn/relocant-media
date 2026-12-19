@@ -61,6 +61,32 @@ _RHETORIC = re.compile(
     r"odluka(?= biramo coveka\b)|a ne povratak(?= u jedno)|ne kao jednog)\b"
 )
 
+# В тексте политического комментария отделяем название ведомства от угрозы,
+# визит от регистрации проживания. Заголовки и другие употребления сохраняем.
+_INSTITUTION = re.compile(
+    r"\b(?:bezbednosno (?:informativn\w* agencij\w*|obavestajn\w* sistem\w*)|"
+    r"bezbednosn\w* (?:sluzb\w*|sistem\w*)|zakonsk\w* (?:i ustavn\w* )?ulo(?:g\w*|zi)|"
+    r"tokom boravka(?= u (?!srbij|beograd|zemlj|inostranstv)\w+))\b"
+)
+_CIVIC_IMPACT = re.compile(
+    r"\b(?:privremen|staln|prebival|drzavljan|pasos|azil|migrac|granic|registrac|"
+    r"istek|vazenj|produz|dana\b|noci\b|mesec|policij|rizik|opasnost|pretnj|napad|"
+    r"kvar|incident|ugrozen|povred|vanredn|krsenj|nasilj|stanovnik|uzbun)"
+)
+
+# В бытовых советах «позволить себе» и «помочь вам» не являются выдачей
+# разрешения и выплатой пособия. Медицинские сообщения не разбираем как советы.
+_ADVICE = re.compile(r"\b(?:znakov\w*|navik\w*|savet\w*|nacin\w*)\b")
+_WELLBEING = re.compile(r"\b(?:srecn\w*|raspolozenj\w*|samopouzdanj\w*|zadovoljn\w*)\b")
+_CLINICAL = re.compile(
+    r"\b(?:lekar|doktor|medicin|pacijen|bolest|bolnic|terapij|ambulant|simptom|"
+    r"pregled|vakcin|hitn|lekov|klinik|obole|rizik|opasnost|tretman|savetovalist)"
+)
+_PERSONAL = re.compile(
+    r"\b(?:sebi dozvol\w* da|dozvol\w* sebi da|"
+    r"(?:moze|mogu) (?:nam|vam|ti|im) pomoci da|povezan\w* sa zdravljem mozga)\b"
+)
+
 
 def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = False) -> bool:
     """Практические изменения и опровержения не уступают место по оценке модели."""
@@ -72,7 +98,12 @@ def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = F
     if politics:
         # Не образуем оборот на границе заголовка и статьи. Отрицания
         # в самом заголовке и все признаки услуг проверяем без подстановки.
+        if not _CIVIC_IMPACT.search(text) and _POLITICS.search(text):
+            lead = _INSTITUTION.sub(" ", lead)
         text = _RHETORIC.sub(" ", title) + " " + _RHETORIC.sub(" ", lead)
+    elif (noise and _ADVICE.search(title) and _WELLBEING.search(title)
+          and not _CLINICAL.search(text)):
+        text = title + " " + _PERSONAL.sub(" ", lead)
     if _IMPACT.search(text):
         return False
     if not noise:

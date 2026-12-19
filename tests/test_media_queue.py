@@ -181,6 +181,47 @@ def test_jev_removed_for_all_passes_and_record_preserved(db):
         assert data["reason"] == "jev_noise" and data["attempts"] == 0
 
 
+@pytest.mark.parametrize("tail", [
+    "", " Pregled u klinici.", " Pomoć za porodice.", " Nova radna dozvola.",
+    " Obustavljen saobraćaj.", " Упозорење на опасност.", " Zdravlje pacijenata.",
+])
+def test_jev_advice_uses_context_only_for_noise_and_checks_whole_article(db, tail):
+    raw = news(2, "Pet navika srećnih ljudi",
+               "Može vam pomoći da sebi dozvolite da uživate. "
+               "To je povezano sa zdravljem mozga. " + LEAD * 8 + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = evaluated(db, raw)
+    digest = panel.items[2][0]
+    panel.noise.clear()
+    panel.screening[digest] = None
+    assert not panel.decisions(set())
+    panel.screening.clear()
+    panel.noise.add(digest)
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
+@pytest.mark.parametrize("tail", [
+    "", " Tokom boravka u Srbiji.", " Privremeni boravak u Skoplju.",
+    " Otvoreni su dosijei.", " Pretnja građanima.", " Rok za registraciju.",
+    " Strancima je potreban pasoš.", " Promena zakona.", " Нове дозволе.",
+    " Kvar bezbednosnog sistema.", " Otvoren je šalter.", " Tokom boravka u inostranstvu.",
+])
+def test_jev_visit_is_not_a_residency_change(db, tail):
+    raw = news(2, "Opozicija o radu parlamenta",
+               "Tokom boravka u Skoplju kritikovao je bezbednosne službe. "
+               "Govorio je o zakonskoj i ustavnoj ulozi. " + LEAD * 8 + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = evaluated(db, raw)
+    assert not panel.decisions(set())
+    panel.noise.clear()
+    panel.screening[panel.items[2][0]] = None
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
 @pytest.mark.parametrize("tail", ["", " Bez vode u petak.", " Rastu cene karata.",
                                   " Odluka o boravku stranaca.", " Prevoz ne radi.",
                                   " Отказан је скуп.", " Rok za prijavu je sutra."])
