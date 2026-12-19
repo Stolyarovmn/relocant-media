@@ -1392,6 +1392,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     settled_probe = False
     if gate == "eligible":
         kind = "recheck"
+    elif gate == "audit_settled" and quota is None:
+        kind = "primary_probe"
+        settled_probe = True
     elif (gate in ("material_error", "reserve_unconfirmed", "audit_unconfirmed")
           and quota is None and queue_cadence.primary_probe_after_stop(
               report, calls, settled_only=True)):

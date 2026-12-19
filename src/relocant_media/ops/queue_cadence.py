@@ -9,7 +9,7 @@ from relocant_media.ops.material_errors import (
     recovered_response,
     resolved_by_reserve,
 )
-from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 
 LARGE_QUEUE = 10
 MAX_EXTRA_PASSES = 3
@@ -1464,6 +1464,46 @@ def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: in
     return True
 
 
+def _only_audits_settled(report: dict[str, Any], calls: list[Any],
+                         hosted: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+    """После сбоя перепроверки новые темы уже разобраны, решения резерва сохранены."""
+    if (not _complete_reserve(hosted, tasks) or not verified_deferred_media(report, paused=False)
+            or any(report.get(k) for k in ("quota_deferred_count", "quota_fallback_ids",
+                                           "flight_review_ids", "error_media_tail_ids",
+                                           "extension_stop", "scheduled_audit_retry_ids"))):
+        return False
+    batch = report["batch_preselection"]
+    done = report.get("processed_raw_item_ids")
+    audits = report.get("lifecycle_fallback_ids")
+    attempts = report.get("first_attempts")
+    if (not isinstance(done, list) or not isinstance(audits, list)
+            or not all(type(i) is int and i > 0 for i in done + audits)
+            or done != batch["full_review_ids"] or not 1 <= len(audits) == len(tasks) <= 2
+            or set(audits) != tasks.keys() or not set(audits) <= set(done)
+            or tasks.keys() & set(batch["selected_ids"] + batch.get("media_extension_ids", []))
+            or not isinstance(attempts, dict) or type(attempts.get("started")) is not int
+            or not SMALL_PASS <= attempts["started"] <= len(done) - len(audits)):
+        return False
+    for row in hosted["materials"]:
+        sequence = tasks[row["raw_item_id"]]
+        exhausted = (row.get("status") == "human_review"
+                     and row.get("reason") == "selection_ungrounded_evidence"
+                     and row.get("lifecycle_reason") == "attempt_budget_exhausted"
+                     and sequence == ["rank", "rank"])
+        if (row.get("settled_for_queue") is not True or row.get("lifecycle_state") != "blocked"
+                or sequence not in (["rank"], ["rank", "rank"])
+                or not (exhausted or _assigned_decision(row, tasks, allow_rank_retry=True))):
+            return False
+    # Единственные ошибки в журнале — уже сверенные 5xx перепроверок.
+    primary = calls[:-hosted["model_calls"]]
+    order = [call.get("task") for call in primary]
+    last_failure = max(i for i, call in enumerate(primary) if call.get("status") == "failed")
+    return (all(call.get("provider") == "gemini" for call in primary)
+            and order[0] == "batch_preselect" and order.count("batch_preselect") == 1
+            and order.count("audit_rejection") == len(audits)
+            and order[last_failure + 1:].count("rank") >= attempts["started"])
+
+
 def _closed_after_last_attempt(error: dict[str, Any], row: dict[str, Any],
                                tasks: dict[int, list[str]]) -> bool:
     """Резерв закончил проверку после последней первичной попытки. Блокировка остаётся."""
@@ -1762,6 +1802,10 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
         if (quota is not None or not failures or any(f != "http_error_5xx" for f in failures)
                 or not _separate_audits(report, calls, hosted, tasks, audit_failures)):
             return "audit_unconfirmed"
+    if (audit_failures and not failures and not errors and not expected and quota is None
+            and released is None and not invalid_order
+            and _only_audits_settled(report, calls, hosted, tasks)):
+        return "audit_settled"
     if not failures or failures != expected:
         return "failure_mismatch"
     # Сравнение всей группы не занимает место отдельной темы.
