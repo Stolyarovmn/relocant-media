@@ -1935,6 +1935,10 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
     records = {row.task_key: row for row in session.scalars(select(SchedulerRun).where(
         SchedulerRun.city == city, SchedulerRun.task_type == TASK_TYPE,
     ).order_by(SchedulerRun.id))}
+    if city == "belgrade" and raw_ids is None:
+        from relocant_media.services.media_queue import release_orphans
+
+        release_orphans(records, now=now)
     for record in records.values():
         if (record.status != "blocked"
                 or raw_ids is not None and record.details.get("raw_item_id") not in raw_ids):
@@ -1966,8 +1970,7 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
         row[0].id: (row[0], row[1], row[2], row[3])
         for row in session.execute(query.order_by(RawItem.id))}
     reviews = _owner_reviews(session)
-    review_ids = {row.payload.get("raw_item_id") for row in reviews
-                  if type(row.payload.get("raw_item_id")) is int}
+    review_ids = {key for row in reviews if type(key := row.payload.get("raw_item_id")) is int}
     from relocant_media.services.editorial import ReviewedEventInputs, _reviewed_event_candidates
     from relocant_media.services.policy_reassessment import reassessment_route
 
@@ -2034,6 +2037,16 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
                     first_deadlines[raw_id] = min(deadline, event_end)
             else:
                 excluded.add(raw_id)
+        if city == "belgrade" and raw_ids is None and len(first_deadlines) > 1:
+            from relocant_media.services.media_queue import group_waiting
+
+            grouped = group_waiting(cache, first_deadlines, now=now, protected=review_ids)
+            if grouped:
+                excluded.update(grouped)
+                blocked.extend(sorted(grouped))
+                due = [key for key in due if key not in grouped]
+                for key in grouped:
+                    first_deadlines.pop(key)
     finally:
         session.info.pop("material_lifecycle_cache", None)
     session.flush()

@@ -1,4 +1,4 @@
-"""Оценка открытых СМИ до полного разбора. Изменяется только порядок попыток."""
+"""Отбор открытых СМИ до индивидуального разбора с проверкой версии и условий."""
 
 import hashlib
 import os
@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.jev import jev_enabled
 from relocant_media.ai.jev_media import MAX_ITEMS, _excerpt, evaluate
+from relocant_media.domain.media_copies import article_text
 from relocant_media.domain.media_triage import (
     MediaItem,
     _clean,
@@ -20,6 +21,9 @@ from relocant_media.domain.media_triage import (
     can_defer_media,
 )
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS
+from relocant_media.services.material_lifecycle import _fingerprint as raw_fingerprint
+from relocant_media.services.material_lifecycle import _owner_reviews
+from relocant_media.services.media_queue import close_screened
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 
 _HOSTS = {
@@ -57,7 +61,8 @@ def _article(item: RawItem, source: Source) -> tuple[str, dict[str, str]] | None
             or not _public(item.url, domain)
             or item.canonical_url and not _public(item.canonical_url, domain)):
         return None
-    title, lead = _excerpt(item.title, 160), _excerpt(item.body, 280)
+    title = _excerpt(item.title, 160)
+    lead = _excerpt(article_text(item.source_id, item.body), 280)
     if not title or not lead:
         return None
     return _fingerprint(source.id, item.id, title, lead), {"title": title, "lead": lead}
@@ -79,6 +84,9 @@ class MediaPanel:
         self.noise_only: set[int] = set()
         self.statements: set[int] = set()
         self.past: dict[str, dict[str, str]] = {}
+        self.past_ids: dict[str, int] = {}
+        self.fingerprints: dict[int, str] = {}
+        self.confirmed: dict[str, str] = {}
         self.noise: set[str] = set()
         self.screening: dict[str, str | None] = {}
         self.held: set[str] = set()
@@ -110,6 +118,7 @@ class MediaPanel:
             elif can_defer_media(row, noise=True):
                 self.noise_only.add(row.key)
         self.items[row.key] = article
+        self.fingerprints[row.key] = raw_fingerprint(item)
 
     def _recent(self, session: Session, now: datetime) -> None:
         # Только те же открытые источники. Отправляем фрагмент первоисточника,
@@ -132,6 +141,8 @@ class MediaPanel:
         for item, source in rows:
             if item.id not in self.items and (article := _article(item, source)):
                 self.past[article[0]] = article[1]
+                self.past_ids[article[0]] = item.id
+                self.fingerprints[item.id] = raw_fingerprint(item)
 
     def _matches(self, keys: list[int]) -> list[str]:
         # Похожий заголовок только формирует пару для Jev, не решает исход.
@@ -144,6 +155,14 @@ class MediaPanel:
             if similarity >= 0.35:
                 ranked.append((similarity, digest))
         return [digest for _, digest in sorted(ranked, reverse=True)[:4]]
+
+    def _replace_flags(self, signals: dict[str, bool]) -> None:
+        # Не смешиваем решение одного пакета с проверкой версии из другого.
+        for digest in signals:
+            self.confirmed.pop(digest, None)
+            self.screening.pop(digest, None)
+            self.noise.discard(digest)
+        self.flags.update(signals)
 
     def restore(self, history: list[dict[str, Any]], *, session: Session,
                 now: datetime | None = None) -> None:
@@ -158,12 +177,16 @@ class MediaPanel:
             if not isinstance(panel, dict) or panel.get("version") != _VERSION:
                 continue
             signals = _read_flags(panel.get("signals"))
-            self.flags.update(signals)
+            self._replace_flags(signals)
             checks = panel.get("screening")
             stats = panel.get("stats")
             if (isinstance(checks, dict) and len(checks) <= MAX_ITEMS
                     and isinstance(stats, dict) and stats.get("status") == "ok"
                     and stats.get("controls_passed") == 18):
+                full = panel.get("screened_fingerprints")
+                if isinstance(full, dict) and len(full) <= MAX_ITEMS:
+                    self.confirmed.update({k: v for k, v in full.items()
+                                           if k in signals and isinstance(v, str)})
                 for digest, partner in checks.items():
                     if digest in signals:
                         marked.add(digest)
@@ -212,7 +235,8 @@ class MediaPanel:
                 if (type(item_id) is not int or not isinstance(source, str)
                         or not isinstance(title, str) or not isinstance(body, str)):
                     continue
-                digest = _fingerprint(source, item_id, _excerpt(title, 160), _excerpt(body, 280))
+                digest = _fingerprint(source, item_id, _excerpt(title, 160),
+                                      _excerpt(article_text(source, body), 280))
                 if versions.get(item_id) != digest or not isinstance(outcome, dict):
                     continue
                 passed = delivery == "sent" or (
@@ -253,7 +277,9 @@ class MediaPanel:
 
     def score(self, pool: list[dict[str, Any]]) -> None:
         # История содержит только новые ответы. Повторное чтение не продлевает срок.
-        fresh = [k for k, (digest, _) in self.items.items() if digest not in self.flags]
+        fresh = [k for k, (digest, _) in self.items.items()
+                 if digest not in self.flags or (digest in self.confirmed
+                     and self.confirmed[digest] != self.fingerprints[k])]
         self.stats.update(eligible=len(self.items), cached=len(self.items) - len(fresh))
         if not fresh or self.cached_only:
             return
@@ -284,9 +310,12 @@ class MediaPanel:
             signals = {self.items[k][0]: flag for k, flag in zip(keys, flags, strict=True)}
             self.record["signals"] = signals
             self.record["versions"] = {str(k): self.items[k][0] for k in keys}
-            self.flags.update(signals)
+            self._replace_flags(signals)
             self.stats["positive"] = sum(flags)
             if stats.get("controls_passed") == 18:
+                fingerprints = {self.items[k][0]: self.fingerprints[k] for k in keys}
+                self.confirmed.update(fingerprints)
+                self.record["screened_fingerprints"] = fingerprints
                 digests = known + [self.items[k][0] for k in keys]
                 checks = {digests[i]: digests[other] if other is not None else None
                           for i, other in screening.items() if i >= len(known)}
@@ -298,18 +327,18 @@ class MediaPanel:
             self.ready = False
             self.stats.update(status="unavailable", ready=0)
 
-    def screen(self, pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Пропустить один дорогой отбор, без изменения статуса и срока новости."""
+    def decisions(self, protected: set[int]) -> dict[int, tuple[str, int | None, bool]]:
+        """Решения по всей оценённой части очереди, включая темы за пределами окна."""
         if (not self.assist or self.stats.get("useful_held") or self.stats.get("useful_marked")
                 or self.stats.get("status") not in ("ok", "empty", "cached_only")):
-            return pool
-        present = {self.items[k][0]: k for row in pool
-                   if (k := row["raw_item_id"]) in self.items}
-        candidates: list[tuple[str, str | None]] = []
+            return {}
+        present = {digest: key for key, (digest, _) in self.items.items()}
+        result: dict[int, tuple[str, int | None, bool]] = {}
         leaders = {v for v in self.screening.values() if v in present}
         for digest, key in present.items():
             movable = key in self.deferrable or (digest in self.noise and key in self.noise_only)
-            if (not movable or digest in self.held
+            if (not movable or key in protected
+                    or self.confirmed.get(digest) != self.fingerprints[key]
                     or (digest not in self.screening and digest not in self.noise)
                     or digest in leaders or self.flags.get(digest) is not False):
                 continue
@@ -321,28 +350,37 @@ class MediaPanel:
                     continue
                 if _numbers(self.items[key][1]) != _numbers(leader):
                     continue
-            candidates.append((digest, partner))
-        repeats = sum(other is not None for _, other in candidates)
-        other_count = sum(d in self.noise for d, _ in candidates)
-        self.stats.update(repeat_candidates=repeats, noise_candidates=other_count,
-                          politics_candidates=len(candidates)-repeats-other_count)
-        # Сначала освобождаем места, которых занято больше. Десятку не сокращаем.
-        repeat_first = repeats * 2 >= len(candidates)
-        candidates.sort(key=lambda pair: ((pair[1] is not None) == repeat_first,
-                                          self.movable[present[pair[0]]]), reverse=True)
-        slots = min(MAX_PRIMARY_ITEMS, max(0, len(pool) - MAX_PRIMARY_ITEMS))
-        held = dict(candidates[:slots])
-        if not held:
-            return pool
-        self.record["held"] = list(held)
-        self.held.update(held)
-        repeats = sum(other is not None for other in held.values())
-        other_count = len(self.noise.intersection(held))
-        self.stats.update(repeat_held=repeats, noise_held=other_count,
-                          history_held=sum(k in self.past for k in held.values() if k),
-                          politics_held=len(held)-repeats-other_count)
-        skip = {present[d] for d in held}
-        return [row for row in pool if row["raw_item_id"] not in skip]
+                other = present.get(partner, self.past_ids.get(partner))
+                if other is None or (partner in present
+                        and self.confirmed.get(partner) != self.fingerprints[other]):
+                    continue
+                result[key] = "jev_repeat", other, partner in self.past
+            else:
+                result[key] = ("jev_noise" if digest in self.noise else "jev_politics",
+                               None, False)
+        for kind in ("repeat", "noise", "politics"):
+            self.stats[kind + "_candidates"] = sum(
+                why == "jev_" + kind for why, _, _ in result.values())
+        return result
+
+    def apply(self, session: Session, *, now: datetime, protected: set[int]) -> set[int]:
+        decisions = self.decisions(protected)
+        if not decisions:
+            return set()
+        reviewed = {key for row in _owner_reviews(session)
+                    if type(key := row.payload.get("raw_item_id")) is int}
+        removed = set()
+        for key, (reason, partner, archive) in decisions.items():
+            if close_screened(session, key=key, now=now, fingerprint=self.fingerprints[key],
+                              reason=reason, partner=partner, archive=archive,
+                              partner_fingerprint=self.fingerprints.get(partner or 0),
+                              reviewed=reviewed):
+                removed.add(key)
+        for kind in ("repeat", "noise", "politics"):
+            self.stats[kind + "_closed"] = sum(
+                decisions[key][0] == "jev_" + kind for key in removed)
+        self.stats["not_confirmed"] = len(decisions) - len(removed)
+        return removed
 
     def compare(self, batch: dict[str, Any]) -> None:
         if batch.get("status") != "ranked" or self.stats.get("promoted"):

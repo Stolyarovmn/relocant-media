@@ -451,7 +451,10 @@ def _event_items(
     ).all()
 
     anchor_candidate = _candidate(anchor)
-    seen_sources = {anchor.source_id}
+    from relocant_media.services.media_queue import linked_sources
+
+    members.extend(linked_sources(session, anchor, anchor_source))
+    seen_sources = {raw.source_id for raw, _ in members}
     for item, source in rows:
         if item.source_id in seen_sources:
             continue

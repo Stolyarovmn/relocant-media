@@ -1,4 +1,4 @@
-"""Jev не принимает редакционных решений и не получает приватных полей."""
+"""Предварительный отсев Jev и изоляция приватных полей."""
 
 import json
 from datetime import UTC, datetime, timedelta
@@ -38,7 +38,7 @@ def item(i, movable=True):
                      False, movable)
 
 
-def test_negation_in_commentary_only_allows_confirmed_noise_to_yield_once():
+def test_negation_in_commentary_only_allows_confirmed_noise():
     panel = MediaPanel(assist=True, cached_only=True)
     rows = [
         ("Mišljenje komentatora", "Želi da ne bude u centru pažnje."),
@@ -55,15 +55,15 @@ def test_negation_in_commentary_only_allows_confirmed_noise_to_yield_once():
         raw.title, raw.body = title, lead
         panel.include(MediaItem(i, title, lead, item(i).deadline, False, i != 6), raw, source())
         digest = panel.items[i][0]
+        panel.confirmed[digest] = panel.fingerprints[i]
         panel.flags[digest] = False
         if i == 5:
             panel.screening[digest] = None
         else:
             panel.noise.add(digest)
-    pool = [{"raw_item_id": i} for i in range(1, 16)]
-    assert panel.screen(pool) == pool[1:]
-    assert panel.stats["noise_held"] == 1
-    assert panel.screen(pool) == pool
+    assert panel.decisions(set()) == {1: ("jev_noise", None, False)}
+    assert panel.stats["noise_candidates"] == 1
+    assert not panel.decisions({1})
 
 
 def test_scopes_and_switches(monkeypatch):
@@ -136,7 +136,7 @@ def history(good=True):
                           "version": 3, "versions": versions}}
 
 
-def test_early_screen_keeps_changes_and_does_not_repeat_deferral(monkeypatch, outcomes):
+def test_early_screen_keeps_changes_and_rechecks_full_versions(monkeypatch, outcomes):
     yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
            "noise_statement", "politics_statement", "city_concert", "repeat_0",
            "politics_2", "noise_2", "politics_3", "noise_3", "politics_4", "noise_4"}
@@ -168,28 +168,28 @@ def test_early_screen_keeps_changes_and_does_not_repeat_deferral(monkeypatch, ou
         panel.score(pool)
         return panel
 
-    def removed(panel, rows=pool):
-        kept = panel.screen(rows)
-        return {r["raw_item_id"] for r in rows if r not in kept}
+    def removed(panel):
+        return set(panel.decisions(set()))
 
     panel = read()
-    assert not removed(panel, pool[:10])
+    assert not panel.decisions({2, 3})
     assert removed(panel) == {2, 3}
-    assert panel.stats["repeat_held"] == panel.stats["politics_held"] == 1
-    assert not removed(read(history=[{"jev_media": panel.record}]))
+    assert panel.stats["repeat_candidates"] == panel.stats["politics_candidates"] == 1
+    assert removed(read(history=[{"jev_media": panel.record}])) == {2, 3}
     assert calls == [14]
     assert not removed(read(assist=False))
     assert removed(read(figures=True)) == {3}
     record = read().record
     assert removed(read(history=[{"jev_media": record}], changed=True)) == {3}
-    assert removed(read(history=[{"jev_media": record}]), pool[1:]) == {3}
+    record.pop("screened_fingerprints")
+    assert not removed(read(history=[{"jev_media": record}]))
     yes.add("update_1")  # новые сведения о той же теме, включая заявление
     assert not removed(read())
     yes.remove("update_1")
     yes.add("politics_measure")
     assert not removed(read())
     public = _triage_counts({"jev_media": panel.record}, [])["jev_media"]
-    assert public["politics_held"] == public["repeat_held"] == 1
+    assert public["politics_candidates"] == public["repeat_candidates"] == 1
     assert "screening" not in public and "held" not in public
 
 
@@ -287,13 +287,15 @@ def test_jev_marks_archive_repeat_and_opinions_within_one_request(monkeypatch, o
 
     monkeypatch.setattr(jev_media, "_request", request)
     panel = run([])
-    assert panel.screen(pool) == pool[3:]
-    assert panel.stats["history_held"] == panel.stats["noise_held"] == 1
-    assert panel.stats["politics_held"] == 1 and panel.stats["current_items"] == 23
+    assert panel.decisions(set()) == {
+        1: ("jev_repeat", 50, True), 2: ("jev_politics", None, False),
+        3: ("jev_noise", None, False)}
+    assert panel.stats["repeat_candidates"] == panel.stats["noise_candidates"] == 1
+    assert panel.stats["politics_candidates"] == 1 and panel.stats["current_items"] == 23
     assert "Opozicija" not in json.dumps(panel.record)
-    assert run([{"jev_media": panel.record}]).screen(pool) == pool
+    assert run([{"jev_media": panel.record}]).decisions(set()) == panel.decisions(set())
     assert len(calls) == 1
-    assert run([], assist=False).screen(pool) == pool
+    assert not run([], assist=False).decisions(set())
     prior.ingested_at = NOW - timedelta(days=3)
     outcomes.commit()
     assert not run([{"jev_media": panel.record}]).past
