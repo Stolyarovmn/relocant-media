@@ -15,6 +15,7 @@ LARGE_QUEUE = 10
 MAX_EXTRA_PASSES = 3
 SERIES_WINDOW = timedelta(minutes=22)
 URGENT_RECOVERY_WINDOW = timedelta(minutes=25)
+RESERVE_START_GRACE = timedelta(minutes=1)
 PASS_DELAY = timedelta(minutes=4)
 
 
@@ -62,6 +63,11 @@ def series_due(series: object, full: datetime, intake: datetime, now: datetime) 
         return False
     delay = timedelta(minutes=10) if probe else PASS_DELAY
     window = URGENT_RECOVERY_WINDOW if recovery else SERIES_WINDOW
+    # Приём должен завершиться в обычном окне. Даём следующему заданию
+    # Actions минуту на запуск только для уже назначенного последнего пакета GPT.
+    if (kind == "reserve_after_recheck" and intake < full + window
+            and now - intake <= PASS_DELAY):
+        window += RESERVE_START_GRACE
     return (last.tzinfo is not None and full <= last < intake <= now
             and (not after_reserve or (full < last and now - full >= timedelta(minutes=10)))
             and (not recovery or timedelta(minutes=10) <= last - full < SERIES_WINDOW - PASS_DELAY)
