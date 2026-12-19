@@ -1473,12 +1473,13 @@ def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: in
     return True
 
 
-def small_queue_audit_recovered(report: dict[str, Any], calls: list[Any]) -> bool:
-    """Один сбой проверки, успешная следующая проверка и закрытие именно этого отказа."""
+def small_queue_recovered(report: dict[str, Any], calls: list[Any], *,
+                          primary_error_id: int | None = None) -> bool:
+    """Сверить весь пакет после единственного сбоя проверки или первичной обработки."""
     available = available_events(report)
     if (available is None or not 0 <= available < SMALL_PASS or not isinstance(calls, list)
             or not 0 < len(calls) < 200 or not all(isinstance(c, dict) for c in calls)
-            or report.get("processing_errors") != []
+            or (primary_error_id is None and report.get("processing_errors") != [])
             or any(report.get(k) for k in (
                 "queue_only", "submissions_only", "scope_limited", "quota_deferred_count",
                 "quota_fallback_ids", "gpt_deferred_count", "scheduled_audit_retry_ids",
@@ -1494,15 +1495,27 @@ def small_queue_audit_recovered(report: dict[str, Any], calls: list[Any]) -> boo
     if (not _complete_reserve(hosted, tasks)
             or rows[0].get("settled_for_queue") is not True
             or rows[0].get("lifecycle_state") != "blocked"
-            or not _assigned_decision(rows[0], tasks, allow_rank_retry=True)
-            or report.get("lifecycle_fallback_ids") != list(tasks)
-            or not _confirmed_audits(report, rows, 1, tasks, set())):
+            or not _assigned_decision(rows[0], tasks, allow_rank_retry=True)):
         return False
     done = report.get("processed_raw_item_ids")
     batch = report.get("batch_preselection")
     if (not isinstance(done, list) or not isinstance(batch, dict)
-            or not 2 <= len(done) <= MIXED_PASS or not all(type(i) is int and i > 0 for i in done)
-            or len(set(done)) != len(done) or batch.get("full_review_ids") != done):
+            or not all(type(i) is int and i > 0 for i in done) or len(set(done)) != len(done)):
+        return False
+    selected = batch.get("full_review_ids")
+    if (not isinstance(selected, list) or not 2 <= len(selected) <= MAX_PRIMARY_ITEMS
+            or not all(type(i) is int and i > 0 for i in selected)):
+        return False
+    if primary_error_id is not None:
+        # Вызывается только после recovered_response и resolved_by_reserve.
+        # В отличие от перепроверки, первичная ошибка вынесена из processed.
+        return (list(tasks) == [primary_error_id] and primary_error_id not in done
+                and not report.get("deferred_audit_ids")
+                and report.get("lifecycle_fallback_ids", []) in ([], [primary_error_id])
+                and selected.count(primary_error_id) == 1
+                and [i for i in selected if i != primary_error_id] == done)
+    if (selected != done or report.get("lifecycle_fallback_ids") != list(tasks)
+            or not _confirmed_audits(report, rows, 1, tasks, set())):
         return False
     primary = calls[:-hosted["model_calls"]]
     if any(c.get("provider") != "gemini" or not c.get("task") for c in primary):

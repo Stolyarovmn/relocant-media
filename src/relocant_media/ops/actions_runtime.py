@@ -1165,7 +1165,7 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
                     report, calls, primary["raw_item_id"]))):
             return False, "fallback_unconfirmed"
     elif calls is not None and _failed_calls(calls):
-        if series or not queue_cadence.small_queue_audit_recovered(report, calls):
+        if series or not queue_cadence.small_queue_recovered(report, calls):
             return False, "model_or_observation_failure"
         audit_recovered = True
     materials = hosted.get("materials", [])
@@ -1216,17 +1216,20 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
         audits = report.get("remaining_audit_count")
         due = report.get("remaining_due_count")
         processed = report.get("processed_raw_item_ids")
-        if (not series and not claims_recovered and failed_id is None and available >= 0
+        recovered = audit_recovered or (
+            reason == "recovered_gemini_5xx" and failed_id is not None and calls is not None
+            and queue_cadence.small_queue_recovered(report, calls, primary_error_id=failed_id))
+        clean = (failed_id is None and available >= 0 and not report.get("fallback_required")
+                 and hosted.get("status") in ("no_pending_candidates", "not_configured"))
+        if (not series and not claims_recovered and (clean or recovered)
                 and type(audits) is int and type(due) is int and SMALL_PASS <= audits <= due
                 and not report.get("submissions_only") and not report.get("scope_limited")
                 and not report.get("gpt_deferred_count")
-                and (audit_recovered or (not report.get("fallback_required")
-                     and hosted.get("status") in ("no_pending_candidates", "not_configured")))
                 and batch.get("status") in ("ranked", "not_needed")
                 and isinstance(processed, list) and 0 < len(processed) <= MAX_PRIMARY_ITEMS
                 and all(type(i) is int and i > 0 for i in processed) and calls
                 and any(call.get("provider") == "gemini" for call in calls)):
-            return True, "recovered_audit_backlog" if audit_recovered else "rejection_audit_backlog"
+            return True, "recovered_audit_backlog" if recovered else "rejection_audit_backlog"
         if audit_recovered:
             return False, "model_or_observation_failure"
         return False, "insufficient_backlog"
