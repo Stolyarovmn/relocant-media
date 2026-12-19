@@ -1467,6 +1467,49 @@ def _closed_ranking_report():
     return report, calls
 
 
+def test_recovered_primary_rank_keeps_audits_moving_with_no_fresh_backlog(tmp_path):
+    report, calls = _closed_ranking_report()
+    selected = [8, 9, 7, 10, 11, 12, 13, 14]
+    report.update(remaining_eligible_count=0, remaining_audit_count=20, remaining_due_count=20,
+                  processed_raw_item_ids=[8, 9, 10, 11, 12, 13, 14], fallback_required=True,
+                  batch_preselection={"status": "not_needed", "full_review_ids": selected})
+    hosted = report["hosted_gpt_fallback"]
+    hosted["packet_sizes"] = [1]
+    row = hosted["materials"][0]
+    row.update(call_offset=0, call_count=1, settled_for_queue=True)
+    audit = dict(calls[1], task="audit_rejection")
+    failed, success, reserve = calls
+    calls = [audit, audit, failed, *[success] * 4, audit, reserve]
+
+    def schedule(data=report, log=calls, quota=None):
+        (tmp_path / "server-report.json").write_text(json.dumps(data))
+        ready = {}
+        decision = runtime._schedule_queue(
+            ready, tmp_path, queue_only=False, calls=log, quota=quota)
+        assert "queue_series" not in ready
+        return decision
+
+    assert schedule() == (True, "recovered_audit_backlog")
+    report["processing_errors"][0]["excluded_from_queue"] = True
+    assert schedule() == (True, "recovered_audit_backlog")
+    assert not schedule(quota={"reports": [{}]})[0]
+    assert not schedule(log=[failed, audit, reserve])[0]
+    assert not schedule(log=[failed, failed, success, reserve])[0]
+    for changes in (
+        {"remaining_audit_count": 4}, {"remaining_due_count": 1},
+        {"processed_raw_item_ids": selected}, {"deferred_audit_ids": [7]},
+        {"lifecycle_fallback_ids": [11]}, {"scope_limited": True},
+        {"scheduled_audit_retry_ids": [8]}, {"extension_stop": "quota"},
+        {"batch_preselection": {"status": "not_needed", "full_review_ids": selected[:-1]}},
+        {"batch_preselection": {"status": "not_needed", "full_review_ids": selected + [7]}},
+    ):
+        assert not schedule({**report, **changes})[0], changes
+    for changes in ({"settled_for_queue": False}, {"raw_item_id": 11}, {"call_count": 2},
+                    {"lifecycle_state": "waiting"}):
+        assert not schedule(dict(report, hosted_gpt_fallback={
+            **hosted, "materials": [{**row, **changes}]}))[0]
+
+
 @pytest.mark.parametrize("problem", [
     "other_reason", "waiting", "pending_preparation", "no_rank", "no_recovery",
     "repeated_failure", "other_card", "delivery", "no_decision", "different_task",
