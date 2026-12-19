@@ -31,7 +31,11 @@ from relocant_media.ops.material_errors import (
     lifecycle_at_error,
     material_failure,
 )
-from relocant_media.ops.queue_cadence import quota_spare_target, verified_deferred_media
+from relocant_media.ops.queue_cadence import (
+    quota_spare_target,
+    verified_deferred_media,
+    verified_unselected,
+)
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
@@ -310,9 +314,20 @@ def _older_media(pool: list[dict[str, Any]], deadlines: dict[int, datetime],
              and row["source"].get("high_risk") is False]
     if len(fresh) < 2 * MIXED_PASS:
         return []
-    return sorted((row["raw_item_id"] for row in fresh
-                   if deadlines[row["raw_item_id"]] > until + MEDIA_LOOKAHEAD),
-                  key=lambda key: (deadlines[key], key))
+    ordered = sorted((row["raw_item_id"] for row in fresh
+                      if deadlines[row["raw_item_id"]] > until + MEDIA_LOOKAHEAD),
+                     key=lambda key: (deadlines[key], key))
+    # Первое место остаётся за самой старой темой. Второе при равном сроке
+    # может достаться впервые показанной, даже если модель отложила обе.
+    unseen = {row["raw_item_id"] for row in fresh if row.get("deadline_new") is True}
+    if ordered and unseen and ordered[0] not in unseen:
+        for i, key in enumerate(ordered[1:], 1):
+            if deadlines[key] != deadlines[ordered[0]]:
+                break
+            if key in unseen:
+                ordered.insert(1, ordered.pop(i))
+                break
+    return ordered
 
 
 def _comparison_media(
@@ -529,6 +544,14 @@ def run_cycle(
                     ).order_by(SchedulerRun.id.desc()).limit(1))
             if queue_only:
                 heartbeat["queue_only"] = True
+                if queue_check and previous and previous.get("queue_first"):
+                    # В пробе нет повторов. Не возвращаем туда ошибки прошлой
+                    # десятки даже при изменении допуска к моменту старта.
+                    errors = previous.get("processing_errors")
+                    if isinstance(errors, list):
+                        isolated.update(row["raw_item_id"] for row in errors
+                                        if isinstance(row, dict)
+                                        and type(row.get("raw_item_id")) is int)
                 if previous and (failed := isolated_material_error(previous)) is not None:
                     isolated.add(failed)
                     heartbeat["queue_isolated_raw_item_id"] = failed
@@ -593,6 +616,8 @@ def run_cycle(
                     source_priorities=candidate_priorities() if candidate_priorities else None)
             if media_triage:
                 heartbeat["media_triage"] = media_triage
+            first_comparison = {row["raw_item_id"] for row in manifest["candidates"]
+                                if row.get("deadline_new") is True}
             if discarded := manifest.get("freshness_discarded"):
                 heartbeat["queue_freshness_discarded"] = discarded
             gpt_waiting = False
@@ -716,6 +741,13 @@ def run_cycle(
                     recovery_pool = pool
                     pool = _recovery_pool(pool, older_media)
                 selected, audit = preselect(pool, batch_slots)
+                if "deadline_group" in media_triage:
+                    # Контрольная выборка и отсев Jev могут сузить исходный список.
+                    ranked = set()
+                    if audit.get("status") == "ranked":
+                        ranked.update(audit.get("selected_ids", []))
+                        ranked.update(audit.get("deferred_ids", []))
+                    media_triage["deadline_ranked"] = len(first_comparison & ranked)
                 if (not queue_check and not submissions_only and deadlines and offer_waiting_media
                         and gemini_preselection_phase({"batch_preselection": audit})
                         == "http_error_429"):
@@ -1021,12 +1053,14 @@ def run_cycle(
                     extra_started: set[int] = set()
                     media_started = 0
                     media_30m_started = 0
+                    deadline_started = 0
                     before_collection = aware_datetime(window["until"]) + NEXT_COLLECTION_WINDOW
                     for first_id in first_ids:
                         record = _read_record(session, first_id)
                         attempts = record.details.get("attempts") if record else None
                         if type(attempts) is int and attempts > 0:
                             started += 1
+                            deadline_started += int(first_id in first_comparison)
                             telegram_started += int(first_id in telegram_ids)
                             if first_id in extra_ids:
                                 extra_started.add(first_id)
@@ -1037,6 +1071,8 @@ def run_cycle(
                             if first_id in media_ids:
                                 media_started += 1
                                 media_30m_started += int(deadlines[first_id] <= before_collection)
+                    if "deadline_group" in media_triage:
+                        media_triage["deadline_started"] = deadline_started
                     telegram = collection.get("telegram_discovery")
                     if not queue_only and not submissions_only and isinstance(telegram, dict):
                         heartbeat["telegram_discovery"] = {
@@ -1114,6 +1150,40 @@ def run_cycle(
             pending_ids = lifecycle_fallback_items() if lifecycle_fallback_items else set()
             ordered = pending_ids if isinstance(pending_ids, list) else sorted(pending_ids)
             fallback_ids = ordered[:limit + len(extra_ids)]
+            # №24679. При 429 в конце дополнительного прохода не будет
+            # следующей позиции, на которой сработал бы обычный перенос.
+            # Заполняем свободные места первого пакета GPT. До захвата
+            # резервом это по-прежнему ожидание, без списания попытки.
+            if (queue_first and not queue_check and offer_waiting_media and deadlines
+                    and not quota_deferred and not fallback_ids and not isolated
+                    and "extension_stop" not in heartbeat
+                    and 0 < len(processing_errors) < SMALL_PASS
+                    and len(processed) + len(processing_errors) == MAX_PRIMARY_ITEMS
+                    and processing_errors[-1]["raw_item_id"]
+                    == manifest["candidates"][-1]["raw_item_id"]
+                    and processing_errors[-1].get("error_phase") == "http_error_429"
+                    and all(e["error_type"] == "GeminiWorkerError" for e in processing_errors)
+                    and all(e.get("scope") == "gemini_5xx" for e in processing_errors[:-1])
+                    and heartbeat["batch_preselection"].get("status") == "ranked"):
+                unselected = verified_unselected(heartbeat["batch_preselection"])
+                unselected.difference_update(processed, gpt_deferred, lifecycle_excluded, due_tail,
+                                             (e["raw_item_id"] for e in processing_errors))
+                urgent = [row for row in pool if row["raw_item_id"] in unselected
+                          and row["raw_item_id"] in deadlines
+                          and deadlines[row["raw_item_id"]] <= review_start + NEXT_COLLECTION_WINDOW
+                          and _public_media(row) and row["source"].get("auto_publish") is True
+                          and row["source"].get("high_risk") is False
+                          and not row.get("local_road_closure")]
+                offers = _offer_quota_tail(
+                    urgent, deadlines, slots=SMALL_PASS - len(processing_errors),
+                    review_end=review_end,
+                    clock=lambda: now + timedelta(seconds=monotonic() - cycle_started),
+                    offer=offer_waiting_media,
+                )
+                if offers:
+                    heartbeat["quota_media_tail_ids"] = offers
+                    quota_fallback.extend(offers)
+                    quota_deferred.update(offers)
             if (not queue_only and not submissions_only and close_window and deadlines
                     and offer_waiting_media and quota_fallback and not processing_errors
                     and not processed and gemini_preselection_phase(heartbeat) == "http_error_429"

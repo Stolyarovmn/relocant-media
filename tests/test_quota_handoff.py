@@ -48,6 +48,89 @@ def database(tmp_path):
     engine.dispose()
 
 
+@pytest.mark.parametrize("case", [
+    "late", "recovered", "invalid", "not_urgent", "too_late", "closed", "earlier", "unconfirmed",
+    "crowded",
+])
+def test_late_quota_in_extra_pass_uses_only_free_places_in_first_packet(
+        database, tmp_path, monkeypatch, case):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        stop = 57 if case == "crowded" else 22
+        for i in range(2, stop):
+            at = NOW - timedelta(minutes=stop + 23 - i)
+            session.add(RawItem(id=i, source_id=media.id, external_id=f"late-{i}",
+                title=f"Vest broj {i}", url=f"https://nova.rs/test/{i}/",
+                body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
+                ingested_at=at))
+            session.flush()
+            lifecycle_state(session, i, now=at)
+        session.commit()
+    calls = []
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW, fallback_enabled=True,
+        cooldown_remaining=lambda task: 60 if len(calls) == 10 and case != "recovered" else 0)
+    left = {"not_urgent": 31, "too_late": 3}.get(case, 9)
+    deadlines = {i: NOW + timedelta(minutes=left if i < 22 else 250) for i in range(2, stop)}
+
+    def prepare(key):
+        calls.append(key)
+        if len(calls) not in (4, 9 if case == "earlier" else 10):
+            return {"status": "skipped"}
+        error = worker.GeminiWorkerError()
+        if case != "unconfirmed":
+            error.call_started_at = NOW.isoformat()
+        error.phase = "http_error_5xx" if len(calls) == 4 else "http_error_429"
+        raise error
+
+    def choose(pool, n):
+        if case == "crowded":
+            pool = sorted(pool, key=lambda row: deadlines[row["raw_item_id"]])
+        return pool[:n], {"status": "ranked", "submitted_count": len(pool) + int(case == "invalid"),
+                          "selected_ids": [row["raw_item_id"] for row in pool[:n]],
+                          "deferred_ids": [row["raw_item_id"] for row in pool[n:]]}
+
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "late", now=NOW,
+        ingest=lambda: {"failures": 0, "queue_only": True, "queue_first": True},
+        process=lambda key: runtime.process(key, prepare), limit=10, continue_on_error=True,
+        newest_first=case == "crowded",
+        preselect=choose, freshness_timezone="Europe/Belgrade", close_window=False,
+        lifecycle_due=lambda: ([], set(deadlines) if case == "closed" and calls else {1}),
+        first_attempt_deadlines=lambda: deadlines,
+        offer_waiting_media=runtime.offer_waiting_media,
+    )
+    assert report["status"] == "PRIMARY_PARTIAL", report
+    assert len(calls) == report["first_attempts"]["started"] == 10
+    if case not in ("late", "crowded"):
+        assert "quota_fallback_ids" not in report
+        return
+    offered = report["quota_fallback_ids"]
+    assert len(offered) == 3 and set(offered).isdisjoint(calls)
+    if case == "crowded":
+        batch = report["batch_preselection"]
+        assert len(batch["protected_ids"]) + batch["submitted_count"] == 30
+        assert len(set(batch["deferred_ids"]) & set(range(2, 22))) == 5
+        assert set(offered) <= set(range(2, 22))
+    assert set(offered) <= set(report["batch_preselection"]["deferred_ids"])
+    with Session(database) as session:
+        packets = build_hosted_requests(
+            session, now=NOW, cycle_id=report["run_id"], current_only=True,
+            minimum_response_time=timedelta(minutes=5), selection=HostedSelection())
+        assert len(packets) == 1
+        assert {row["raw_item_id"] for row in packets[0]["candidates"]} == {
+            calls[3], calls[9], *offered}
+        for key in offered:
+            state = lifecycle_state(session, key, now=NOW)
+            assert state["attempts"] == state["fallback_attempts"] == 0
+
+
 @pytest.mark.parametrize("problem", [
     "none", "mixed", "order", "busy", "disabled", "unconfirmed",
     "comparison", "bad_ids", "quota",
@@ -863,6 +946,68 @@ def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
     assert hosted["status"] == "provider_quota_exceeded" and hosted["packet_sizes"] == [2]
     with pytest.raises(ValueError, match="сменился"):
         server_cycle._reserve_window(database, tmp_path / "again", origin)
+
+
+def test_rank_quota_after_closed_gemini_retry_only_takes_untouched_topics(tmp_path):
+    """№24574. Четыре 5xx и 429, одна из попыток закрыта ещё до сборки пакета."""
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    snapshot = {"state": "blocked", "reason": "fallback_deadline_exceeded",
+                "attempts": 2, "fallback_attempts": 0, "audit_attempts": 0}
+    errors = [{"raw_item_id": key, "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx", "scope": "gemini_5xx"} for key in range(1, 5)]
+    errors[0]["lifecycle_at_error"] = snapshot
+    errors.append({"raw_item_id": 5, "error_type": "GeminiWorkerError",
+                   "error_phase": "http_error_429"})
+    calls = [{"provider": "gemini", "task": name, "status": "completed"}
+             for name in ("batch_preselect", "rank", "rank", "rank")]
+    calls.extend({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": e["error_phase"]} for e in errors)
+    rows = []
+    for i, key in enumerate((3, 2, 4, 5)):
+        rows.append({"raw_item_id": key, "call_offset": 4*i, "call_count": 4,
+                     "status": "human_review", "reason": "policy_requires_human_review",
+                     "lifecycle_state": "blocked" if i < 3 else "waiting",
+                     "lifecycle_reason": "separate_publication_approval_required" if i < 3
+                     else "waiting_for_owner_review_preparation"})
+        calls.extend({"provider": "openai", "task": t, "status": "completed"}
+                     for t in ("rank", "claims", "verify", "draft"))
+    hosted = {"status": "processed", "materials": rows, "omitted": {"1": "not_pending"},
+              "packet_sizes": [4], "model_calls": 16}
+    report = {"run_id": 24574, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 124,
+              "gpt_deferred_count": 0, "processed_raw_item_ids": [6, 7, 8],
+              "processing_errors": errors, "hosted_gpt_fallback": hosted,
+              "batch_preselection": {"status": "ranked", "submitted_count": 29,
+                  "selected_ids": [2, 7, 3, 4, 8, 5], "media_extension_ids": [9, 10],
+                  "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 32))}}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": NOW.isoformat(), "finished_at": NOW.isoformat()}
+    assert _schedule_queue(state, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    assert state["queue_series"]["target"] == [24574, *range(11, 21)]
+    # Если лимит достигнут на следующем шаге, проверяем и оценку перед ним,
+    # и завершение черновика именно этой темы.
+    claims = [*calls[:8], {"provider": "gemini", "task": "rank", "status": "completed"},
+              {**calls[8], "task": "claims"}, *calls[9:]]
+    assert reserve_target(report, claims) == state["queue_series"]["target"]
+    for index, task in ((4, "verify"), (8, "draft"), (-1, "repair_draft")):
+        changed = claims.copy()
+        changed[index] = {**changed[index], "task": task}
+        assert not reserve_target(report, changed)
+    for change in ({"state": "waiting"}, {"reason": "processing_error"}, {"attempts": 1},
+                   {"fallback_attempts": 1}, {"audit_attempts": False}):
+        errors[0]["lifecycle_at_error"] = {**snapshot, **change}
+        assert not reserve_target(report, calls)
+    errors[0]["lifecycle_at_error"] = snapshot
+    for change in ({"omitted": {"2": "not_pending"}}, {"omitted": {"1": "deadline"}},
+                   {"packet_sizes": [5]}, {"stop_reason": "call_budget"}, {"model_calls": 15}):
+        assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    for change in ({"queue_only": True}, {"deferred_audit_ids": [6]},
+                   {"lifecycle_fallback_ids": [1]}, {"scheduled_audit_retry_ids": [7]}):
+        assert not reserve_target({**report, **change}, calls)
+    assert not reserve_target(report, calls[1:])
+    assert not reserve_target(report, calls[:-1])
 
 
 def test_rank_quota_with_expired_positions_preserves_fresh_reserve(tmp_path):

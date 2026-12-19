@@ -181,6 +181,71 @@ def test_jev_removed_for_all_passes_and_record_preserved(db):
         assert data["reason"] == "jev_noise" and data["attempts"] == 0
 
 
+@pytest.mark.parametrize("tail", [
+    "", " Pregled u klinici.", " Pomoć za porodice.", " Nova radna dozvola.",
+    " Obustavljen saobraćaj.", " Упозорење на опасност.", " Zdravlje pacijenata.",
+])
+def test_jev_advice_uses_context_only_for_noise_and_checks_whole_article(db, tail):
+    raw = news(2, "Pet navika srećnih ljudi",
+               "Može vam pomoći da sebi dozvolite da uživate. "
+               "To je povezano sa zdravljem mozga. " + LEAD * 8 + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = evaluated(db, raw)
+    digest = panel.items[2][0]
+    panel.noise.clear()
+    panel.screening[digest] = None
+    assert not panel.decisions(set())
+    panel.screening.clear()
+    panel.noise.add(digest)
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
+@pytest.mark.parametrize("tail", [
+    "", " Tokom boravka u Srbiji.", " Privremeni boravak u Skoplju.",
+    " Otvoreni su dosijei.", " Pretnja građanima.", " Rok za registraciju.",
+    " Strancima je potreban pasoš.", " Promena zakona.", " Нове дозволе.",
+    " Kvar bezbednosnog sistema.", " Otvoren je šalter.", " Tokom boravka u inostranstvu.",
+])
+def test_jev_visit_is_not_a_residency_change(db, tail):
+    raw = news(2, "Opozicija o radu parlamenta",
+               "Tokom boravka u Skoplju kritikovao je bezbednosne službe. "
+               "Govorio je o zakonskoj i ustavnoj ulozi. " + LEAD * 8 + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = evaluated(db, raw)
+    assert not panel.decisions(set())
+    panel.noise.clear()
+    panel.screening[panel.items[2][0]] = None
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
+@pytest.mark.parametrize("tail", ["", " Bez vode u petak.", " Rastu cene karata.",
+                                  " Odluka o boravku stranaca.", " Prevoz ne radi.",
+                                  " Отказан је скуп.", " Rok za prijavu je sutra."])
+def test_political_idiom_does_not_mask_literal_impact_in_full_text(db, tail):
+    title = "Premijer o tome kako se vodi država"
+    lead = "Платио је политичку цену." + LEAD * 8
+    raw = news(2, title, lead + tail)
+    db.add(raw)
+    sweep(db)
+    panel = MediaPanel(assist=True, cached_only=True)
+    panel.include(MediaItem(2, title, lead[:280], NOW + timedelta(hours=4), False, True),
+                  raw, db.get(Source, raw.source_id))
+    digest = panel.items[2][0]
+    panel.confirmed[digest] = panel.fingerprints[2]
+    panel.flags[digest] = False
+    panel.noise.add(digest)
+    assert not panel.decisions(set())
+    panel.noise.clear()
+    panel.screening[digest] = None
+    assert panel.decisions(set()) == {2: ("jev_politics", None, False)}
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
 def test_real_impact_beyond_excerpt_overrides_model(db):
     raw = news(2, body=LEAD * 10 + " Važna izmena saobraćaja.")
     db.add(raw)

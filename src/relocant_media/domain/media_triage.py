@@ -52,12 +52,59 @@ def _statement(title: str, text: str, original: str) -> bool:
                 and not _IMPACT.search(text) and not _service(title, text))
 
 
-def can_defer_media(row: "MediaItem", *, noise: bool = False) -> bool:
+# Только устойчивые обороты. В той же статье может быть второе, буквальное
+# употребление слова. Его по-прежнему должны увидеть проверки ниже.
+_RHETORIC = re.compile(
+    r"\b(?:vodi (?:drzavu|drzava|kampanju|pregovore|razgovore|istragu|politiku)|"
+    r"politick(?:u cenu|a cena|e cene|oj ceni)|(?:kritik\w*|optuzb\w*) na racun|"
+    r"donosenje odluka(?= nec[eu] cekati\b)|donosio odluke(?= (?:kazao|pred nama)\b)|"
+    r"odluka(?= biramo coveka\b)|a ne povratak(?= u jedno)|ne kao jednog)\b"
+)
+
+# В тексте политического комментария отделяем название ведомства от угрозы,
+# визит от регистрации проживания. Заголовки и другие употребления сохраняем.
+_INSTITUTION = re.compile(
+    r"\b(?:bezbednosno (?:informativn\w* agencij\w*|obavestajn\w* sistem\w*)|"
+    r"bezbednosn\w* (?:sluzb\w*|sistem\w*)|zakonsk\w* (?:i ustavn\w* )?ulo(?:g\w*|zi)|"
+    r"tokom boravka(?= u (?!srbij|beograd|zemlj|inostranstv)\w+))\b"
+)
+_CIVIC_IMPACT = re.compile(
+    r"\b(?:privremen|staln|prebival|drzavljan|pasos|azil|migrac|granic|registrac|"
+    r"istek|vazenj|produz|dana\b|noci\b|mesec|policij|rizik|opasnost|pretnj|napad|"
+    r"kvar|incident|ugrozen|povred|vanredn|krsenj|nasilj|stanovnik|uzbun)"
+)
+
+# В бытовых советах «позволить себе» и «помочь вам» не являются выдачей
+# разрешения и выплатой пособия. Медицинские сообщения не разбираем как советы.
+_ADVICE = re.compile(r"\b(?:znakov\w*|navik\w*|savet\w*|nacin\w*)\b")
+_WELLBEING = re.compile(r"\b(?:srecn\w*|raspolozenj\w*|samopouzdanj\w*|zadovoljn\w*)\b")
+_CLINICAL = re.compile(
+    r"\b(?:lekar|doktor|medicin|pacijen|bolest|bolnic|terapij|ambulant|simptom|"
+    r"pregled|vakcin|hitn|lekov|klinik|obole|rizik|opasnost|tretman|savetovalist)"
+)
+_PERSONAL = re.compile(
+    r"\b(?:sebi dozvol\w* da|dozvol\w* sebi da|"
+    r"(?:moze|mogu) (?:nam|vam|ti|im) pomoci da|povezan\w* sa zdravljem mozga)\b"
+)
+
+
+def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = False) -> bool:
     """Практические изменения и опровержения не уступают место по оценке модели."""
     title = _clean(row.title)
-    text = title + " " + _clean(row.lead)
-    if (not row.movable or row.local or _IMPACT.search(text) or _service(title, text)
-            or _CHANGE.search(title)):
+    lead = _clean(row.lead)
+    text = title + " " + lead
+    if not row.movable or row.local or _CHANGE.search(title) or _service(title, text):
+        return False
+    if politics:
+        # Не образуем оборот на границе заголовка и статьи. Отрицания
+        # в самом заголовке и все признаки услуг проверяем без подстановки.
+        if not _CIVIC_IMPACT.search(text) and _POLITICS.search(text):
+            lead = _INSTITUTION.sub(" ", lead)
+        text = _RHETORIC.sub(" ", title) + " " + _RHETORIC.sub(" ", lead)
+    elif (noise and _ADVICE.search(title) and _WELLBEING.search(title)
+          and not _CLINICAL.search(text)):
+        text = title + " " + _PERSONAL.sub(" ", lead)
+    if _IMPACT.search(text):
         return False
     if not noise:
         return not _CHANGE.search(text)
@@ -148,6 +195,53 @@ def _history(runs: Iterable[dict[str, Any]]) -> tuple[set[int], Counter[int]]:
             if field == "deferred_ids" and batch.get("status") == "ranked":
                 deferred.update(unique)
     return seen, deferred
+
+
+def spread_deadline_group(
+    items: list[MediaItem], shortlist: list[int], history: list[dict[str, Any]], *,
+    group: set[int], target: int, preferred: set[int],
+) -> tuple[dict[int, int], set[int]]:
+    """Дать разным материалам с общим сроком хотя бы одно сравнение.
+
+    Не вытесняем более близкий срок, полезную местную тему или единственный
+    шанс новости с таким же сроком. У неудачного сравнения нет решения об отказе.
+    """
+    seen, deferred = _history(run for run in history
+                              if isinstance(run.get("batch_preselection"), dict)
+                              and run["batch_preselection"].get("status") == "ranked")
+    visible = set(shortlist)
+    unseen = group - seen
+    needed = target - len(unseen & visible)
+    if needed <= 0:
+        return {}, unseen & visible
+    candidates = [r for r in items if r.key in unseen and r.key not in visible and not r.local]
+    if not candidates:
+        return {}, unseen & visible
+    deadline = candidates[0].deadline
+    options = []
+    for row in items:
+        if (row.key not in visible or not row.movable or row.local or row.key in preferred
+                or row.deadline < deadline or (row.deadline == deadline and not deferred[row.key])):
+            continue
+        title = _clean(row.title)
+        if _CHANGE.search(title) or _service(title, title + " " + _clean(row.lead)):
+            continue
+        options.append(row)
+    # Сначала повторно отложенные. Среди остальных уступают только те,
+    # кому до срока дольше, начиная с последних позиций списка.
+    options.sort(key=lambda r: (deferred[r.key], r.deadline, shortlist.index(r.key)), reverse=True)
+    candidates.sort(key=lambda r: (r.key not in preferred, r.key))
+    # Учитываем близкие пересказы так же, как при обычной смене позиций.
+    topics = _topics({r.key: (_clean(r.title), _clean(r.lead))
+                      for r in items if r.key in visible or r.key in unseen})
+    represented = {topics[k] for k in visible if k in topics}
+    distinct = []
+    for candidate in candidates:
+        if topics[candidate.key] not in represented:
+            distinct.append(candidate)
+            represented.add(topics[candidate.key])
+    moved = {old.key: new.key for old, new in zip(options[:needed], distinct, strict=False)}
+    return moved, (unseen & visible) | set(moved.values())
 
 
 def rotate_media(

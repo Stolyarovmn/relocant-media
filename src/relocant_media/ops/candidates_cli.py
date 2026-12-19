@@ -16,11 +16,11 @@ from sqlalchemy.orm import Session
 from relocant_media.domain.audience import local_reader_interest, local_road_closure
 from relocant_media.domain.dedup import EventCandidate, cluster_events, event_key
 from relocant_media.domain.freshness import GUIDE_MAX_AGE, GUIDE_SOURCE_TYPE, evidence_freshness
-from relocant_media.domain.media_triage import MediaItem, rotate_media
+from relocant_media.domain.media_triage import MediaItem, rotate_media, spread_deadline_group
 from relocant_media.domain.publication_time import publication_interval
 from relocant_media.domain.queue_locality import queue_scope_matcher
 from relocant_media.ops.jev_queue import MediaPanel
-from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
+from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import (
     ReviewedEventInputs,
@@ -309,9 +309,11 @@ def select_candidates(
         # ещё одна уже отведена первому кандидату с близким сроком.
         pressure_ids = list(dict.fromkeys([*pressure_ids, *imminent]))[:MAX_PRIMARY_ITEMS - 2]
     # Обычная позиция модели тоже должна видеть темы, которые не доживут
-    # до следующего сбора. Меняем только хвост общей ленты СМИ, максимум треть окна.
+    # до следующего сбора. В расширенном проходе оставляем в сравнении
+    # запас на один пакет при сбое модели, не трогая защищённые места.
     imminent_media = [key for stamp, key in media_due if stamp <= before_collection]
-    compare_ids = (imminent_media[:10] if prioritize_expiring and limit == 30
+    compare_limit = MAX_PRIMARY_ITEMS + (SMALL_PASS if expanded_pass else 0)
+    compare_ids = (imminent_media[:compare_limit] if prioritize_expiring and limit == 30
                    and len(imminent_media) >= 5 else [])
     # После сбоя следующая возможность может появиться только через полный интервал.
     # Используем те же события окна, без расширения списка для модели.
@@ -329,6 +331,9 @@ def select_candidates(
     # Если свежие публикации заполнили всё сравнение, сортировка уже внутри
     # его тридцатки не видит более старые материалы. Берём кандидатов до среза.
     backlog_ids: list[int] = []
+    deadline_group: set[int] = set()
+    first_comparison: set[int] = set()
+    target = 0
     crowded = False
     if expanded_pass and prioritize_expiring and limit == 30:
         ordinary = sorted((stamp, key) for key, stamp in ordinary_media.items()
@@ -336,6 +341,17 @@ def select_candidates(
         crowded = len(ordinary) + len(media_due) > limit
         if crowded:
             backlog_ids = [key for stamp, key in ordinary if stamp > until + MEDIA_LOOKAHEAD]
+            if backlog_ids:
+                nearest_stamp = ordinary_media[backlog_ids[0]]
+                same = {k for k in backlog_ids if ordinary_media[k] == nearest_stamp
+                        and len(representatives[k]) == 1 and k not in priority_ids}
+                if len(same) >= 2 * MIXED_PASS:
+                    # Разделить массовое поступление до последних 30 минут.
+                    # Считаем только полные сборы. Дополнительные проходы могут
+                    # пропасть из-за сбоя модели. Размер сравнения остаётся 30.
+                    rounds = max(1, (nearest_stamp - before_collection) // NEXT_COLLECTION_WINDOW)
+                    target = min(MIXED_PASS, (len(same) + rounds - 1) // rounds)
+                    deadline_group = same
             backlog_ids = backlog_ids[:MAX_PRIMARY_ITEMS - MIXED_PASS]
     early_limit = 5
     if crowded and not queue_only:
@@ -373,7 +389,7 @@ def select_candidates(
             break
     rotate = not queue_only and allowed_raw_ids is None
     if (city == "belgrade" and prioritize_expiring and expanded_pass and newest_first
-            and limit == 30 and (rotate or media_panel is not None)):
+            and limit == 30 and (rotate or media_panel is not None or deadline_group)):
         # Только первые попытки после строгих проверок. Нельзя вытеснить защищённые
         # места, предупреждения или событие с несколькими источниками.
         media = []
@@ -404,8 +420,9 @@ def select_candidates(
                                    local_item, movable))
             if media_panel is not None and key not in priority_ids:
                 media_panel.include(media[-1], item, source)
+        history: list[dict[str, Any]] = []
         if media:
-            history: list[dict[str, Any]] = list(session.scalars(select(SchedulerRun.details).where(
+            history = list(session.scalars(select(SchedulerRun.details).where(
                 SchedulerRun.task_key == f"editorial-primary:{city}",
                 SchedulerRun.started_at >= until - timedelta(hours=6),
                 SchedulerRun.finished_at <= until,
@@ -425,6 +442,18 @@ def select_candidates(
             for index, group in enumerate(shortlist):
                 if (replacement := swaps.get(group[0].raw_item_id)) is not None:
                     shortlist[index] = representatives[replacement]
+        if deadline_group and media:
+            ids = [g[0].raw_item_id for g in shortlist]
+            moved, first_comparison = spread_deadline_group(
+                media, ids, history, group=deadline_group, target=target,
+                preferred=media_panel.preferred() if media_panel else set(),
+            )
+            for index, key in enumerate(ids):
+                if key in moved:
+                    shortlist[index] = representatives[moved[key]]
+            if media_triage is not None:
+                media_triage.update(deadline_group=len(deadline_group), deadline_target=target,
+                                    deadline_rotated=len(moved), deadline_new=len(first_comparison))
     candidates = []
     for cluster in shortlist:
         representative = cluster[0]
@@ -486,6 +515,8 @@ def select_candidates(
             candidates[-1]["media_pressure_deadline"] = media_deadlines[item.id].isoformat()
         if item.id in early_order:
             candidates[-1]["early_media_order"] = early_order[item.id]
+        if item.id in first_comparison:
+            candidates[-1]["deadline_new"] = True
         if ((early_ids or pressure_order) and item.id in ordinary_media
                 and ordinary_media[item.id] > until + MEDIA_LOOKAHEAD
                 and item.id not in local_closure_ids

@@ -514,6 +514,8 @@ def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> 
     for name, data, fields in (
         ("media_triage", details.get("media_triage"),
          ("screened", "evaluated", "topics", "grouped", "unseen", "rotated",
+          "deadline_group", "deadline_target", "deadline_rotated", "deadline_new",
+          "deadline_ranked", "deadline_started",
           "statements", "similar_slots", "similar_replaced", "statement_slots",
           "statement_replaced")),
         ("jev_media", stats, (
@@ -527,6 +529,7 @@ def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> 
             "repeat_marked", "politics_marked", "noise_marked", "noise_candidates", "noise_held",
             "repeat_closed", "politics_closed", "noise_closed", "not_confirmed",
             "updates_protected", "failed_controls", "reviewed_marked", "useful_marked",
+            "repeat_quality_blocked", "noise_quality_blocked", "politics_quality_blocked",
             "http_status", "model_mismatch", "invalid_response", "timeout", "transport_error",
         )),
     ):

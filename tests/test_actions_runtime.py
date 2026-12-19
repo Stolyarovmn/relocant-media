@@ -3262,6 +3262,78 @@ def _fresh_reserve_result():
     return full, series, report, calls
 
 
+def test_probe_after_recovered_gemini_and_local_checks(tmp_path):
+    # №24697. По журналу воспроизводим исходы, интервалы вызовов моделируем.
+    full = datetime.now(UTC)
+    series = dict(kind="backlog", done=0, last=full.isoformat(), full=full.isoformat())
+    snapshot = dict(attempts=1, fallback_attempts=0, audit_attempts=0,
+                    state="waiting", reason="processing_error")
+    errors = [
+        dict(raw_item_id=2, error_type="StructuredOutputError", scope="material_format"),
+        dict(raw_item_id=6, error_type="GeminiWorkerError", scope="gemini_5xx",
+             error_phase="http_error_5xx", call_started_at=full.isoformat()),
+        dict(raw_item_id=9, error_type="ReviewEvidenceChanged", scope="evidence_changed"),
+    ]
+    rows = [{**errors[0], "call_offset": 0, "call_count": 3, "error_stage": "verify"},
+            {**errors[2], "raw_item_id": 6, "call_offset": 3, "call_count": 5}]
+    for row in rows:
+        row.update(status="failed", failure_step="prepare", lifecycle_state="blocked",
+                   lifecycle_reason="fallback_attempt_failed")
+    for error in errors:
+        error["lifecycle_at_error"] = dict(snapshot)
+    report = _busy_report(70)
+    report.update(queue_first=True, queue_only=True, processing_errors=errors,
+                  first_attempts={"started": 10}, processed_raw_item_ids=[1, 3, 4, 5, 7, 8, 10],
+                  batch_preselection=dict(status="ranked", submitted_count=29, protected_ids=[1],
+                      full_review_ids=list(range(1, 11)), selected_ids=list(range(2, 11)),
+                      deferred_ids=list(range(11, 31))),
+                  hosted_gpt_fallback=dict(status="processed", packet_sizes=[2],
+                                           model_calls=8, materials=rows))
+    ok = dict(provider="gemini", model="test", status="completed", task="rank")
+    calls = [{**ok, "task": "batch_preselect"}, *[ok] * 5,
+             {**ok, "status": "failed", "duration_seconds": 1.5,
+              "occurred_at": full.isoformat(), "error_phase": "http_error_5xx"},
+             {**ok, "occurred_at": (full + timedelta(seconds=2)).isoformat()}, *[ok] * 3]
+    calls.extend(dict(task=t, provider="openai", status="completed") for t in
+                 ("rank", "claims", "verify", "rank", "claims", "claims", "verify", "draft"))
+
+    def schedule(data=report, timeline=calls, quota=None, state=series, elapsed=12):
+        ready = {"last_editorial_at": full.isoformat(), "queue_series": state,
+                 "finished_at": (full + timedelta(minutes=elapsed)).isoformat()}
+        (tmp_path / "server-report.json").write_text(json.dumps(data))
+        pending, why = runtime._schedule_queue(ready, tmp_path, queue_only=True,
+                                               calls=timeline, quota=quota)
+        if pending:
+            assert why == "primary_probe_after_validation"
+            assert ready["queue_series"] == dict(kind="probe_after_reserve", done=1,
+                                                 full=series["full"], last=ready["finished_at"])
+            assert not schedule(state=ready["queue_series"])
+        return pending
+
+    assert schedule()
+    assert not schedule(quota={"cooldown": 4})
+    assert not schedule(elapsed=18)
+    assert not schedule(state={**series, "isolated": True})
+    assert not schedule(state={**series, "done": 1})
+    for change in ({"queue_first": False}, {"remaining_eligible_count": 19},
+                   {"processed_raw_item_ids": [1, 2, 4, 5, 7, 8, 10]}, {"quota_deferred_count": 1}):
+        assert not schedule(data={**report, **change})
+    for i, change in ((7, {"task": "verify"}), (7, {"occurred_at": full.isoformat()}),
+                      (3, {"status": "failed"}), (-1, {"status": "failed"}),
+                      (-1, {"task": "verify"})):
+        modified = copy.deepcopy(calls)
+        modified[i] = {**modified[i], **change}
+        assert not schedule(timeline=modified)
+    for change in ({"call_offset": 1}, {"failure_step": "commit"}, {"error_stage": "draft"},
+                   {"lifecycle_reason": "claim_lost"}, {"raw_item_id": 8},
+                   {"lifecycle_state": "waiting"}, {"error_type": "OpenAIReserveError"}):
+        modified_report = copy.deepcopy(report)
+        modified_report["hosted_gpt_fallback"]["materials"][0].update(change)
+        assert not schedule(data=modified_report)
+    errors[2]["lifecycle_at_error"]["attempts"] = 2
+    assert not schedule()
+
+
 def test_large_queue_returns_to_gemini_after_fresh_reserve(context, tmp_path, monkeypatch):
     full, series, report, calls = _fresh_reserve_result()
     store, _ = context
@@ -3302,6 +3374,52 @@ def test_large_queue_returns_to_gemini_after_fresh_reserve(context, tmp_path, mo
     assert {"--queue-only", "--queue-first", "--queue-check"} <= set(commands[-1])
     assert "--queue-reserve" not in commands[-1] and "--queue-prior-calls" not in commands[-1]
     assert not store.state["queue_pass_pending"] and "queue_series" not in store.state
+
+
+def test_fresh_reserve_keeps_evidence_review_and_continues_other_media(tmp_path):
+    # №24690. Реконструкция по девяти исходам, 22 вызова, один остаток.
+    full, series, report, _ = _fresh_reserve_result()
+    packet = report["hosted_gpt_fallback"]
+    rows = packet["materials"]
+    calls = []
+    for i, size in enumerate([1, 1, 2, 5, 1, 4, 1, 2, 5]):
+        row = {"raw_item_id": i + 1, "call_count": size, "call_offset": len(calls)}
+        if i in (3, 5, 8):
+            tasks = ["rank", "claims", "verify", "draft"] + ["draft"] * (size - 4)
+            row.update(status="human_review", reason="policy_requires_human_review",
+                       lifecycle_state="waiting",
+                       lifecycle_reason="waiting_for_owner_review_preparation")
+        elif i == 7:
+            tasks = ["rank"] * size
+            row.update(status="human_review", reason="selection_ungrounded_evidence",
+                       lifecycle_state="waiting", lifecycle_reason="selection_ungrounded_evidence")
+        else:
+            tasks = ["rank"] * size
+            row.update(status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+                       lifecycle_reason="fallback_editorial_rejection")
+        if i in (1, 2, 3):
+            row.update(lifecycle_state="blocked",
+                       lifecycle_reason="separate_publication_approval_required")
+        rows[i] = row
+        calls.extend({"provider": "openai", "task": task, "status": "completed"} for task in tasks)
+    packet["model_calls"] = len(calls)
+    ready = {"last_editorial_at": full.isoformat(), "queue_series": series,
+             "finished_at": (full + timedelta(minutes=11)).isoformat()}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=calls, quota=None) == (
+        True, "primary_probe_after_fresh_reserve")
+    assert ready["queue_series"]["kind"] == "probe_after_reserve"
+    assert "target" not in ready["queue_series"]
+    check = runtime.queue_cadence.verified_fresh_reserve
+    held = rows[7]
+    for change in ({"lifecycle_state": "processing"}, {"reason": "other"},
+                   {"lifecycle_reason": "claim_lost"}, {"error_type": "OpenAIReserveError"},
+                   {"failure_step": "prepare"}, {"call_count": 1}):
+        rows[7] = {**held, **change}
+        assert not check(series, report, calls)
+    rows[7] = held
+    calls[held["call_offset"] + 1]["task"] = "claims"
+    assert not check(series, report, calls)
 
 
 def test_unconfirmed_reserve_never_starts_an_extra_probe():
@@ -4293,6 +4411,7 @@ def test_hosted_gpt_reports_both_packets_and_only_public_primary_omissions(tmp_p
 def test_hosted_gpt_audit_omissions_only_count_known_reasons(tmp_path, capsys):
     (tmp_path / "server-report.json").write_text(json.dumps({
         "deferred_audit_ids": [101, 102, 103],
+        "lifecycle_fallback_ids": [102, 103, 105],
         "quota_fallback_ids": [104],
         "hosted_gpt_fallback": {
             "status": "processed", "materials": [{"raw_item_id": 103, "status": "skipped"}],
@@ -4303,6 +4422,7 @@ def test_hosted_gpt_audit_omissions_only_count_known_reasons(tmp_path, capsys):
     runtime._report_hosted_gpt(tmp_path)
     result = json.loads(capsys.readouterr().out)["hosted_gpt_fallback"]
     assert result["audit_omitted_counts"] == {"deadline": 1}
+    assert result["lifecycle_omitted_counts"] == {"deadline": 1}
     assert result["quota_omitted_counts"] == {"not_pending": 1}
     assert not any(s in str(result) for s in ("101", "102", "104", "105", "PRIVATE"))
 
