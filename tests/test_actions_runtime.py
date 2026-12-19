@@ -2998,10 +2998,35 @@ def test_recheck_with_closed_citation_failures_moves_to_other_media(tmp_path):
         obj[key] = original
 
 
-def test_reserve_after_recheck_never_runs_another_probe(context, tmp_path, monkeypatch):
+def test_last_reserve_handles_late_actions_start_after_timely_intake():
+    # №24731. Приём прошёл на 22-й минуте, следующее задание опоздало на 25 секунд.
+    full = datetime(2026, 12, 19, 18, 15, 7, tzinfo=UTC)
+    series = dict(kind="reserve_after_recheck", done=1, full=full.isoformat(),
+                  last=(full + timedelta(minutes=16, seconds=9)).isoformat(),
+                  target=[24731, *range(1, 11)])
+    intake = full + timedelta(minutes=21, seconds=45)
+    now = full + timedelta(minutes=25, seconds=25)
+    due = runtime.queue_cadence.series_due
+    assert due(series, full, intake, now)
+    recent = full + timedelta(minutes=22)
+    assert due(series, full, recent, full + timedelta(minutes=26) - timedelta(microseconds=1))
+    assert not due(series, full, recent, full + timedelta(minutes=26))
+    assert due(series, full, now - timedelta(minutes=4), now)
+    assert not due(series, full, now - timedelta(minutes=4, seconds=1), now)
+    assert not due(series, full, full + timedelta(minutes=25), now)
+    assert not due(series, full, full + timedelta(minutes=15), now)
+    for change in (dict(kind="urgent_after_recheck"), dict(kind="large_after_recheck"),
+                   dict(kind="reserve", done=0), dict(kind="after_recheck"), dict(done=2),
+                   dict(target=[24731, 1, 1]), dict(target=[]), dict(last=intake.isoformat()),
+                   dict(last=(full + timedelta(minutes=18)).isoformat())):
+        assert not due({**series, **change}, full, intake, now)
+
+
+@pytest.mark.parametrize("elapsed", [timedelta(minutes=23), timedelta(minutes=25, seconds=25)])
+def test_reserve_after_recheck_never_runs_another_probe(context, tmp_path, monkeypatch, elapsed):
     store, _ = context
     now = datetime.now(UTC)
-    full = (now - timedelta(minutes=23)).isoformat()
+    full = (now - elapsed).isoformat()
     series = {"kind": "reserve_after_recheck", "done": 1, "full": full,
               "last": (now - timedelta(minutes=8)).isoformat(), "target": [301, 71, 74]}
     store.state.update(last_editorial_at=full, queue_series=series, queue_pass_pending=True,
