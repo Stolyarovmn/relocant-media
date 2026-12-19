@@ -36,7 +36,8 @@ def _aware(value: datetime) -> datetime:
 def _openings(flags: list[StyleFlags]) -> dict[str, int]:
     counts = Counter(item.opening for item in flags)
     return {"if_you": counts["if_you"] + counts["follow"],
-            "follow": counts["follow"], "for_those": counts["for_those"]}
+            "follow": counts["follow"], "for_those": counts["for_those"],
+            "headline_overlap": sum(item.headline_overlap for item in flags)}
 
 
 def _category_summary(flags: list[StyleFlags]) -> dict[str, Any]:
@@ -81,7 +82,7 @@ def build_report(session: Session, *, now: datetime, days: int,
         if isinstance(outcome, dict) and "_reader_submission_id" in outcome:
             reader_posts += 1
             continue
-        flags = lint(post.body, word_range(post.category))
+        flags = lint(post.body, word_range(post.category), title=post.title)
         groups.setdefault(post.category, []).append(flags)
         version = outcome.get("writing_matrix_version") if isinstance(outcome, dict) else None
         if isinstance(version, str) and re.fullmatch(WRITING_MATRIX_VERSION_PATTERN, version):
@@ -131,11 +132,13 @@ def markdown(report: dict[str, Any]) -> str:
             f"{stats['with_long_paragraph']} | {stats['with_bureaucratese']} |")
     if "openings" in report:
         lines += ["", "| Версия при написании | Постов | «Если вы» | В том числе «Если вы "
-                  "следите за» | «Для тех, кто» |", "|---|---|---|---|---|"]
+                  "следите за» | «Для тех, кто» | Сходство с заголовком |",
+                  "|---|---|---|---|---|---|"]
         for label, cohort in [("Все", report), *report.get("written_with_matrix", {}).items()]:
             openings = cohort["openings"]
             lines.append(f"| {label} | {cohort['posts']} | {openings['if_you']} | "
-                         f"{openings['follow']} | {openings['for_those']} |")
+                         f"{openings['follow']} | {openings['for_those']} | "
+                         f"{openings.get('headline_overlap', '—')} |")
     terms: Counter[str] = Counter()
     for stats in report["categories"].values():
         terms.update(stats["bureaucratese_terms"])

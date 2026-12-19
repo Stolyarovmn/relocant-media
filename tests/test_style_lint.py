@@ -56,6 +56,17 @@ def test_bureaucratese_from_matrix_is_counted_and_ordinary_words_are_not():
         "согласно информации": 1, "будет приостановлен": 1}
 
 
+@pytest.mark.parametrize("body", [
+    "До пятницы будут прекращены движение, а также другие работы.",
+    "На мосту будет прекращено движение.",
+])
+def test_road_notice_catches_literal_translation_and_mismatched_number(body):
+    assert lint(body, (1, 100)).bureaucratese == {"будет прекращено движение": 1}
+    assert lint("Проезд закрыт до пятницы.", (1, 100)).bureaucratese == {}
+    assert lint("Город станет центром притяжения.", (1, 100)).bureaucratese == {
+        "центр притяжения": 1}
+
+
 def _publish(session, run, *, category, body, when, **outcome):
     run = session.get(EditorialRun, run.raw_item_id)
     run.delivery_status = "sent"
@@ -77,7 +88,7 @@ def test_report_holds_only_aggregates_of_recent_editorial_posts(reviewed):
              body=f"{secret}. В связи с работами {_words(120)}")
     report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
     stats = report["categories"]["transport"]
-    assert report["posts"] == 1 and report["measured_with_matrix"] == "ru-local-news-v5"
+    assert report["posts"] == 1 and report["measured_with_matrix"] == "ru-local-news-v6"
     assert report["written_with_matrix"] == {} and report["writing_matrix_unknown"] == 1
     assert stats["over_range"] == 1 and stats["with_long_paragraph"] == 1
     assert stats["bureaucratese_terms"] == {"в связи с": 1}
@@ -92,7 +103,7 @@ def test_writing_matrix_version_is_not_replaced_by_measurement_version(reviewed)
              body=_words(62), writing_matrix_version="ru-local-news-v3")
     report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
     cohort = report["written_with_matrix"]["ru-local-news-v3"]
-    assert report["measured_with_matrix"] == "ru-local-news-v5"
+    assert report["measured_with_matrix"] == "ru-local-news-v6"
     assert report["writing_matrix_unknown"] == 0 and cohort["posts"] == 1
     assert cohort["categories"]["city"]["median_words"] == 62
     assert "ru-local-news-v3 — 1" in style_report.markdown(report)
@@ -111,6 +122,23 @@ def test_openings_only_at_start(text, code):
     assert lint(text, (1, 80)).opening == code
 
 
+@pytest.mark.parametrize("title,body,same", [
+    ("Бензин и дизель в Сербии подешевеют на пять динаров",
+     "В Сербии в ближайшие семь дней подешевеют и бензин, и дизель.", True),
+    ("Бензин и дизель в Сербии подешевеют на пять динаров",
+     "Литр дизеля будет стоить 190 динаров. Бензин и дизель в Сербии подешевеют.", False),
+    ("🎭 В музее пройдёт концерт", "Концерт пройдет в музее!\nИ ещё несколько событий.", True),
+    ("Трамвай сменит маршрут", "Трамвай сменит две остановки.", False),
+    ("Автобусы 24, 27, 38", "24, 27, 38 пройдут мимо площади.", False),
+    ("Фестиваль соберёт десять оркестров",
+     "Фестиваль соберёт десять оркестров во дворе музея уже в эту субботу.", True),
+    ("Летний фестиваль соберёт десять духовых оркестров на городской площади",
+     "Фестиваль соберёт десять коллективов.", False),
+])
+def test_headline_overlap_compares_first_sentence_only(title, body, same):
+    assert lint(body, (1, 100), title=title).headline_overlap is same
+
+
 def test_report_counts_openings_once_by_original_matrix_without_text(reviewed):
     session, run = reviewed
     body = "Если вы следите за командой, в пятницу она играет в гостях."
@@ -118,11 +146,26 @@ def test_report_counts_openings_once_by_original_matrix_without_text(reviewed):
              writing_matrix_version="ru-local-news-v4")
     report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
     cohort = report["written_with_matrix"]["ru-local-news-v4"]
-    expected = {"if_you": 1, "follow": 1, "for_those": 0}
+    expected = {"if_you": 1, "follow": 1, "for_those": 0, "headline_overlap": 0}
     assert report["openings"] == cohort["openings"] == expected
     assert cohort["categories"]["sport"]["openings"] == expected
     assert "| ru-local-news-v4 | 1 | 1 | 1 | 0 |" in style_report.markdown(report)
     assert "командой" not in json.dumps(report, ensure_ascii=False) + style_report.markdown(report)
+
+
+def test_report_passes_title_to_measurement_and_keeps_it_private(reviewed):
+    session, run = reviewed
+    title = "Заголовок повторили трижды"
+    _publish(session, run, category="city", when=NOW, body=title + ". Ещё одно предложение.",
+             writing_matrix_version="ru-local-news-v5")
+    post = session.get(Post, session.get(EditorialRun, run.raw_item_id).post_id)
+    post.title = title
+    session.commit()
+    report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
+    assert report["openings"]["headline_overlap"] == 1
+    assert report["categories"]["city"]["openings"]["headline_overlap"] == 1
+    assert "| ru-local-news-v5 | 1 | 0 | 0 | 0 | 1 |" in style_report.markdown(report)
+    assert title not in json.dumps(report, ensure_ascii=False) + style_report.markdown(report)
 
 
 def test_report_skips_old_and_reader_posts(reviewed):

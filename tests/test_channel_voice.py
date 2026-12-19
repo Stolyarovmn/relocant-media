@@ -8,7 +8,7 @@ from relocant_media.ai.prompts import DRAFT_SYSTEM
 
 
 def test_voice_reaches_draft_and_review_prompts() -> None:
-    assert CHANNEL_STYLE_VERSION == "ru-local-news-v5"
+    assert CHANNEL_STYLE_VERSION == "ru-local-news-v6"
     assert "редактор, который сам живёт в этом городе" in CHANNEL_DRAFT_STYLE
     assert CHANNEL_DRAFT_STYLE in DRAFT_SYSTEM
 
@@ -28,6 +28,18 @@ def test_voice_keeps_evaluation_grounded_and_bounded() -> None:
     assert "не добавляет факт, совет, причину или обещание" in CHANNEL_DRAFT_STYLE
     assert "оценок и эмоций нет" in CHANNEL_DRAFT_STYLE
     assert "без панибратства" in CHANNEL_DRAFT_STYLE
+
+
+def test_headline_already_counts_towards_the_format() -> None:
+    assert "вместе с заголовком" in CHANNEL_DRAFT_STYLE
+    assert "Если факт один" in CHANNEL_DRAFT_STYLE
+    assert "новую цену" in writing_instruction("economy")
+    assert "где стоят цистерны" in writing_instruction("utilities")
+    assert "кто может подать заявку" in writing_instruction("city")
+    transport = writing_instruction("transport")
+    assert "О начавшихся работах пиши в настоящем времени" in transport
+    assert "Раздели проезд и земляные работы" in transport
+    assert "Не расширяй границы работ" in transport
 
 
 def test_sensitive_formats_stay_restrained() -> None:
