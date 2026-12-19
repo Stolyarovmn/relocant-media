@@ -441,7 +441,7 @@ def _manual_draft_route(
     return True
 
 
-_OWNER_RETRY_PHASES = ("http_error_429", "http_error_5xx")
+_OWNER_RETRY_PHASES = ("http_error_429", "http_error_5xx", "review_format_interrupted")
 _OWNER_PREPARE_DELAY = timedelta(minutes=30)
 
 

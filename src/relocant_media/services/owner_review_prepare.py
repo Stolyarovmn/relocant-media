@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -17,7 +18,7 @@ from sqlalchemy.orm import Session
 from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.models import EditorialOutcome, EvidenceDocument, PublicationStatus
 from relocant_media.ai.package import EditorialPackage, canonical_json, evaluate_package
-from relocant_media.ai.provider import StructuredAIProvider
+from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
 from relocant_media.ai.quota_diagnostics import safe_quota
 from relocant_media.ai.review_repair import review_with_repairs
 from relocant_media.domain.city_profile import load_city_profile
@@ -90,6 +91,15 @@ def _package_sha256(package: EditorialPackage) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _missing_official_source(run: EditorialRun) -> bool:
+    """Для чувствительной темы проверяем состав сохранённых источников до лимита."""
+    if run.outcome.get("reason") != SENSITIVE_TOPIC_REASON:
+        return False
+    documents = run.evidence.get("documents") if isinstance(run.evidence, dict) else None
+    return isinstance(documents, list) and not any(
+        isinstance(d, dict) and d.get("ownership") == "official" for d in documents)
+
+
 def pending_owner_decision_holds(engine: Engine, *, now: datetime | None = None) -> list[int]:
     """Return fresh drafted outcomes the editorial could not decide, still unreviewed."""
     checked_at = now if now is not None else datetime.now(UTC)
@@ -105,9 +115,12 @@ def pending_owner_decision_holds(engine: Engine, *, now: datetime | None = None)
             )
             .order_by(EditorialRun.raw_item_id)
         ).all()
+        # Сохраняем исходный порядок внутри групп. Черновики без обязательного
+        # подтверждения остаются видимыми и не вытесняют проверяемые материалы.
         return [
             run.raw_item_id
-            for run, post, item, source_type in rows
+            for run, post, item, source_type in sorted(
+                rows, key=lambda row: _missing_official_source(row[0]))
             if "_package" not in run.outcome
             and run.outcome.get("reason") in OWNER_DECISION_REASONS
             and isinstance(run.outcome.get("draft"), dict)
@@ -359,7 +372,7 @@ def _live_fetcher(
 
 
 class _OwnerReviewAttempt:
-    """Учитываем только сбой запроса первичной пары, до правок и повторов ответа."""
+    """Учитываем только технические сбои первичной пары до содержательных правок."""
 
     def __init__(self, provider: StructuredAIProvider,
                  audit: Callable[[dict[str, Any]], None] | None) -> None:
@@ -368,9 +381,18 @@ class _OwnerReviewAttempt:
         self.tasks: list[str] = []
         self.facts_approved = False
         self.interruption: GeminiWorkerError | None = None
+        self.format_stage: str | None = None
         self.server_delay = False
 
     def record(self, entry: dict[str, Any]) -> None:
+        self.format_stage = None
+        if entry.get("repair_attempt") == 0:
+            if (entry.get("role") == "facts_format_retry"
+                    and self.tasks == ["independent_facts"]):
+                self.format_stage = "independent_facts"
+            elif (entry.get("role") == "utility_format_retry" and self.facts_approved
+                  and self.tasks == ["independent_facts", "independent_utility"]):
+                self.format_stage = "independent_utility"
         self.facts_approved = (
             entry.get("role") == "facts" and entry.get("verdict") == "approve"
             and entry.get("flags") == [] and entry.get("computed_score", 0) >= 75
@@ -388,6 +410,16 @@ class _OwnerReviewAttempt:
                     and self.tasks == ["independent_facts", "independent_utility"]):
                 self.interruption = error
             raise
+
+    def format_interrupted(self, error: Exception) -> bool:
+        """Оба ответа нарушили схему. Ошибка проверки источника сюда не попадает."""
+        if not isinstance(error, StructuredOutputError) or not self.format_stage:
+            return False
+        expected = [self.format_stage, self.format_stage]
+        if self.format_stage == "independent_utility":
+            expected.insert(0, "independent_facts")
+        return (error.stage == self.format_stage and isinstance(error.__cause__, ValidationError)
+                and self.tasks == expected)
 
     def can_retry(self, error: Exception) -> bool:
         if not isinstance(error, GeminiWorkerError) or self.interruption is not error:
@@ -474,11 +506,16 @@ def prepare_owner_decision_holds(
             prepared += 1
         except Exception as error:
             blocked += 1
+            phase = None
             if isinstance(error, GeminiWorkerError) and attempt.can_retry(error):
+                phase = error.phase
+            elif attempt.format_interrupted(error):
+                phase = "review_format_interrupted"
+            if phase:
                 with Session(engine) as session, session.begin():
                     defer_interrupted_owner_review(
                         session, raw_item_id, claimed_at=claimed_at,
-                        failed_at=now or datetime.now(UTC), phase=error.phase,
+                        failed_at=now or datetime.now(UTC), phase=phase,
                         server_delay=attempt.server_delay,
                     )
             if audit is not None:
@@ -488,6 +525,7 @@ def prepare_owner_decision_holds(
                         "raw_item_id": raw_item_id,
                         "status": "blocked",
                         "error_type": type(error).__name__,
+                        **({"error_detail": phase} if phase == "review_format_interrupted" else {}),
                         **({"error_detail": _worker_detail(error)}
                            if isinstance(error, GeminiWorkerError) else {}),
                     }
