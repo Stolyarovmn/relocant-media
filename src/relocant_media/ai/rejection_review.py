@@ -56,6 +56,11 @@ _SYSTEM = (
     "Наличие поля в required_details само по себе не подтверждает отказ: объясни, "
     "почему оно необходимо именно выбранному формату по источнику. Если совместимой "
     "рубрики в профиле нет, укажи rubric_id=null и criterion=no_applicable_rubric. "
+    "Список compatible_rubric_ids получен из профиля по категории прежнего отбора. "
+    "Если он непустой, обязательно выбери из него rubric_id даже при outside_geography "
+    "или insufficient_reader_interest. Рубрика определяет, по каким правилам ты "
+    "проверяешь отказ. Наличие рубрики само по себе не доказывает пригодность "
+    "новости или обоснованность отказа. При сомнении верни retry_processing. "
     "Для отсутствующих обязательных сведений используй criterion=missing_required_details "
     "и перечисли машинные имена missing_required_details из required_details выбранной "
     "рубрики. Не придумывай требования другой рубрики. Для остальных критериев этот "
@@ -191,8 +196,15 @@ def audit_rejection(
     ) for d in documents]
     if not any(check.action == "keep" for check in freshness):
         raise RejectionReviewNotApplicable(freshness[0].reason)
+    compatible = [r.id for r in profile.rubrics if ranking.category in r.categories]
+    schema = _Response.model_json_schema()
+    if compatible:
+        # Указание рубрики требуется и при отказе по географии. Проверка
+        # ответа остаётся независимой, неверный отказ не подтверждаем.
+        schema["properties"]["rubric_id"] = {"type": "string", "enum": compatible}
     payload = {
         "policy_version": POLICY_VERSION,
+        "compatible_rubric_ids": compatible,
         "raw_item_id": raw_item_id,
         "city_profile": profile.model_dump(mode="json"),
         "profile_sha256": profile.sha256,
@@ -207,7 +219,7 @@ def audit_rejection(
     output = provider.generate_json(
         task="audit_rejection",
         system_instruction=profile_audience_policy(profile) + "\n\n" + _SYSTEM, prompt=prompt,
-        response_schema=_Response.model_json_schema(),
+        response_schema=schema,
     )
     try:
         if not isinstance(output, str) or len(output.encode()) > MAX_RESPONSE_BYTES:
