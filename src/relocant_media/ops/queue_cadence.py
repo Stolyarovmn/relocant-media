@@ -1210,12 +1210,15 @@ def verified_fresh_reserve(series: dict[str, Any], report: dict[str, Any],
 
 
 def _complete_reserve(hosted: dict[str, Any], tasks: dict[int, list[str]], *,
-                      omitted_deadline: int | None = None, closed: int | None = None) -> bool:
+                      omitted_deadline: int | None = None, closed: int | None = None,
+                      invalid: int | None = None) -> bool:
     expected = {}
     if omitted_deadline is not None:
         expected[str(omitted_deadline)] = "deadline"
     if closed is not None:
         expected[str(closed)] = "not_pending"
+    if invalid is not None:
+        expected[str(invalid)] = "candidate_invalid"
     return (bool(tasks) and hosted.get("status") == "processed" and not hosted.get("stop_reason")
             and (hosted.get("omitted") or {}) == expected
             and not hosted.get("not_started_count")
@@ -1680,6 +1683,64 @@ def can_recheck(report: dict[str, Any], calls: list[Any],
     return recheck_gate(report, calls, quota) == "eligible"
 
 
+def _short_quota(quota: dict[str, Any]) -> bool:
+    reports = quota.get("reports")
+    if not isinstance(reports, list) or len(reports) != 1 or not isinstance(reports[0], dict):
+        return False
+    delay = reports[0].get("retry_seconds")
+    limits = reports[0].get("limits", [])
+    return (isinstance(delay, (int, float)) and not isinstance(delay, bool)
+            and 0 < delay <= 600 and isinstance(limits, list)
+            and all(isinstance(limit, dict) and limit.get("period") == "minute"
+                    and limit.get("limit") != 0 for limit in limits))
+
+
+def _format_then_quota_settled(report: dict[str, Any], calls: list[Any],
+                               hosted: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
+    """Короткий 429 после локальной ошибки. Допускается только проба по другим темам."""
+    if (not tasks or report.get("extension_stop") != "quota"
+            or len(verified_deferred_media(report, paused=False)) < LARGE_QUEUE
+            or any(report.get(k) for k in ("lifecycle_fallback_ids", "flight_review_ids",
+                                           "error_media_tail_ids", "deferred_audit_ids",
+                                           "scheduled_audit_retry_ids", "quota_spare_ids"))):
+        return False
+    failed = [e["raw_item_id"] for e in report["processing_errors"]]
+    done, offered = report.get("processed_raw_item_ids"), report.get("quota_fallback_ids")
+    if (not isinstance(done, list) or not done or not isinstance(offered, list) or not offered
+            or not all(type(i) is int and i > 0 for i in done + offered)
+            or type(report.get("quota_deferred_count")) is not int
+            or type(report.get("quota_fallback_count")) is not int
+            or report["quota_fallback_count"] != len(offered)
+            or report["quota_deferred_count"] != len(offered)):
+        return False
+    full = report["batch_preselection"]["full_review_ids"]
+    # Пропуск возможен только до обращения к резерву и только среди тем,
+    # до которых ещё не дошёл Gemini. Обе ошибки должны получить решение.
+    missing = set(offered) - tasks.keys()
+    if (len(done + failed + offered) != len(full) or set(done + failed + offered) != set(full)
+            or len(missing) > 1 or tasks.keys() != set(failed + offered) - missing
+            or not _complete_reserve(hosted, tasks, invalid=next(iter(missing), None))):
+        return False
+    for row in hosted["materials"]:
+        sequence = tasks[row["raw_item_id"]]
+        repair = (row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting"
+                  and row.get("reason") == row.get("lifecycle_reason")
+                  and row.get("reason") in (
+                      "selection_ungrounded_evidence", "package_requires_review"))
+        if (row.get("settled_for_queue") is not True or sequence[0] != "rank"
+                or not (repair or _assigned_decision(row, tasks, allow_rank_retry=True))):
+            return False
+    primary = calls[:-hosted["model_calls"]]
+    return (len(primary) >= 3 and all(isinstance(c, dict) and c.get("provider") == "gemini"
+                                     and c.get("task") for c in primary)
+            and primary[0]["task"] == "batch_preselect"
+            and sum(c["task"] == "batch_preselect" for c in primary) == 1
+            and all(c.get("status") == "completed" and not c.get("error_phase")
+                    for c in primary[:-1])
+            and primary[-1]["task"] == "rank" and primary[-1].get("status") == "failed"
+            and primary[-1].get("error_phase") == "http_error_429")
+
+
 def recheck_gate(report: dict[str, Any], calls: list[Any],
                  quota: dict[str, Any] | None) -> str:
     """Разрешает одну попытку сравнения других тем. Успех GPT не доказывает
@@ -1750,6 +1811,10 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
             return "material_error"
         expected.append(error["error_phase"])
     require_trace = limited or format_id is not None
+    if (format_id is not None and len(errors) == 2 and errors[0]["raw_item_id"] == format_id
+            and expected == ["http_error_429"] and quota and _short_quota(quota)
+            and _format_then_quota_settled(report, calls, hosted, tasks)):
+        return "format_then_quota_settled"
     if require_trace:
         # Для незахваченного остатка допускается один подтверждённый сбой
         # сравнения, когда Gemini затем разобрал другие темы этой группы.
@@ -1829,9 +1894,6 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
         return "failure_limit"
     # Длительность и координаты лимита уже проверены safe_quota. Не пробуем
     # снова при суточном лимите, неизвестном периоде или отсутствии срока.
-    reports = quota["reports"]
-    if (len(reports) == 1 and 0 < reports[0].get("retry_seconds", 0) <= 600
-            and all(limit["period"] == "minute" and limit.get("limit") != 0
-                    for limit in reports[0].get("limits", []))):
+    if _short_quota(quota):
         return "eligible"
     return "quota_delay"

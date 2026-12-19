@@ -544,6 +544,15 @@ def run_cycle(
                     ).order_by(SchedulerRun.id.desc()).limit(1))
             if queue_only:
                 heartbeat["queue_only"] = True
+                if (queue_check and previous and previous.get("quota_fallback_ids")
+                        and any(isinstance(e, dict) and e.get("scope") == "material_format"
+                                for e in previous.get("processing_errors") or [])):
+                    # Пропущенные при сборке резерва темы могут снова стать доступны.
+                    # В пробу не включаем ни один материал из прежнего полного разбора.
+                    prior = previous.get("batch_preselection")
+                    full = prior.get("full_review_ids") if isinstance(prior, dict) else None
+                    if isinstance(full, list):
+                        isolated.update(i for i in full if type(i) is int and i > 0)
                 if queue_check and previous and previous.get("queue_first"):
                     # В пробе нет повторов. Не возвращаем туда ошибки прошлой
                     # десятки даже при изменении допуска к моменту старта.

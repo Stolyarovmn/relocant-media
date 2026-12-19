@@ -1628,6 +1628,73 @@ def _busy_report(count=30):
             "remaining_eligible_count": count, "gpt_deferred_count": 0}
 
 
+def test_fresh_probe_after_format_and_short_quota_with_skipped_candidate(tmp_path):
+    # №24745. Одна не взятая в резерв тема не отменяет проверку следующих двадцати.
+    report = _busy_report(20)
+    batch = dict(status="ranked", full_review_ids=list(range(1, 11)), selected_ids=[5, 6, 7, 8],
+                 protected_ids=[1, 2], media_extension_ids=[9, 10],
+                 submitted_count=26, deferred_ids=list(range(11, 31)))
+    failed = [dict(raw_item_id=1, error_type="StructuredOutputError", scope="material_format"),
+              dict(raw_item_id=5, error_type="GeminiWorkerError", error_phase="http_error_429")]
+    calls = [dict(provider="gemini", status="completed", task=task)
+             for task in ("batch_preselect", "rank", "claims", "claims", "verify", "draft",
+                          "independent_facts", "independent_facts", "independent_facts", "rank",
+                          "audit_rejection", "rank", "rank", "audit_rejection", "rank", "rank")]
+    calls[-1].update(status="failed", error_phase="http_error_429")
+    rows = []
+    hosted = dict(status="processed", packet_sizes=[5, 1], model_calls=19,
+                  omitted={"10": "candidate_invalid"}, materials=rows)
+    offset = 0
+    for key, reason, tasks in (
+        (1, "policy_requires_human_review",
+         ["rank", "claims", "claims", "verify", "draft", "draft"]),
+        (5, "package_requires_review", ["rank", "claims", "verify", "draft", "independent_facts",
+                                        "independent_utility", "repair_draft"]),
+        (6, "selection_brief_missing", ["rank", "rank"]), (9, "ranking_rejected", ["rank"]),
+        (8, "ranking_rejected", ["rank"]), (7, "selection_ungrounded_evidence", ["rank", "rank"]),
+    ):
+        waiting = key in (5, 7)
+        state_reason = reason if waiting else "separate_publication_approval_required"
+        rows.append(dict(raw_item_id=key, reason=reason, call_offset=offset, call_count=len(tasks),
+                         status="skipped" if reason == "ranking_rejected" else "human_review",
+                         settled_for_queue=True, lifecycle_reason=state_reason,
+                         lifecycle_state="waiting" if waiting else "blocked"))
+        calls.extend(dict(provider="openai", status="completed", task=t) for t in tasks)
+        offset += len(tasks)
+    report.update(batch_preselection=batch, processed_raw_item_ids=[2, 3, 4],
+                  processing_errors=failed, extension_stop="quota", quota_deferred_count=5,
+                  quota_fallback_count=5, quota_fallback_ids=[6, 9, 10, 8, 7],
+                  hosted_gpt_fallback=hosted)
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    now = datetime.now(UTC).isoformat()
+    ready = {"last_editorial_at": now, "finished_at": now}
+    quota = {"reports": [{"retry_seconds": 57.0}]}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=quota) == (True, "primary_probe_after_decisions")
+    assert ready["queue_series"] == dict(kind="primary_probe", full=now, last=now,
+                                          done=0, isolated=False)
+    gate = runtime.queue_cadence.recheck_gate
+    assert not runtime.queue_cadence.reserve_target(report, calls)
+    for bad in [None, {}, {"reports": []}, {"reports": [{"retry_seconds": 601}]},
+                {"reports": [{"retry_seconds": True}]},
+                {"reports": [{"retry_seconds": 57, "limits": [{"period": "day"}]}]}]:
+        assert gate(report, calls, bad) != "format_then_quota_settled"
+    for obj, key, value in (
+        (report, "quota_fallback_ids", [6, 9, 10, 8, 8]), (report, "deferred_audit_ids", [2]),
+        (batch, "deferred_ids", list(range(10, 30))), (report, "processed_raw_item_ids", [2, 3]),
+        (hosted, "omitted", {"10": "validation_or_claim"}), (hosted, "omitted", {}),
+        (hosted, "stop_reason", "time_budget"), (hosted, "model_calls", 18),
+        (rows[1], "settled_for_queue", False), (rows[2], "call_offset", 8),
+        (rows[-1], "lifecycle_reason", "unconfirmed"), (rows[-1], "raw_item_id", 5),
+        (calls[15], "task", "audit_rejection"), (calls[-1], "status", "failed"),
+        (calls[7], "status", "failed"), (failed[0], "scope", "other"),
+    ):
+        original = obj.get(key)
+        obj[key] = value
+        assert gate(report, calls, quota) != "format_then_quota_settled", key
+        obj[key] = original
+
+
 def test_probe_after_only_rejection_audit_failed(tmp_path):
     # №24717. После 5xx перепроверки Gemini успешно оценил восемь новых тем.
     report = _busy_report(43)
