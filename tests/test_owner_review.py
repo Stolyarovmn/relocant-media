@@ -536,6 +536,23 @@ def _two_owner_drafts(engine):
     return first, second
 
 
+def test_sensitive_draft_without_official_source_does_not_displace_other_drafts(engine):
+    first, second = _two_owner_drafts(engine)
+    with Session(engine) as session:
+        run = session.get(EditorialRun, first)
+        run.outcome = {**run.outcome, "reason": "sensitive_topic_requires_human_review"}
+        session.commit()
+        assert pending_owner_decision_holds(engine, now=NOW) == [first, second]
+        run.evidence = {**run.evidence, "documents": [
+            {**doc, "ownership": "media"} for doc in run.evidence["documents"]]}
+        session.commit()
+    assert pending_owner_decision_holds(engine, now=NOW) == [second, first]
+    prepare_owner_decision_holds(engine, ReviewProvider(), _live, now=NOW, limit=1)
+    with Session(engine) as session:
+        assert not lifecycle_state(session, first, now=NOW).get("owner_prepare_attempts")
+        assert lifecycle_state(session, second, now=NOW)["owner_prepare_attempts"] == 1
+
+
 @pytest.mark.parametrize("delay", [0, 60])
 def test_owner_preparation_checks_remaining_delay_between_drafts(engine, delay):
     first, second = _two_owner_drafts(engine)
@@ -724,6 +741,56 @@ def test_owner_provider_recovery_is_bounded_and_only_for_interrupted_reviews(eng
         assert result == {"prepared": 0, "blocked": int(expected)}
     with Session(engine) as session:
         assert "_package" not in session.get(EditorialRun, raw_id).outcome
+        assert session.scalar(select(func.count()).select_from(Submission)) == 0
+
+
+@pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])
+@pytest.mark.parametrize("case", ["restored", "still_invalid", "rejected_facts", "correction"])
+def test_invalid_initial_review_has_one_delayed_full_retry(engine, task, case):
+    raw_id = _manual_draft(engine, "policy_requires_human_review", ownership="media")
+    with Session(engine) as session:
+        lifecycle_state(session, raw_id, now=NOW)
+        session.commit()
+
+    class Invalid(ReviewProvider):
+        def generate_json(self, **kwargs):
+            response = super().generate_json(**kwargs)
+            if kwargs["task"] == "independent_facts" and case == "rejected_facts":
+                return json.dumps({**json.loads(response), "verdict": "reject"})
+            if kwargs["task"] == task:
+                if case == "correction" and "response_format_correction" in json.loads(
+                        kwargs["prompt"]):
+                    return response
+                return "{}"
+            return response
+
+    entries = []
+    for minute in (0, 30):
+        prepare_owner_decision_holds(engine, Invalid(), _live,
+                                     now=NOW + timedelta(minutes=minute), audit=entries.append)
+    due = NOW + timedelta(minutes=60)
+    assert not pending_owner_decision_holds(engine, now=due - timedelta(seconds=1))
+    if case in ("rejected_facts", "correction"):
+        assert not pending_owner_decision_holds(engine, now=due)
+        assert not any(e.get("error_detail") == "review_format_interrupted" for e in entries)
+        return
+    assert pending_owner_decision_holds(engine, now=due) == [raw_id]
+    assert entries[-1]["error_detail"] == "review_format_interrupted"
+    provider = ReviewProvider() if case == "restored" else Invalid()
+    result = prepare_owner_decision_holds(engine, provider, _live, now=due)
+    if case == "restored":
+        assert provider.calls == ["independent_facts", "independent_utility"]
+        assert result == {"prepared": 1, "blocked": 0}
+    else:
+        assert result == {"prepared": 0, "blocked": 1}
+    assert not pending_owner_decision_holds(engine, now=due + timedelta(minutes=31))
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=due)
+        assert state["owner_prepare_attempts"] == 3
+        assert state["attempts"] == state["fallback_attempts"] == 0
+        run = session.get(EditorialRun, raw_id)
+        assert run.outcome["status"] == "human_review"
+        assert ("_package" in run.outcome) == (case == "restored")
         assert session.scalar(select(func.count()).select_from(Submission)) == 0
 
 
