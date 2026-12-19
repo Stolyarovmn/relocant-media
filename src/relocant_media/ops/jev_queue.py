@@ -82,6 +82,7 @@ class MediaPanel:
         self.movable: dict[int, datetime] = {}
         self.deferrable: set[int] = set()
         self.noise_only: set[int] = set()
+        self.politics_only: set[int] = set()
         self.statements: set[int] = set()
         self.past: dict[str, dict[str, str]] = {}
         self.past_ids: dict[str, int] = {}
@@ -92,6 +93,7 @@ class MediaPanel:
         self.held: set[str] = set()
         self.flags: dict[str, bool] = {}
         self.labelled: set[str] = set()
+        self.unsafe_kinds: set[str] = set()
         self.stats: dict[str, Any] = {"status": "cached_only" if cached_only else "empty"}
         self.record: dict[str, Any] = {"version": _VERSION, "stats": self.stats}
         self.ready = False
@@ -115,8 +117,11 @@ class MediaPanel:
             self.movable[row.key] = row.deadline
             if can_defer_media(row):
                 self.deferrable.add(row.key)
-            elif can_defer_media(row, noise=True):
-                self.noise_only.add(row.key)
+            else:
+                if can_defer_media(row, noise=True):
+                    self.noise_only.add(row.key)
+                if can_defer_media(row, politics=True):
+                    self.politics_only.add(row.key)
         self.items[row.key] = article
         self.fingerprints[row.key] = raw_fingerprint(item)
 
@@ -170,7 +175,7 @@ class MediaPanel:
             self._recent(session, now)
         # Используем только первые независимые сравнения уникальных версий.
         high = low = hit = missed = 0
-        marked: set[str] = set()
+        marked: dict[str, set[str]] = {}
         versions: dict[int, str] = {}
         for run in reversed(history):
             panel = run.get("jev_media")
@@ -189,14 +194,18 @@ class MediaPanel:
                                            if k in signals and isinstance(v, str)})
                 for digest, partner in checks.items():
                     if digest in signals:
-                        marked.add(digest)
+                        kind = "politics" if partner is None else "repeat"
+                        marked.setdefault(digest, set()).add(kind)
                     if digest in signals and (partner is None or (
                             isinstance(partner, str) and partner != digest
                             and (partner in signals or partner in self.past))):
                         self.screening[digest] = partner
                 noise = panel.get("noise")
                 if isinstance(noise, list) and len(noise) <= MAX_ITEMS:
-                    self.noise.update(d for d in noise if isinstance(d, str) and d in signals)
+                    for digest in noise:
+                        if isinstance(digest, str) and digest in signals:
+                            marked.setdefault(digest, set()).add("noise")
+                            self.noise.add(digest)
             held = panel.get("held")
             if isinstance(held, list) and len(held) <= MAX_PRIMARY_ITEMS:
                 self.held.update(v for v in held if isinstance(v, str) and v in self.flags)
@@ -224,7 +233,6 @@ class MediaPanel:
         useful = [0, 0]
         reviewed_held = useful_held = 0
         reviewed_marked = useful_marked = 0
-        marked.update(self.noise)
         if versions:
             rows = session.execute(select(
                 RawItem.id, RawItem.source_id, RawItem.title, RawItem.body,
@@ -258,11 +266,15 @@ class MediaPanel:
                 if digest in marked:
                     reviewed_marked += 1
                     useful_marked += int(passed)
+                    if passed:
+                        self.unsafe_kinds.update(marked[digest])
                 if digest in self.held:
                     reviewed_held += 1
                     useful_held += int(passed)
         self.ready = (self.ready and useful[1] >= 1 and reviewed[0] >= 1
                       and useful[1] * reviewed[0] > useful[0] * reviewed[1])
+        for kind in ("repeat", "noise", "politics"):
+            self.stats[kind + "_quality_blocked"] = int(kind in self.unsafe_kinds)
         self.stats.update(criteria=_VERSION, reviewed_high=reviewed[1], useful_high=useful[1],
                           reviewed_marked=reviewed_marked, useful_marked=useful_marked,
                           reviewed_held=reviewed_held, useful_held=useful_held,
@@ -329,20 +341,31 @@ class MediaPanel:
 
     def decisions(self, protected: set[int]) -> dict[int, tuple[str, int | None, bool]]:
         """Решения по всей оценённой части очереди, включая темы за пределами окна."""
-        if (not self.assist or self.stats.get("useful_held") or self.stats.get("useful_marked")
+        # Ошибка известной категории останавливает каждое правило, пометившее
+        # полезную версию. Без атрибуции или при ошибке удержания останавливаем всё.
+        if (not self.assist or self.stats.get("useful_held")
+                or (self.stats.get("useful_marked") and not self.unsafe_kinds)
                 or self.stats.get("status") not in ("ok", "empty", "cached_only")):
             return {}
         present = {digest: key for key, (digest, _) in self.items.items()}
         result: dict[int, tuple[str, int | None, bool]] = {}
         leaders = {v for v in self.screening.values() if v in present}
         for digest, key in present.items():
-            movable = key in self.deferrable or (digest in self.noise and key in self.noise_only)
+            movable = (key in self.deferrable or (digest in self.noise and key in self.noise_only)
+                       or (key in self.politics_only and digest in self.screening
+                           and self.screening[digest] is None))
             if (not movable or key in protected
                     or self.confirmed.get(digest) != self.fingerprints[key]
                     or (digest not in self.screening and digest not in self.noise)
                     or digest in leaders or self.flags.get(digest) is not False):
                 continue
             partner = self.screening.get(digest)
+            if digest in self.noise and digest in self.screening:
+                continue
+            kind = "repeat" if partner is not None else (
+                "noise" if digest in self.noise else "politics")
+            if kind in self.unsafe_kinds:
+                continue
             if partner is not None:
                 leader = (self.items[present[partner]][1] if partner in present
                           else self.past.get(partner))
@@ -356,8 +379,7 @@ class MediaPanel:
                     continue
                 result[key] = "jev_repeat", other, partner in self.past
             else:
-                result[key] = ("jev_noise" if digest in self.noise else "jev_politics",
-                               None, False)
+                result[key] = "jev_" + kind, None, False
         for kind in ("repeat", "noise", "politics"):
             self.stats[kind + "_candidates"] = sum(
                 why == "jev_" + kind for why, _, _ in result.values())

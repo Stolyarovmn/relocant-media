@@ -742,13 +742,20 @@ def _venue_review_held(row: dict[str, Any], sequence: list[str]) -> bool:
 
 def _claims_quota_resolved(primary: list[Any], errors: list[Any],
                            rows: list[Any], tasks: dict[int, list[str]]) -> bool:
-    """Единственный 429 после оценки. GPT закончил тот же черновик до согласования."""
-    if (len(errors) != 1 or len(primary) < 3 or primary[-1].get("task") != "claims"
+    """429 при извлечении фактов после успешной оценки. GPT закончил тот же черновик."""
+    if (not errors or len(primary) < 3 or primary[-1].get("task") != "claims"
             or primary[-1].get("error_phase") != "http_error_429"
             or primary[-2].get("task") != "rank"
-            or any(c.get("status") != "completed" or c.get("error_phase") for c in primary[:-1])):
+            or primary[-2].get("status") != "completed" or primary[-2].get("error_phase")):
         return False
-    key = errors[0]["raw_item_id"]
+    # В начале серии допустимы только предыдущие 5xx оценки. Все их номера,
+    # решения и порядок ошибок также сверяются в _ranked_quota_verified.
+    earlier = [c for c in primary[:-2] if c.get("status") != "completed" or c.get("error_phase")]
+    if (len(earlier) != len(errors) - 1 or any(
+            c.get("task") != "rank" or c.get("status") != "failed"
+            or c.get("error_phase") != "http_error_5xx" for c in earlier)):
+        return False
+    key = errors[-1]["raw_item_id"]
     if tasks.get(key) != ["rank", "claims", "verify", "draft"]:
         return False
     return any(row["raw_item_id"] == key and row.get("status") == "human_review"
@@ -785,9 +792,26 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
     pending.update(report.get("lifecycle_fallback_ids", []))
     # При обработке повтора его номер может уже быть среди первичных решений.
     pending.update(tasks.keys() & set(report["processed_raw_item_ids"]))
+    # №24574. Ещё до 429 одна повторная попытка Gemini могла исчерпать
+    # срок. Это не вызов GPT. Исключаем её только по совпадению снимка
+    # ошибки и единственного пропуска в полностью обработанном пакете.
+    expired = False
+    if (hosted.get("omitted") and report["batch_preselection"].get("status") == "ranked"
+            and not any(report.get(k) for k in (
+                "lifecycle_fallback_ids", "flight_review_ids", "deferred_audit_ids",
+                "scheduled_audit_retry_ids"))):
+        for error in errors[:-1]:
+            if (error["error_phase"] == "http_error_5xx" and _expired_retry(error, hosted, tasks)
+                    and error["lifecycle_at_error"].get("audit_attempts") == 0
+                    and type(error["lifecycle_at_error"]["audit_attempts"]) is int
+                    and pending == tasks.keys() | {error["raw_item_id"]}):
+                pending.remove(error["raw_item_id"])
+                expired = True
+                break
     # №24015. При сборке пакета GPT уже не мог начать часть материалов.
     # Сверяем ВСЕ пропуски и все вызовы до перехода к другим, нетронутым темам.
-    deadline_only = hosted.get("status") == "processed" and bool(hosted.get("omitted"))
+    deadline_only = (not expired and hosted.get("status") == "processed"
+                     and bool(hosted.get("omitted")))
     if deadline_only:
         missing = pending - tasks.keys()
         if (not missing or len(errors) != 1 or report.get("lifecycle_fallback_ids")
@@ -822,7 +846,8 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
                 or hosted["not_started_count"] != len(pending)
                 or hosted.get("omitted") != {str(i): "reserve_stopped" for i in pending}):
             return False
-    elif (hosted.get("status") != "processed" or (hosted.get("omitted") and not deadline_only)
+    elif (hosted.get("status") != "processed"
+          or (hosted.get("omitted") and not (deadline_only or expired))
           or hosted.get("stop_reason") or hosted.get("not_started_count")):
         return False
     primary = calls[:-hosted["model_calls"]]

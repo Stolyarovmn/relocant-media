@@ -4293,6 +4293,7 @@ def test_hosted_gpt_reports_both_packets_and_only_public_primary_omissions(tmp_p
 def test_hosted_gpt_audit_omissions_only_count_known_reasons(tmp_path, capsys):
     (tmp_path / "server-report.json").write_text(json.dumps({
         "deferred_audit_ids": [101, 102, 103],
+        "lifecycle_fallback_ids": [102, 103, 105],
         "quota_fallback_ids": [104],
         "hosted_gpt_fallback": {
             "status": "processed", "materials": [{"raw_item_id": 103, "status": "skipped"}],
@@ -4303,6 +4304,7 @@ def test_hosted_gpt_audit_omissions_only_count_known_reasons(tmp_path, capsys):
     runtime._report_hosted_gpt(tmp_path)
     result = json.loads(capsys.readouterr().out)["hosted_gpt_fallback"]
     assert result["audit_omitted_counts"] == {"deadline": 1}
+    assert result["lifecycle_omitted_counts"] == {"deadline": 1}
     assert result["quota_omitted_counts"] == {"not_pending": 1}
     assert not any(s in str(result) for s in ("101", "102", "104", "105", "PRIVATE"))
 

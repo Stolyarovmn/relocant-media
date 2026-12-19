@@ -212,6 +212,39 @@ def outcomes(tmp_path):
     engine.dispose()
 
 
+@pytest.mark.parametrize("kind", ["noise", "politics", "repeat"])
+def test_useful_mark_blocks_only_its_own_rule_including_cached_versions(outcomes, kind):
+    run = history()
+    data = run["jev_media"]
+    digest = data["versions"]["50"]
+    partner = data["versions"]["60"]
+    data.update(stats={"status": "ok", "controls_passed": 18}, screening={})
+    if kind == "noise":
+        data["noise"] = [digest]
+    else:
+        data["screening"][digest] = partner if kind == "repeat" else None
+    panel = MediaPanel(assist=True, cached_only=True)
+    panel.restore([run], session=outcomes)
+    for i in (1, 2, 3, 4):
+        panel.include(item(i), article(i), source())
+        current = panel.items[i][0]
+        panel.flags[current] = False
+        panel.confirmed[current] = panel.fingerprints[i]
+    panel.noise.add(panel.items[1][0])
+    panel.screening[panel.items[2][0]] = None
+    panel.screening[panel.items[3][0]] = panel.items[4][0]
+    panel.items[4][1].update(panel.items[3][1])
+    expected = {1: ("jev_noise", None, False), 2: ("jev_politics", None, False),
+                3: ("jev_repeat", 4, False)}
+    assert panel.decisions(set()) == {
+        k: row for k, row in expected.items() if row[0] != "jev_" + kind}
+    assert panel.stats["useful_marked"] == 1
+    assert _triage_counts({"jev_media": panel.record}, [])["jev_media"][
+        kind + "_quality_blocked"] == 1
+    panel.stats["useful_held"] = 1
+    assert not panel.decisions(set())
+
+
 def test_queue_requires_editorial_results_and_unchanged_versions(outcomes):
     def check(run):
         panel = MediaPanel(assist=True, cached_only=True)

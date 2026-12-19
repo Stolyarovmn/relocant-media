@@ -52,12 +52,28 @@ def _statement(title: str, text: str, original: str) -> bool:
                 and not _IMPACT.search(text) and not _service(title, text))
 
 
-def can_defer_media(row: "MediaItem", *, noise: bool = False) -> bool:
+# Только устойчивые обороты. В той же статье может быть второе, буквальное
+# употребление слова. Его по-прежнему должны увидеть проверки ниже.
+_RHETORIC = re.compile(
+    r"\b(?:vodi (?:drzavu|drzava|kampanju|pregovore|razgovore|istragu|politiku)|"
+    r"politick(?:u cenu|a cena|e cene|oj ceni)|(?:kritik\w*|optuzb\w*) na racun|"
+    r"donosenje odluka(?= nec[eu] cekati\b)|donosio odluke(?= (?:kazao|pred nama)\b)|"
+    r"odluka(?= biramo coveka\b)|a ne povratak(?= u jedno)|ne kao jednog)\b"
+)
+
+
+def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = False) -> bool:
     """Практические изменения и опровержения не уступают место по оценке модели."""
     title = _clean(row.title)
-    text = title + " " + _clean(row.lead)
-    if (not row.movable or row.local or _IMPACT.search(text) or _service(title, text)
-            or _CHANGE.search(title)):
+    lead = _clean(row.lead)
+    text = title + " " + lead
+    if not row.movable or row.local or _CHANGE.search(title) or _service(title, text):
+        return False
+    if politics:
+        # Не образуем оборот на границе заголовка и статьи. Отрицания
+        # в самом заголовке и все признаки услуг проверяем без подстановки.
+        text = _RHETORIC.sub(" ", title) + " " + _RHETORIC.sub(" ", lead)
+    if _IMPACT.search(text):
         return False
     if not noise:
         return not _CHANGE.search(text)

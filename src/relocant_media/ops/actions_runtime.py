@@ -908,6 +908,7 @@ def _report_hosted_gpt(run_dir: Path) -> None:
             summary["primary_omitted"] = omitted
     # Выводим только причины и количество пропусков без номеров перепроверок.
     for field, counter in (("deferred_audit_ids", "audit_omitted_counts"),
+                           ("lifecycle_fallback_ids", "lifecycle_omitted_counts"),
                            ("quota_fallback_ids", "quota_omitted_counts")):
         offered = value.get(field)
         if (not isinstance(offered, list) or not 0 < len(offered) <= MAX_PRIMARY_ITEMS

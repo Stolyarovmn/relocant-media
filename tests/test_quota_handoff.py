@@ -865,6 +865,68 @@ def _check_reserve_window(database, tmp_path, monkeypatch, origin, offered):
         server_cycle._reserve_window(database, tmp_path / "again", origin)
 
 
+def test_rank_quota_after_closed_gemini_retry_only_takes_untouched_topics(tmp_path):
+    """№24574. Четыре 5xx и 429, одна из попыток закрыта ещё до сборки пакета."""
+    from relocant_media.ops.actions_runtime import _schedule_queue
+    from relocant_media.ops.queue_cadence import reserve_target
+
+    snapshot = {"state": "blocked", "reason": "fallback_deadline_exceeded",
+                "attempts": 2, "fallback_attempts": 0, "audit_attempts": 0}
+    errors = [{"raw_item_id": key, "error_type": "GeminiWorkerError",
+               "error_phase": "http_error_5xx", "scope": "gemini_5xx"} for key in range(1, 5)]
+    errors[0]["lifecycle_at_error"] = snapshot
+    errors.append({"raw_item_id": 5, "error_type": "GeminiWorkerError",
+                   "error_phase": "http_error_429"})
+    calls = [{"provider": "gemini", "task": name, "status": "completed"}
+             for name in ("batch_preselect", "rank", "rank", "rank")]
+    calls.extend({"provider": "gemini", "task": "rank", "status": "failed",
+                  "error_phase": e["error_phase"]} for e in errors)
+    rows = []
+    for i, key in enumerate((3, 2, 4, 5)):
+        rows.append({"raw_item_id": key, "call_offset": 4*i, "call_count": 4,
+                     "status": "human_review", "reason": "policy_requires_human_review",
+                     "lifecycle_state": "blocked" if i < 3 else "waiting",
+                     "lifecycle_reason": "separate_publication_approval_required" if i < 3
+                     else "waiting_for_owner_review_preparation"})
+        calls.extend({"provider": "openai", "task": t, "status": "completed"}
+                     for t in ("rank", "claims", "verify", "draft"))
+    hosted = {"status": "processed", "materials": rows, "omitted": {"1": "not_pending"},
+              "packet_sizes": [4], "model_calls": 16}
+    report = {"run_id": 24574, "status": "PRIMARY_PARTIAL", "remaining_eligible_count": 124,
+              "gpt_deferred_count": 0, "processed_raw_item_ids": [6, 7, 8],
+              "processing_errors": errors, "hosted_gpt_fallback": hosted,
+              "batch_preselection": {"status": "ranked", "submitted_count": 29,
+                  "selected_ids": [2, 7, 3, 4, 8, 5], "media_extension_ids": [9, 10],
+                  "full_review_ids": list(range(1, 11)), "deferred_ids": list(range(11, 32))}}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    state = {"last_editorial_at": NOW.isoformat(), "finished_at": NOW.isoformat()}
+    assert _schedule_queue(state, tmp_path, queue_only=False, calls=calls,
+                           quota={"reports": []}) == (True, "reserve_after_rank_quota")
+    assert state["queue_series"]["target"] == [24574, *range(11, 21)]
+    # Если лимит достигнут на следующем шаге, проверяем и оценку перед ним,
+    # и завершение черновика именно этой темы.
+    claims = [*calls[:8], {"provider": "gemini", "task": "rank", "status": "completed"},
+              {**calls[8], "task": "claims"}, *calls[9:]]
+    assert reserve_target(report, claims) == state["queue_series"]["target"]
+    for index, task in ((4, "verify"), (8, "draft"), (-1, "repair_draft")):
+        changed = claims.copy()
+        changed[index] = {**changed[index], "task": task}
+        assert not reserve_target(report, changed)
+    for change in ({"state": "waiting"}, {"reason": "processing_error"}, {"attempts": 1},
+                   {"fallback_attempts": 1}, {"audit_attempts": False}):
+        errors[0]["lifecycle_at_error"] = {**snapshot, **change}
+        assert not reserve_target(report, calls)
+    errors[0]["lifecycle_at_error"] = snapshot
+    for change in ({"omitted": {"2": "not_pending"}}, {"omitted": {"1": "deadline"}},
+                   {"packet_sizes": [5]}, {"stop_reason": "call_budget"}, {"model_calls": 15}):
+        assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, **change}}, calls)
+    for change in ({"queue_only": True}, {"deferred_audit_ids": [6]},
+                   {"lifecycle_fallback_ids": [1]}, {"scheduled_audit_retry_ids": [7]}):
+        assert not reserve_target({**report, **change}, calls)
+    assert not reserve_target(report, calls[1:])
+    assert not reserve_target(report, calls[:-1])
+
+
 def test_rank_quota_with_expired_positions_preserves_fresh_reserve(tmp_path):
     """№24015. Три позиции не вошли по сроку, три получили решения за шесть вызовов."""
     from relocant_media.ops.actions_runtime import _schedule_queue

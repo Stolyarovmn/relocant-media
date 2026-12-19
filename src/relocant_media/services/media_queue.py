@@ -152,7 +152,7 @@ def close_screened(session: Session, *, now: datetime, key: int, fingerprint: st
     # Модель видела короткое начало. Перед отказом проверяем и остальную статью.
     full = MediaItem(key, raw.title, article_text(raw.source_id, raw.body),
                      life._stamp(record.details["deadline_at"]), False, True)
-    if not can_defer_media(full, noise=reason == "jev_noise"):
+    if not can_defer_media(full, noise=reason == "jev_noise", politics=reason == "jev_politics"):
         return False
     fields: dict[str, Any] = {}
     if reason == "jev_repeat":
