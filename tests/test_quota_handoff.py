@@ -48,6 +48,79 @@ def database(tmp_path):
     engine.dispose()
 
 
+@pytest.mark.parametrize("case", [
+    "late", "recovered", "invalid", "not_urgent", "too_late", "closed", "earlier", "unconfirmed",
+])
+def test_late_quota_in_extra_pass_uses_only_free_places_in_first_packet(
+        database, tmp_path, monkeypatch, case):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for i in range(2, 22):
+            at = NOW - timedelta(minutes=45 - i)
+            session.add(RawItem(id=i, source_id=media.id, external_id=f"late-{i}",
+                title=f"Vest broj {i}", url=f"https://nova.rs/test/{i}/",
+                body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
+                ingested_at=at))
+            session.flush()
+            lifecycle_state(session, i, now=at)
+        session.commit()
+    calls = []
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW, fallback_enabled=True,
+        cooldown_remaining=lambda task: 60 if len(calls) == 10 and case != "recovered" else 0)
+    left = {"not_urgent": 31, "too_late": 3}.get(case, 9)
+    deadlines = {i: NOW + timedelta(minutes=left) for i in range(2, 22)}
+
+    def prepare(key):
+        calls.append(key)
+        if len(calls) not in (4, 9 if case == "earlier" else 10):
+            return {"status": "skipped"}
+        error = worker.GeminiWorkerError()
+        if case != "unconfirmed":
+            error.call_started_at = NOW.isoformat()
+        error.phase = "http_error_5xx" if len(calls) == 4 else "http_error_429"
+        raise error
+
+    def choose(pool, n):
+        return pool[:n], {"status": "ranked", "submitted_count": len(pool) + int(case == "invalid"),
+                          "selected_ids": [row["raw_item_id"] for row in pool[:n]],
+                          "deferred_ids": [row["raw_item_id"] for row in pool[n:]]}
+
+    report = primary_cycle.run_cycle(
+        database, city="belgrade", output=tmp_path / "late", now=NOW,
+        ingest=lambda: {"failures": 0, "queue_only": True, "queue_first": True},
+        process=lambda key: runtime.process(key, prepare), limit=10, continue_on_error=True,
+        preselect=choose, freshness_timezone="Europe/Belgrade", close_window=False,
+        lifecycle_due=lambda: ([], set(deadlines) if case == "closed" and calls else {1}),
+        first_attempt_deadlines=lambda: deadlines,
+        offer_waiting_media=runtime.offer_waiting_media,
+    )
+    assert report["status"] == "PRIMARY_PARTIAL", report
+    assert len(calls) == report["first_attempts"]["started"] == 10
+    if case != "late":
+        assert "quota_fallback_ids" not in report
+        return
+    offered = report["quota_fallback_ids"]
+    assert len(offered) == 3 and set(offered).isdisjoint(calls)
+    assert set(offered) <= set(report["batch_preselection"]["deferred_ids"])
+    with Session(database) as session:
+        packets = build_hosted_requests(
+            session, now=NOW, cycle_id=report["run_id"], current_only=True,
+            minimum_response_time=timedelta(minutes=5), selection=HostedSelection())
+        assert len(packets) == 1
+        assert {row["raw_item_id"] for row in packets[0]["candidates"]} == {
+            calls[3], calls[9], *offered}
+        for key in offered:
+            state = lifecycle_state(session, key, now=NOW)
+            assert state["attempts"] == state["fallback_attempts"] == 0
+
+
 @pytest.mark.parametrize("problem", [
     "none", "mixed", "order", "busy", "disabled", "unconfirmed",
     "comparison", "bad_ids", "quota",

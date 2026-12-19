@@ -31,7 +31,11 @@ from relocant_media.ops.material_errors import (
     lifecycle_at_error,
     material_failure,
 )
-from relocant_media.ops.queue_cadence import quota_spare_target, verified_deferred_media
+from relocant_media.ops.queue_cadence import (
+    quota_spare_target,
+    verified_deferred_media,
+    verified_unselected,
+)
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
@@ -1114,6 +1118,40 @@ def run_cycle(
             pending_ids = lifecycle_fallback_items() if lifecycle_fallback_items else set()
             ordered = pending_ids if isinstance(pending_ids, list) else sorted(pending_ids)
             fallback_ids = ordered[:limit + len(extra_ids)]
+            # №24679. При 429 в конце дополнительного прохода не будет
+            # следующей позиции, на которой сработал бы обычный перенос.
+            # Заполняем свободные места первого пакета GPT. До захвата
+            # резервом это по-прежнему ожидание, без списания попытки.
+            if (queue_first and not queue_check and offer_waiting_media and deadlines
+                    and not quota_deferred and not fallback_ids and not isolated
+                    and "extension_stop" not in heartbeat
+                    and 0 < len(processing_errors) < SMALL_PASS
+                    and len(processed) + len(processing_errors) == MAX_PRIMARY_ITEMS
+                    and processing_errors[-1]["raw_item_id"]
+                    == manifest["candidates"][-1]["raw_item_id"]
+                    and processing_errors[-1].get("error_phase") == "http_error_429"
+                    and all(e["error_type"] == "GeminiWorkerError" for e in processing_errors)
+                    and all(e.get("scope") == "gemini_5xx" for e in processing_errors[:-1])
+                    and heartbeat["batch_preselection"].get("status") == "ranked"):
+                unselected = verified_unselected(heartbeat["batch_preselection"])
+                unselected.difference_update(processed, gpt_deferred, lifecycle_excluded, due_tail,
+                                             (e["raw_item_id"] for e in processing_errors))
+                urgent = [row for row in pool if row["raw_item_id"] in unselected
+                          and row["raw_item_id"] in deadlines
+                          and deadlines[row["raw_item_id"]] <= review_start + NEXT_COLLECTION_WINDOW
+                          and _public_media(row) and row["source"].get("auto_publish") is True
+                          and row["source"].get("high_risk") is False
+                          and not row.get("local_road_closure")]
+                offers = _offer_quota_tail(
+                    urgent, deadlines, slots=SMALL_PASS - len(processing_errors),
+                    review_end=review_end,
+                    clock=lambda: now + timedelta(seconds=monotonic() - cycle_started),
+                    offer=offer_waiting_media,
+                )
+                if offers:
+                    heartbeat["quota_media_tail_ids"] = offers
+                    quota_fallback.extend(offers)
+                    quota_deferred.update(offers)
             if (not queue_only and not submissions_only and close_window and deadlines
                     and offer_waiting_media and quota_fallback and not processing_errors
                     and not processed and gemini_preselection_phase(heartbeat) == "http_error_429"

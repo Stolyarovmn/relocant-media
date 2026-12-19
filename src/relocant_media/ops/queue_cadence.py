@@ -280,6 +280,11 @@ def verified_deferred_media(previous: dict[str, Any], *, paused: bool,
                 batch.get("status") == "ranked" or paused and _comparison_outage(batch)
                 or quota and gemini_preselection_phase(previous) == "http_error_429")):
         return set()
+    return verified_unselected(batch)
+
+
+def verified_unselected(batch: dict[str, Any]) -> set[int]:
+    """Нетронутая часть сравнения, без пересечений с полным разбором."""
     selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
     full, extra = batch.get("full_review_ids"), batch.get("media_extension_ids", [])
     if not all(isinstance(ids, list) and all(type(i) is int and i > 0 for i in ids)
