@@ -4,7 +4,11 @@ from typing import Any
 
 from relocant_media.ai.diagnostics import gemini_preselection_phase
 from relocant_media.ai.openai_responses import MAX_CALLS, MIN_CALLS_TO_START
-from relocant_media.ops.material_errors import resolved_by_reserve
+from relocant_media.ops.material_errors import (
+    local_validation_failure,
+    recovered_response,
+    resolved_by_reserve,
+)
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS
 
 LARGE_QUEUE = 10
@@ -1054,6 +1058,85 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
             or hosted["not_started_count"] != len(pending)):
         return None
     return target
+
+
+def verified_validation_stop(report: dict[str, Any], calls: list[Any]) -> bool:
+    """Один восстановившийся 5xx и ошибки проверки отдельных первых попыток."""
+    batch = report.get("batch_preselection")
+    attempts = report.get("first_attempts")
+    done = report.get("processed_raw_item_ids")
+    errors = report.get("processing_errors")
+    hosted = report.get("hosted_gpt_fallback")
+    if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only") is not True
+            or report.get("queue_first") is not True or report.get("submissions_only")
+            or report.get("extension_stop") or report.get("quota_deferred_count")
+            or report.get("lifecycle_fallback_ids") or report.get("quota_fallback_ids")
+            or report.get("queue_recovery_paused") or "recovered_rank_at" in report
+            or (available_events(report) or 0) < 2 * LARGE_QUEUE
+            or not isinstance(batch, dict) or batch.get("status") != "ranked"
+            or not verified_unselected(batch)
+            or not isinstance(attempts, dict) or type(attempts.get("started")) is not int
+            or attempts["started"] != MAX_PRIMARY_ITEMS
+            or not isinstance(done, list) or not all(type(k) is int and k > 0 for k in done)
+            or not isinstance(errors, list) or not 2 <= len(errors) < MAX_PRIMARY_ITEMS // 2
+            or len(errors) + len(done) != MAX_PRIMARY_ITEMS or not isinstance(hosted, dict)):
+        return False
+    failed: set[int] = set()
+    outage = None
+    for error in errors:
+        if not isinstance(error, dict):
+            return False
+        key = error.get("raw_item_id")
+        state = error.get("lifecycle_at_error")
+        if (type(key) is not int or key <= 0 or not isinstance(state, dict)
+                or state.get("state") != "waiting" or state.get("reason") != "processing_error"
+                or any(type(state.get(k)) is not int or state[k] != n for k, n in (
+                    ("attempts", 1), ("fallback_attempts", 0), ("audit_attempts", 0)))):
+            return False
+        failed.add(key)
+        if local_validation_failure(error):
+            continue
+        if (outage or error.get("error_type") != "GeminiWorkerError"
+                or error.get("scope") != "gemini_5xx"
+                or error.get("error_phase") != "http_error_5xx"
+                or not error.get("call_started_at")):
+            return False
+        outage = error
+    group = failed.union(done)
+    if (len(group) != MAX_PRIMARY_ITEMS or group != set(batch["full_review_ids"])
+            or not outage or not recovered_response(outage, calls)):
+        return False
+    # Нетронутые повторы остаются за обычным циклом. По резерву нужны
+    # квитанции всех вызовов и закрытие захватов до попытки доставки.
+    rows = hosted.get("materials")
+    if (not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows)
+            or hosted.get("call_limit") is not None):
+        return False
+    tasks = _reserve_tasks(hosted, calls)
+    if (not tasks or not tasks.keys() <= failed or outage["raw_item_id"] not in tasks
+            or not _complete_reserve(hosted, tasks)):
+        return False
+    primary = calls[:-hosted["model_calls"]]
+    if (not primary or primary[0].get("task") != "batch_preselect"
+            or primary[0].get("status") != "completed"
+            or sum(c.get("task") == "rank" for c in primary) < MAX_PRIMARY_ITEMS
+            or not all(c.get("provider") == "gemini" for c in primary)):
+        return False
+    for row in rows:
+        sequence = tasks[row["raw_item_id"]]
+        if (sequence[0] != "rank" or row.get("status") != "failed"
+                or row.get("failure_step") != "prepare" or not local_validation_failure(row)
+                or row.get("lifecycle_state") != "blocked"
+                or row.get("lifecycle_reason") != "fallback_attempt_failed"):
+            return False
+        if row["scope"] == "material_format":
+            if (sequence[-1] != row.get("error_stage")
+                    or sequence[-1] not in ("rank", "claims", "verify", "draft", "repair_draft",
+                                            "independent_facts", "independent_utility")):
+                return False
+        elif "verify" not in sequence or "draft" not in sequence:
+            return False
+    return True
 
 
 def verified_fresh_reserve(series: dict[str, Any], report: dict[str, Any],

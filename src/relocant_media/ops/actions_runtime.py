@@ -1247,15 +1247,21 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     if queue_only:
         # Новую пробу не назначаем. Если восстановление доказано, допустим
         # один обычный смешанный разбор в оставшееся время прежнего окна.
-        if (previous.get("kind") == "reserve" and quota is None
+        after_validation = (
+            previous.get("kind") == "backlog" and previous.get("done") == 0
+            and previous.get("last") == previous.get("full") and not previous.get("isolated")
+            and quota is None and queue_cadence.verified_validation_stop(report, calls))
+        if (quota is None
                 and previous.get("full") == ready.get("last_editorial_at")
-                and queue_cadence.verified_fresh_reserve(previous, report, calls)):
+                and (after_validation or queue_cadence.verified_fresh_reserve(
+                    previous, report, calls))):
             start = ready["last_editorial_at"]
             if not queue_cadence.has_time_for_extra(start, ready.get("finished_at", "")):
                 return False, "queue_window_closed"
             ready["queue_series"] = {"kind": "probe_after_reserve", "done": 1,
                                      "full": start, "last": ready["finished_at"]}
-            return True, "primary_probe_after_fresh_reserve"
+            return True, ("primary_probe_after_validation" if after_validation
+                          else "primary_probe_after_fresh_reserve")
         if previous.get("kind") in ("primary_probe", "probe_after_reserve"):
             # После отказа резерва разрешена только одна изолированная проверка Gemini.
             if report.get("queue_recovery_paused"):

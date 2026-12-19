@@ -357,6 +357,32 @@ def test_spent_gpt_attempt_preserves_primary_repair_even_on_stale_claim(fallback
     assert gpt_fallback.build_request(session, now=retry) is None
 
 
+def test_format_failure_keeps_call_range_after_claim_is_closed(fallback_session):
+    from relocant_media.ai.provider import StructuredOutputError
+    from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
+
+    session, raw, run = fallback_session
+    counter = 0
+
+    def prepare(key):
+        nonlocal counter
+        counter += 3
+        try:
+            json.loads("{")
+        except json.JSONDecodeError as exc:
+            raise StructuredOutputError("format", stage="verify") from exc
+
+    result = run_hosted_fallback(
+        session.get_bind(), run.id, prepare=prepare, check_access=lambda: None,
+        can_start=lambda: True, clock=lambda: NOW, model_calls=lambda: counter,
+    )
+    [row] = result["materials"]
+    assert row["raw_item_id"] == raw.id
+    assert row["scope"] == "material_format"
+    assert (row["call_offset"], row["call_count"]) == (0, 3)
+    assert row["lifecycle_reason"] == "fallback_attempt_failed"
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_hosted_failure_is_scoped_only_for_live_evidence_changes(fallback_session, changed):
     from relocant_media.ai.independent_reviews import require_unchanged_review_sources

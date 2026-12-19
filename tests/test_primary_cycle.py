@@ -1639,6 +1639,29 @@ def test_primary_records_exhausted_attempts_without_requesting_gpt_again(queue, 
         assert _fallback_required({**report, **change})
 
 
+def test_first_only_probe_excludes_all_previous_errors_even_if_offered_again(queue, tmp_path):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+        prior = begin_window(session, city="belgrade", now=NOW - timedelta(minutes=10))
+        prior.status = "partial"
+        prior.finished_at = NOW - timedelta(minutes=8)
+        prior.details = {**prior.details, "queue_first": True, "queue_only": True,
+                         "processing_errors": [{"raw_item_id": i} for i in ids[:3]]}
+        session.commit()
+
+    report = run_cycle(
+        engine, city="belgrade", output=tmp_path / "probe", now=NOW, refresh_until=True,
+        ingest=lambda: {**ingest_ok(), "queue_only": True,
+                        "queue_first": True, "queue_check": True},
+        process=process, lifecycle_due=lambda: ([], set()),
+        first_attempt_deadlines=lambda: {i: NOW + timedelta(hours=3) for i in ids},
+        preselect=lambda pool, n: (pool[:n], {"status": "ranked"}), close_window=False,
+    )
+    assert len(report["processed_raw_item_ids"]) == 5
+    assert set(report["processed_raw_item_ids"]).isdisjoint(ids[:3])
+
+
 @pytest.mark.parametrize(("check", "status", "slots"), [
     (False, "ranked", 5), (True, "ranked", 5), (True, "fallback", 0), (True, "not_needed", 0),
 ])

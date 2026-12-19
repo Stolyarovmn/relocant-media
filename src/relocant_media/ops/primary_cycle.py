@@ -544,6 +544,14 @@ def run_cycle(
                     ).order_by(SchedulerRun.id.desc()).limit(1))
             if queue_only:
                 heartbeat["queue_only"] = True
+                if queue_check and previous and previous.get("queue_first"):
+                    # В пробе нет повторов. Не возвращаем туда ошибки прошлой
+                    # десятки даже при изменении допуска к моменту старта.
+                    errors = previous.get("processing_errors")
+                    if isinstance(errors, list):
+                        isolated.update(row["raw_item_id"] for row in errors
+                                        if isinstance(row, dict)
+                                        and type(row.get("raw_item_id")) is int)
                 if previous and (failed := isolated_material_error(previous)) is not None:
                     isolated.add(failed)
                     heartbeat["queue_isolated_raw_item_id"] = failed
