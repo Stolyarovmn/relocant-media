@@ -40,6 +40,45 @@ def test_only_blob_transfers_request_ssh_compression(storage, operation, size, c
     assert storage.exchange_once(request, payload) == ({}, b"")
 
 
+@pytest.mark.parametrize("size,expected", [
+    (0, 180), (client.MAX_STATE, 180), (150 * 96 * 1024, 180),
+    (150 * 96 * 1024 + 1, 181), (92_996_244, 977), (client.MAX_BLOB, 1080),
+])
+def test_upload_time_is_bounded_and_rounded_up(size, expected):
+    assert client._upload_timeout(size) == expected
+
+
+@pytest.mark.parametrize("succeed", [True, False])
+def test_long_upload_timeout_only_once_then_reconnect(storage, monkeypatch, succeed):
+    data = b"x" * client.MIN_COMPRESSED_UPLOAD
+    request = {"op": "put_blob", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    monkeypatch.setattr(client, "UPLOAD_BYTES_PER_SECOND", 1024)
+    monkeypatch.setattr(storage, "_control_path", lambda compress: Path("/test/bulk"))
+    calls = []
+    pauses = []
+
+    def run(command, **kwargs):
+        header, _, payload = kwargs["input"].partition(b"\n")
+        assert json.loads(header) == request and payload == data
+        assert "-oStrictHostKeyChecking=yes" in command
+        calls.append((kwargs["timeout"], "-S" in command))
+        if not succeed or len(calls) == 1:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        kwargs["stdout"].write(b'{"ok":true}\n')
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(client.subprocess, "run", run)
+    monkeypatch.setattr(client.time, "sleep", pauses.append)
+    if succeed:
+        assert storage.exchange(request, data) == ({"ok": True}, b"")
+        assert calls == [(1054, True), (180, False)] and pauses == [1]
+    else:
+        with pytest.raises(client.SSHStorageError) as caught:
+            storage.exchange(request, data)
+        assert caught.value.reason == "timeout"
+        assert calls == [(1054, True), (180, False), (180, False)] and pauses == [1, 2]
+
+
 @pytest.mark.parametrize("operation", ["health", "read_state", "get_blob", "put_blob"])
 def test_safe_transport_retries_exact_request_and_payload(storage, monkeypatch, operation):
     calls = []
