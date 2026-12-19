@@ -1628,6 +1628,58 @@ def _busy_report(count=30):
             "remaining_eligible_count": count, "gpt_deferred_count": 0}
 
 
+def test_probe_after_only_rejection_audit_failed(tmp_path):
+    # №24717. После 5xx перепроверки Gemini успешно оценил восемь новых тем.
+    report = _busy_report(43)
+    full = list(range(1, 11))
+    batch = dict(status="ranked", full_review_ids=full, selected_ids=full[3:8],
+                 protected_ids=[3], media_extension_ids=full[8:],
+                 submitted_count=29, deferred_ids=list(range(11, 33)))
+    rejected = dict(raw_item_id=1, call_offset=0, call_count=2, settled_for_queue=True,
+                    status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+                    lifecycle_reason="fallback_editorial_rejection")
+    held = dict(raw_item_id=2, call_offset=2, call_count=2, settled_for_queue=True,
+                status="human_review", reason="selection_ungrounded_evidence",
+                lifecycle_state="blocked", lifecycle_reason="attempt_budget_exhausted")
+    hosted = dict(status="processed", packet_sizes=[2], model_calls=4, materials=[rejected, held])
+    report.update(batch_preselection=batch, processed_raw_item_ids=full,
+                  first_attempts={"started": 8}, deferred_audit_ids=[2],
+                  lifecycle_fallback_ids=[1, 2], hosted_gpt_fallback=hosted)
+    calls = [dict(provider="gemini", status="completed", task=task)
+             for task in ["batch_preselect", "audit_rejection", "audit_rejection"]
+             + ["rank"] * 5 + ["claims", "verify", "draft"] + ["rank"] * 3]
+    calls[2].update(status="failed", error_phase="http_error_5xx")
+    calls.extend(dict(provider="openai", status="completed", task="rank") for _ in range(4))
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    now = datetime.now(UTC).isoformat()
+    ready = {"last_editorial_at": now, "finished_at": now}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=None) == (True, "primary_probe_after_decisions")
+    assert ready["queue_series"] == dict(kind="primary_probe", full=now, last=now,
+                                          done=0, isolated=False)
+    gate = runtime.queue_cadence.recheck_gate
+    assert not runtime.queue_cadence.can_recheck(report, calls, None)
+    assert gate(report, calls, {"reports": []}) != "audit_settled"
+    assert gate(report, calls[:-1], None) != "audit_settled"
+    assert gate(report, calls[:2] + calls[3:14] + [calls[2]] + calls[14:], None) != "audit_settled"
+    for obj, key, value in (
+        (calls[2], "error_phase", "http_error_429"), (calls[2], "task", "rank"),
+        (calls[4], "status", "failed"), (calls[5], "task", "verify"),
+        (calls[13], "provider", "other"), (calls[-1], "task", "claims"),
+        (report, "deferred_audit_ids", [3]), (report, "lifecycle_fallback_ids", [2, 2]),
+        (report, "processed_raw_item_ids", full[:-1]), (report, "first_attempts", {"started": 1}),
+        (report, "extension_stop", "errors"), (report, "quota_deferred_count", 1),
+        (batch, "selected_ids", [1, 5, 6, 7, 8]), (batch, "submitted_count", 28),
+        (held, "call_offset", 1), (held, "lifecycle_state", "waiting"),
+        (held, "reason", "unknown"), (rejected, "settled_for_queue", False),
+        (hosted, "packet_sizes", [1]), (hosted, "omitted", {"3": "deadline"}),
+    ):
+        previous = obj.get(key)
+        obj[key] = value
+        assert gate(report, calls, None) not in ("eligible", "audit_settled"), key
+        obj[key] = previous
+
+
 def test_recheck_other_topics_after_format_error_transferred_to_owner(tmp_path):
     # №23197. Два отказа 5xx и ошибка формата при независимой проверке фактов.
     report = _busy_report(53)
