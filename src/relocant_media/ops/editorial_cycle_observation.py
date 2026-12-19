@@ -514,6 +514,8 @@ def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> 
     for name, data, fields in (
         ("media_triage", details.get("media_triage"),
          ("screened", "evaluated", "topics", "grouped", "unseen", "rotated",
+          "deadline_group", "deadline_target", "deadline_rotated", "deadline_new",
+          "deadline_ranked", "deadline_started",
           "statements", "similar_slots", "similar_replaced", "statement_slots",
           "statement_replaced")),
         ("jev_media", stats, (

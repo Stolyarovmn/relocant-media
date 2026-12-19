@@ -314,9 +314,20 @@ def _older_media(pool: list[dict[str, Any]], deadlines: dict[int, datetime],
              and row["source"].get("high_risk") is False]
     if len(fresh) < 2 * MIXED_PASS:
         return []
-    return sorted((row["raw_item_id"] for row in fresh
-                   if deadlines[row["raw_item_id"]] > until + MEDIA_LOOKAHEAD),
-                  key=lambda key: (deadlines[key], key))
+    ordered = sorted((row["raw_item_id"] for row in fresh
+                      if deadlines[row["raw_item_id"]] > until + MEDIA_LOOKAHEAD),
+                     key=lambda key: (deadlines[key], key))
+    # Первое место остаётся за самой старой темой. Второе при равном сроке
+    # может достаться впервые показанной, даже если модель отложила обе.
+    unseen = {row["raw_item_id"] for row in fresh if row.get("deadline_new") is True}
+    if ordered and unseen and ordered[0] not in unseen:
+        for i, key in enumerate(ordered[1:], 1):
+            if deadlines[key] != deadlines[ordered[0]]:
+                break
+            if key in unseen:
+                ordered.insert(1, ordered.pop(i))
+                break
+    return ordered
 
 
 def _comparison_media(
@@ -597,6 +608,8 @@ def run_cycle(
                     source_priorities=candidate_priorities() if candidate_priorities else None)
             if media_triage:
                 heartbeat["media_triage"] = media_triage
+            first_comparison = {row["raw_item_id"] for row in manifest["candidates"]
+                                if row.get("deadline_new") is True}
             if discarded := manifest.get("freshness_discarded"):
                 heartbeat["queue_freshness_discarded"] = discarded
             gpt_waiting = False
@@ -720,6 +733,13 @@ def run_cycle(
                     recovery_pool = pool
                     pool = _recovery_pool(pool, older_media)
                 selected, audit = preselect(pool, batch_slots)
+                if "deadline_group" in media_triage:
+                    # Контрольная выборка и отсев Jev могут сузить исходный список.
+                    ranked = set()
+                    if audit.get("status") == "ranked":
+                        ranked.update(audit.get("selected_ids", []))
+                        ranked.update(audit.get("deferred_ids", []))
+                    media_triage["deadline_ranked"] = len(first_comparison & ranked)
                 if (not queue_check and not submissions_only and deadlines and offer_waiting_media
                         and gemini_preselection_phase({"batch_preselection": audit})
                         == "http_error_429"):
@@ -1025,12 +1045,14 @@ def run_cycle(
                     extra_started: set[int] = set()
                     media_started = 0
                     media_30m_started = 0
+                    deadline_started = 0
                     before_collection = aware_datetime(window["until"]) + NEXT_COLLECTION_WINDOW
                     for first_id in first_ids:
                         record = _read_record(session, first_id)
                         attempts = record.details.get("attempts") if record else None
                         if type(attempts) is int and attempts > 0:
                             started += 1
+                            deadline_started += int(first_id in first_comparison)
                             telegram_started += int(first_id in telegram_ids)
                             if first_id in extra_ids:
                                 extra_started.add(first_id)
@@ -1041,6 +1063,8 @@ def run_cycle(
                             if first_id in media_ids:
                                 media_started += 1
                                 media_30m_started += int(deadlines[first_id] <= before_collection)
+                    if "deadline_group" in media_triage:
+                        media_triage["deadline_started"] = deadline_started
                     telegram = collection.get("telegram_discovery")
                     if not queue_only and not submissions_only and isinstance(telegram, dict):
                         heartbeat["telegram_discovery"] = {

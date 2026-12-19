@@ -166,6 +166,53 @@ def _history(runs: Iterable[dict[str, Any]]) -> tuple[set[int], Counter[int]]:
     return seen, deferred
 
 
+def spread_deadline_group(
+    items: list[MediaItem], shortlist: list[int], history: list[dict[str, Any]], *,
+    group: set[int], target: int, preferred: set[int],
+) -> tuple[dict[int, int], set[int]]:
+    """Дать разным материалам с общим сроком хотя бы одно сравнение.
+
+    Не вытесняем более близкий срок, полезную местную тему или единственный
+    шанс новости с таким же сроком. У неудачного сравнения нет решения об отказе.
+    """
+    seen, deferred = _history(run for run in history
+                              if isinstance(run.get("batch_preselection"), dict)
+                              and run["batch_preselection"].get("status") == "ranked")
+    visible = set(shortlist)
+    unseen = group - seen
+    needed = target - len(unseen & visible)
+    if needed <= 0:
+        return {}, unseen & visible
+    candidates = [r for r in items if r.key in unseen and r.key not in visible and not r.local]
+    if not candidates:
+        return {}, unseen & visible
+    deadline = candidates[0].deadline
+    options = []
+    for row in items:
+        if (row.key not in visible or not row.movable or row.local or row.key in preferred
+                or row.deadline < deadline or (row.deadline == deadline and not deferred[row.key])):
+            continue
+        title = _clean(row.title)
+        if _CHANGE.search(title) or _service(title, title + " " + _clean(row.lead)):
+            continue
+        options.append(row)
+    # Сначала повторно отложенные. Среди остальных уступают только те,
+    # кому до срока дольше, начиная с последних позиций списка.
+    options.sort(key=lambda r: (deferred[r.key], r.deadline, shortlist.index(r.key)), reverse=True)
+    candidates.sort(key=lambda r: (r.key not in preferred, r.key))
+    # Учитываем близкие пересказы так же, как при обычной смене позиций.
+    topics = _topics({r.key: (_clean(r.title), _clean(r.lead))
+                      for r in items if r.key in visible or r.key in unseen})
+    represented = {topics[k] for k in visible if k in topics}
+    distinct = []
+    for candidate in candidates:
+        if topics[candidate.key] not in represented:
+            distinct.append(candidate)
+            represented.add(topics[candidate.key])
+    moved = {old.key: new.key for old, new in zip(options[:needed], distinct, strict=False)}
+    return moved, (unseen & visible) | set(moved.values())
+
+
 def rotate_media(
     items: list[MediaItem], shortlist: list[int], runs: Iterable[dict[str, Any]],
     *, preferred: set[int] | None = None, screen_in_python: bool = True,

@@ -50,6 +50,7 @@ def database(tmp_path):
 
 @pytest.mark.parametrize("case", [
     "late", "recovered", "invalid", "not_urgent", "too_late", "closed", "earlier", "unconfirmed",
+    "crowded",
 ])
 def test_late_quota_in_extra_pass_uses_only_free_places_in_first_packet(
         database, tmp_path, monkeypatch, case):
@@ -62,8 +63,9 @@ def test_late_quota_in_extra_pass_uses_only_free_places_in_first_packet(
     with Session(database) as session:
         media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
         sync_source(session, "belgrade", media)
-        for i in range(2, 22):
-            at = NOW - timedelta(minutes=45 - i)
+        stop = 57 if case == "crowded" else 22
+        for i in range(2, stop):
+            at = NOW - timedelta(minutes=stop + 23 - i)
             session.add(RawItem(id=i, source_id=media.id, external_id=f"late-{i}",
                 title=f"Vest broj {i}", url=f"https://nova.rs/test/{i}/",
                 body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
@@ -75,7 +77,7 @@ def test_late_quota_in_extra_pass_uses_only_free_places_in_first_packet(
     runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW, fallback_enabled=True,
         cooldown_remaining=lambda task: 60 if len(calls) == 10 and case != "recovered" else 0)
     left = {"not_urgent": 31, "too_late": 3}.get(case, 9)
-    deadlines = {i: NOW + timedelta(minutes=left) for i in range(2, 22)}
+    deadlines = {i: NOW + timedelta(minutes=left if i < 22 else 250) for i in range(2, stop)}
 
     def prepare(key):
         calls.append(key)
@@ -88,6 +90,8 @@ def test_late_quota_in_extra_pass_uses_only_free_places_in_first_packet(
         raise error
 
     def choose(pool, n):
+        if case == "crowded":
+            pool = sorted(pool, key=lambda row: deadlines[row["raw_item_id"]])
         return pool[:n], {"status": "ranked", "submitted_count": len(pool) + int(case == "invalid"),
                           "selected_ids": [row["raw_item_id"] for row in pool[:n]],
                           "deferred_ids": [row["raw_item_id"] for row in pool[n:]]}
@@ -96,6 +100,7 @@ def test_late_quota_in_extra_pass_uses_only_free_places_in_first_packet(
         database, city="belgrade", output=tmp_path / "late", now=NOW,
         ingest=lambda: {"failures": 0, "queue_only": True, "queue_first": True},
         process=lambda key: runtime.process(key, prepare), limit=10, continue_on_error=True,
+        newest_first=case == "crowded",
         preselect=choose, freshness_timezone="Europe/Belgrade", close_window=False,
         lifecycle_due=lambda: ([], set(deadlines) if case == "closed" and calls else {1}),
         first_attempt_deadlines=lambda: deadlines,
@@ -103,11 +108,16 @@ def test_late_quota_in_extra_pass_uses_only_free_places_in_first_packet(
     )
     assert report["status"] == "PRIMARY_PARTIAL", report
     assert len(calls) == report["first_attempts"]["started"] == 10
-    if case != "late":
+    if case not in ("late", "crowded"):
         assert "quota_fallback_ids" not in report
         return
     offered = report["quota_fallback_ids"]
     assert len(offered) == 3 and set(offered).isdisjoint(calls)
+    if case == "crowded":
+        batch = report["batch_preselection"]
+        assert len(batch["protected_ids"]) + batch["submitted_count"] == 30
+        assert len(set(batch["deferred_ids"]) & set(range(2, 22))) == 5
+        assert set(offered) <= set(range(2, 22))
     assert set(offered) <= set(report["batch_preselection"]["deferred_ids"])
     with Session(database) as session:
         packets = build_hosted_requests(

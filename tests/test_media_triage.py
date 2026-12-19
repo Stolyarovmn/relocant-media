@@ -1,15 +1,18 @@
 """Проверяем только порядок отбора на копии очереди, без вызовов моделей."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from test_queue_scan_cost import NOW, seed
 
-from relocant_media.domain.media_triage import MediaItem, rotate_media
+from relocant_media.domain.media_triage import MediaItem, rotate_media, spread_deadline_group
 from relocant_media.ops.candidates_cli import select_candidates
+from relocant_media.ops.editorial_cycle_observation import _triage_counts
+from relocant_media.ops.primary_cycle import run_cycle
 from relocant_media.scheduler.models import SchedulerRun
+from relocant_media.services.material_lifecycle import before_attempt
 from relocant_media.storage.models import RawItem
 from relocant_media.storage.sqlite_schema import initialize_sqlite
 
@@ -20,6 +23,99 @@ def item(key, title, *, local=False, movable=True, lead=""):
 
 def history(ids, status="ranked"):
     return {"batch_preselection": {"status": status, "deferred_ids": ids}}
+
+
+def test_shared_deadline_protects_local_preferred_and_earlier_slots():
+    items = [
+        item(1, "Rezultat", local=True), item(2, "Tema", movable=False),
+        item(3, "Пензије"), item(4, "Sajam"), item(5, "Odložen nastup"),
+        item(6, "Vest iz privrede"), item(7, "Nova sezona"),
+        MediaItem(8, "Raniji rok", "", NOW + timedelta(hours=3), False, True),
+        item(9, "Objava"), item(10, "Koncert"),
+        item(11, "Predstavljanje novih naučnih radova na fakultetu"),
+        item(12, "Predstavljanje novih naučnih radova na fakultetu"),
+    ]
+    group = {6, 7, 9, 10, 11, 12}
+    swaps, fresh = spread_deadline_group(
+        items, list(range(1, 10)), [history([1, 2, 3, 4, 5, 6, 7, 8])] * 2
+        + [history([9, 10], "fallback")], group=group, target=5, preferred={4, 10})
+    assert set(swaps) == {6, 7}
+    assert fresh == {9, 10, 11}
+    assert set(swaps.values()) == {10, 11}
+
+
+@pytest.mark.parametrize("extra", [True, False])
+def test_shared_deadline_rotates_before_last_hour_and_preserves_first_attempts(
+        tmp_path, extra, monkeypatch):
+    # 42 из 83 с общим сроком, девять уже попадали в сравнение.
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW + timedelta(minutes=step * 10 + 1)
+
+    monkeypatch.setattr("relocant_media.ops.primary_cycle.datetime", Clock)
+    path = tmp_path / "spread.sqlite"
+    initialize_sqlite(path)
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    deadlines = {i: NOW + timedelta(minutes=205 if i >= 42 else 315) for i in range(1, 84)}
+    try:
+        with Session(engine) as session:
+            seed(session, 83, 0)
+            for i in (1, 2):
+                when = NOW - timedelta(minutes=15 * i)
+                session.add(SchedulerRun(
+                    task_key="editorial-primary:belgrade", task_type="editorial_primary",
+                    city="belgrade", scheduled_for=when, started_at=when, finished_at=when,
+                    status="partial", details={**history(list(range(42, 51))), "window": {
+                        "since": (NOW - timedelta(days=1)).isoformat(), "until": when.isoformat()}},
+                ))
+            session.commit()
+
+        windows = []
+        started = []
+
+        def process(key):
+            started.append(key)
+            # Во втором варианте проверяем пропуск до захвата материала.
+            if extra:
+                with Session(engine) as session:
+                    assert before_attempt(session, key, now=Clock.now())
+                    session.commit()
+            return {"status": "skipped"}
+
+        def choose(pool, size):
+            ids = sorted(row["raw_item_id"] for row in pool)
+            windows.append(set(ids))
+            # Основная модель каждый раз предпочитает самые свежие.
+            return ([next(row for row in pool if row["raw_item_id"] == i) for i in ids[:size]],
+                    {"status": "ranked", "submitted_count": len(ids),
+                     "selected_ids": ids[:size], "deferred_ids": ids[size:]})
+
+        for step in (0, 1):
+            report = run_cycle(
+                engine, city="belgrade", output=tmp_path / str(step),
+                now=NOW + timedelta(minutes=step * 10), refresh_until=True,
+                ingest=lambda: {"failures": 0, "queue_only": extra},
+                process=process,
+                preselect=choose, extend_media=True, limit=8, newest_first=True,
+                close_window=not extra, freshness_timezone="Europe/Belgrade",
+                lifecycle_due=lambda: ([], set(started)),
+                first_attempt_deadlines=lambda: {k: v for k, v in deadlines.items()
+                                                 if k not in started},
+            )
+            assert report["status"] == "PRIMARY_PARTIAL", report
+            stats = _triage_counts(report, [])["media_triage"]
+            assert stats["deadline_group"] == 42 - step * 2
+            assert stats["deadline_new"] >= stats["deadline_target"] == 8
+            assert stats["deadline_ranked"] == stats["deadline_new"]
+            assert len(windows[step]) == 30
+            assert len(started) == len(set(started)) == 10 * (step + 1)
+            unseen = set(range(51, 84)) - set().union(*windows[:step])
+            assert len(windows[step] & unseen) >= 8
+            assert set(started[-2:]) & unseen
+            assert stats["deadline_started"] == (len(set(started[-2:]) & unseen) if extra else 0)
+    finally:
+        engine.dispose()
 
 
 def test_coverage_grouping_and_updates():
