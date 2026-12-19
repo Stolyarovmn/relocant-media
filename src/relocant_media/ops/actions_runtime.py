@@ -1392,7 +1392,7 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     settled_probe = False
     if gate == "eligible":
         kind = "recheck"
-    elif gate == "audit_settled" and quota is None:
+    elif gate in ("audit_settled", "format_then_quota_settled"):
         kind = "primary_probe"
         settled_probe = True
     elif (gate in ("material_error", "reserve_unconfirmed", "audit_unconfirmed")

@@ -1639,7 +1639,8 @@ def test_primary_records_exhausted_attempts_without_requesting_gpt_again(queue, 
         assert _fallback_required({**report, **change})
 
 
-def test_first_only_probe_excludes_all_previous_errors_even_if_offered_again(queue, tmp_path):
+@pytest.mark.parametrize("quota", [False, True])
+def test_first_only_probe_excludes_previous_errors_and_quota_tail(queue, tmp_path, quota):
     engine, process = queue
     with Session(engine) as session:
         ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
@@ -1648,6 +1649,13 @@ def test_first_only_probe_excludes_all_previous_errors_even_if_offered_again(que
         prior.finished_at = NOW - timedelta(minutes=8)
         prior.details = {**prior.details, "queue_first": True, "queue_only": True,
                          "processing_errors": [{"raw_item_id": i} for i in ids[:3]]}
+        if quota:
+            errors = [{"raw_item_id": ids[0], "scope": "material_format"},
+                      {"raw_item_id": ids[1], "error_phase": "http_error_429"}]
+            prior.details = {**prior.details, "queue_first": False, "queue_only": False,
+                             "processing_errors": errors,
+                             "quota_fallback_ids": [ids[2]],
+                             "batch_preselection": {"full_review_ids": ids[:3]}}
         session.commit()
 
     report = run_cycle(
