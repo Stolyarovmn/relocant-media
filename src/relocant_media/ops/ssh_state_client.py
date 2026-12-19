@@ -21,6 +21,9 @@ MAX_BLOB = 256 * 1024 * 1024
 MAX_HEADER = 1024 * 1024
 MAX_STATE = 512 * 1024
 MIN_COMPRESSED_UPLOAD = 1024 * 1024
+REQUEST_TIMEOUT = 180
+MAX_UPLOAD_TIMEOUT = 18 * 60
+UPLOAD_BYTES_PER_SECOND = 96 * 1024
 REMOTE_HELPER = "/usr/local/libexec/relocant-media/ssh-state-storage"
 RETRY_SAFE_OPERATIONS = frozenset({"health", "read_state", "get_blob", "verify_blob", "put_blob"})
 RECONNECT_DELAYS = (1, 5, 15, 30, 60, 100)
@@ -121,6 +124,13 @@ class SSHConfig:
                 f"{self.user}@{self.host}", *([] if close else [REMOTE_HELPER])]
 
 
+def _upload_timeout(size: int) -> int:
+    # В №13781 за три минуты приходило лишь 27 из 93 МБ. При повторе
+    # файл передаётся с начала. Оставляем 30 секунд на соединение и проверку.
+    seconds = (size + UPLOAD_BYTES_PER_SECOND - 1) // UPLOAD_BYTES_PER_SECOND
+    return min(MAX_UPLOAD_TIMEOUT, max(REQUEST_TIMEOUT, 30 + seconds))
+
+
 class SSHStateClient:
     """Immutable blobs and CAS pointer share one dedicated storage-only SSH endpoint."""
 
@@ -161,18 +171,24 @@ class SSHStateClient:
         # Pointer CAS/create must stay single-shot; never retry the worker itself.
         operation = request.get("op")
         retry_safe = isinstance(operation, str) and operation in RETRY_SAFE_OPERATIONS
+        fresh_upload = False
         for attempt in range(len(RECONNECT_DELAYS) + 1):
             try:
+                if fresh_upload:
+                    return self.exchange_once(request, payload, fresh_upload=True)
                 return self.exchange_once(request, payload)
             except SSHStorageError as error:
                 delays = RECONNECT_DELAYS if error.reason == "ssh_no_response" else (1, 2)
                 if not retry_safe or error.code != "storage_error" or attempt >= len(delays):
                     raise
+                if (operation == "put_blob" and error.reason == "timeout"
+                        and len(payload) >= MIN_COMPRESSED_UPLOAD):
+                    fresh_upload = True
                 time.sleep(delays[attempt])
         raise AssertionError("unreachable SSH retry state")
 
     def exchange_once(
-        self, request: dict[str, Any], payload: bytes = b"",
+        self, request: dict[str, Any], payload: bytes = b"", *, fresh_upload: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         header = json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
         if len(header) > MAX_HEADER or len(payload) > MAX_BLOB:
@@ -181,14 +197,19 @@ class SSHStateClient:
         compress = operation == "get_blob" or (
             operation == "put_blob" and len(payload) >= MIN_COMPRESSED_UPLOAD
         )
+        # После тайм-аута отдельно подключаемся к хранилищу. Не умножаем
+        # увеличенный лимит на число попыток и не переиспользуем зависший канал.
+        control = None if fresh_upload else self._control_path(compress)
+        timeout = (_upload_timeout(len(payload))
+                   if operation == "put_blob" and not fresh_upload else REQUEST_TIMEOUT)
         # A private temporary file avoids buffering an entire response twice in RAM.
         # Remote diagnostics are never copied to Actions logs or exception messages.
         with tempfile.TemporaryFile() as response:
             try:
                 process = subprocess.run(
-                    self.config.command(compress=compress, control=self._control_path(compress)),
+                    self.config.command(compress=compress, control=control),
                     input=header + payload,
-                    stdout=response, stderr=subprocess.DEVNULL, timeout=180, check=False,
+                    stdout=response, stderr=subprocess.DEVNULL, timeout=timeout, check=False,
                 )
             except subprocess.TimeoutExpired:
                 raise SSHStorageError("storage_error", "timeout") from None
