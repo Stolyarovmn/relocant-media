@@ -125,6 +125,33 @@ def test_controls_and_contextual_repeats(monkeypatch):
     assert info["updates_protected"] >= 2 and not screening
 
 
+def test_political_signals_count_only_current_items_without_changing_decisions(monkeypatch):
+    yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
+           "noise_statement", "politics_statement", "city_concert",
+           "politics_0", "noise_0", "politics_1", "politics_2", "noise_2", "change_2",
+           "politics_3", "noise_3", "politics_4", "noise_4", "update_0"}
+
+    def request(state, questions, *, model_id):
+        return {"status": "ok", "model": model_id,
+                "probabilities": {k: 0.95 if k in yes else 0.03 for k in questions}}
+
+    monkeypatch.setattr(jev_media, "_request", request)
+    screening = {}
+    result, _ = jev_media.evaluate([{}] * 5, screen=screening, history_size=1)
+    assert result["politics_signals"] == 4
+    assert result["politics_ambiguous"] == 1
+    assert result["politics_changes"] == 1
+    assert result["politics_updates"] == 0
+    assert result["politics_marked"] == 2
+    assert screening == {3: None, 4: None}
+    yes.add("noise_1")
+    screening.clear()
+    result, _ = jev_media.evaluate([{}] * 5, screen=screening, history_size=1)
+    assert result["politics_updates"] == 1
+    assert result["politics_ambiguous"] == 0
+    assert screening == {3: None, 4: None}
+
+
 def history(good=True):
     panel = MediaPanel(assist=False, cached_only=True)
     for i in range(50, 70):
