@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from relocant_media.ai.audience_policy import profile_audience_policy
+from relocant_media.ai.audience_policy import profile_audience_policy, selection_calendar
 from relocant_media.ai.models import EvidenceDocument, RankingResult, SelectionCitation
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
 from relocant_media.domain.city_profile import CityEditorialProfile
@@ -212,6 +212,8 @@ def audit_rejection(
         "previous_ranking": ranking.model_dump(mode="json"),
         "documents": [document.model_dump(mode="json") for document in documents],
     }
+    if profile.city_id == "belgrade" and profile.geography.allow_country_scope:
+        payload["selection_calendar"] = selection_calendar(profile, documents, now)
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if len(prompt.encode()) > MAX_PROMPT_BYTES:
         raise ValueError("Контекст проверки превышает предел")

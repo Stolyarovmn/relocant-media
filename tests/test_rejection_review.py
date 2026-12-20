@@ -86,6 +86,18 @@ def test_unsupported_rejection_goes_to_full_processing_without_changing_risk(doc
     assert "understanding, experience или connection" in call["system_instruction"]
 
 
+def test_audit_uses_publication_day_without_inventing_an_exact_time():
+    doc = document(published_at_precision="day")
+    provider = Provider(response(doc))
+    run(provider, doc, ranking())
+    call, = provider.calls
+    calendar = json.loads(call["prompt"])["selection_calendar"]
+    assert calendar["review_date"] == "2026-11-19"
+    assert calendar["sources"][0]["published_on_local"] == "2026-11-19"
+    assert calendar["sources"][0]["published_at_local"] is None
+    assert "порядок выплат" in call["system_instruction"]
+
+
 def test_confirmed_irrelevant_material_requires_real_source_reference():
     doc = document(body="Американский актёр купил дом в Калифорнии.", title="Зарубежная хроника")
     provider = Provider(response(doc, decision="confirm_rejection", basis="supported_rejection",

@@ -6,7 +6,11 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel, ValidationError
 
-from relocant_media.ai.audience_policy import profile_audience_policy, profile_draft_style
+from relocant_media.ai.audience_policy import (
+    profile_audience_policy,
+    profile_draft_style,
+    selection_calendar,
+)
 from relocant_media.ai.channel_style import (
     CHANNEL_STYLE_VERSION,
     writing_context,
@@ -277,6 +281,10 @@ class EditorialPipeline:
                            if recent_publications is not None else {}),
                         **({"content_type": "evergreen_guide"} if evergreen else {}),
                         **({"content_type": "reader_report"} if reader_report else {})}
+        if (profile and profile.city_id == "belgrade" and profile.geography.allow_country_scope
+                and article is not None):
+            rank_payload["selection_calendar"] = selection_calendar(
+                profile, documents, now or datetime.now(UTC))
 
         def rank(correction: str | None = None, passages: list[str] | None = None) -> RankingResult:
             return _ask(
