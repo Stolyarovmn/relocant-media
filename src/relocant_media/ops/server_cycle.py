@@ -53,6 +53,7 @@ from relocant_media.collectors.base import Collector
 from relocant_media.collectors.base import RawItem as CollectedRawItem
 from relocant_media.collectors.beograd_article import (
     UTILITY_SECTIONS,
+    ArticleExtractionError,
     BelgradeArticleCollector,
     match_beograd_article_url,
     parse_beograd_article,
@@ -817,6 +818,15 @@ async def collect_sources(
     result["media_sources"] = len(media)
     result["media_items"] = 0
     result["media_deferred"] = 0
+    source_counts: dict[str, dict[str, int]] = {}
+    if not submissions_only:
+        result["source_counts"] = source_counts
+
+    def source_failure(source_id: str, reason: str) -> None:
+        counts = source_counts.setdefault(source_id, {})
+        counts[reason] = counts.get(reason, 0) + 1
+        result["failures"] += 1
+
     result["guide_sources"] = len(guides)
     result["guide_items"] = 0
     result["sports_items"] = 0
@@ -1090,11 +1100,16 @@ async def collect_sources(
                                     continue
                                 try:
                                     await full_article(source_id, item.url)
-                                except CukaricaExtractionError:
-                                    # Ошибка разметки одной статьи не отменяет соседние новости.
-                                    result["failures"] += 1
+                                except (ArticleExtractionError, CukaricaExtractionError):
+                                    source_failure(source_id, "invalid_article")
+                                except httpx.HTTPStatusError as error:
+                                    # Удалённая статья не мешает соседним. При ограничении
+                                    # частоты или сбое сайта останавливаем этот список.
+                                    if error.response.status_code not in (404, 410):
+                                        raise
+                                    source_failure(source_id, "removed_article")
                 except Exception:
-                    result["failures"] += 1
+                    source_failure(source_id, "list_failed")
 
         async def collect_notices(source_id: str, group: str, timeout: int) -> _SourceResult:
             collector: Collector = collectors[source_id]
@@ -1128,6 +1143,7 @@ async def collect_sources(
                 return await _collect_venues(batch_sources, collectors, hosts=hosts)
 
         venues_to_collect = {} if submissions_only else runtime_venues
+        media_to_collect = {} if submissions_only else media
         venue_results: list[_SourceResult] = []
         media_results: list[_SourceResult] = []
         sports_results: list[_SourceResult] = []
@@ -1149,7 +1165,7 @@ async def collect_sources(
                     # Один общий предел в три сборщика для всех лент.
                     venue_results = await collect_feeds("venues", venues_to_collect)
                     sports_results = await collect_feeds("sports", sports)
-                    media_results = await collect_feeds("media", media)
+                    media_results = await collect_feeds("media", media_to_collect)
 
             try:
                 water_notices = water_task.result()
@@ -1210,7 +1226,7 @@ async def collect_sources(
                     articles.append(item)
                     fetched[item.url] = "primary_source_collected"
             except Exception:
-                result["failures"] += 1
+                source_failure(source_id, "venue_failed")
             finally:
                 item_failures = getattr(collector, "item_failures", [])
                 result["venue_article_failures"] += len(item_failures)
@@ -1222,7 +1238,7 @@ async def collect_sources(
                     getattr(collectors[source_id], "item_failures", []),
                 )
                 if isinstance(batch, Exception):
-                    result["failures"] += 1
+                    source_failure(source_id, "sports_failed")
                     continue
                 for item in batch:
                     fresh = freshness_decision(
@@ -1236,20 +1252,28 @@ async def collect_sources(
                         result["sports_deferred"] += 1
                         if fresh.action == "hold" and item.published_at_precision == "day":
                             metadata_holds.append(item)
-        for media_notices in media_results:
+        for source_id, media_notices in zip(media_to_collect, media_results, strict=True):
+            collector = collectors[source_id]
+            counts = source_counts[source_id] = {
+                "articles": 0, "deferred": 0,
+                "article_errors": len(getattr(collector, "item_failures", [])),
+                "beyond_limit": getattr(collector, "beyond_limit", 0),
+            }
             try:
                 if isinstance(media_notices, Exception):
                     raise media_notices
                 for item in media_notices:
                     result["media_items"] += 1
+                    counts["articles"] += 1
                     if freshness_decision(item.title, item.body, item.published_at, now,
                             published_at_precision=item.published_at_precision
                             ).action != "keep":
                         result["media_deferred"] += 1
+                        counts["deferred"] += 1
                         continue
                     articles.append(item)
             except Exception:
-                result["failures"] += 1
+                source_failure(source_id, "media_failed")
         if not submissions_only and (ticket_config := review_venues.get(TICKET_VISION_SOURCE)):
             map_config = review_venues.get(TOUR_MAP_SOURCE)
             with Session(engine) as session:
@@ -1271,7 +1295,7 @@ async def collect_sources(
                     result["guide_items"] += 1
                     articles.append(item)
             except Exception:
-                result["failures"] += 1
+                source_failure(source_id, "guide_failed")
         runtime_channels = () if submissions_only else runtime_channels_for_city("belgrade")
         allowed_channels = {channel.lower(): channel for channel in runtime_channels}
 

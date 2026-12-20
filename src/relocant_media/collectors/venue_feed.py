@@ -363,6 +363,7 @@ class VenueFeedCollector:
         self._source = source
         self._client = client
         self.item_failures: list[dict[str, str]] = []
+        self.beyond_limit = 0
         self.skipped_video_only = 0
 
     async def _fetch(self, url: str) -> str:
@@ -464,6 +465,7 @@ class VenueFeedCollector:
 
     async def collect(self) -> list[RawItem]:
         self.item_failures = []
+        self.beyond_limit = 0
         self.skipped_video_only = 0
         now = datetime.now(UTC)
         calendar_url = self._source.extraction.gallery_calendar_url
@@ -487,7 +489,9 @@ class VenueFeedCollector:
                 url = (gallery_url(entry.url) or entry.url) if calendar_url else entry.url
                 entries.setdefault(url, entry)
         items = []
-        for url, entry_hint in list(entries.items())[:20]:
+        window = list(entries.items())[:20]
+        self.beyond_limit = len(entries) - len(window)
+        for url, entry_hint in window:
             try:
                 item = await self._collect_article(url, entry_hint)
                 if item.published_at and now - timedelta(days=7) <= item.published_at <= now:

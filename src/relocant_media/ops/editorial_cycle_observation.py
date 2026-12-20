@@ -506,6 +506,25 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
     }
 
 
+def _source_counts(data: object) -> dict[str, dict[str, int]]:
+    """Только имена из реестра проекта и ограниченный набор числовых полей."""
+    if not isinstance(data, dict):
+        return {}
+    fields = ("invalid_article", "removed_article", "list_failed", "venue_failed",
+              "sports_failed", "media_failed", "guide_failed", "articles", "deferred",
+              "article_errors", "beyond_limit")
+    result = {}
+    for path in Path("cities/belgrade/sources").glob("*.yaml"):
+        counts = data.get(path.stem)
+        if not isinstance(counts, dict):
+            continue
+        values = {key: counts[key] for key in fields if type(counts.get(key)) is int
+                  and 0 <= counts[key] <= 1_000_000}
+        if values:
+            result[path.stem] = values
+    return result
+
+
 def _triage_counts(details: dict[str, Any], materials: list[dict[str, Any]]) -> dict[str, Any]:
     # Внутренние отпечатки, тексты и произвольные поля никогда не попадают в Actions.
     result: dict[str, Any] = {}
@@ -647,6 +666,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
             first_attempts["media_early_route"] = route
         stage_seconds = _safe_durations(details.get("stage_seconds"), _PRIMARY_STAGES)
         collection_seconds = _safe_durations(details.get("collection_seconds"), COLLECTION_GROUPS)
+        source_counts = _source_counts(details.get("source_counts"))
         discarded = details.get("queue_freshness_discarded")
         freshness_counts = {
             reason: discarded[reason] for reason in (
@@ -702,6 +722,7 @@ def observe_cycle(snapshot: Path, started_at: str) -> dict[str, Any] | None:
                    if type(local_due) is int else {}),
                 **({"stage_seconds": stage_seconds} if stage_seconds else {}),
                 **({"collection_seconds": collection_seconds} if collection_seconds else {}),
+                **({"source_counts": source_counts} if source_counts else {}),
                 **({"queue_freshness_discarded": freshness_counts} if freshness_counts else {}),
                 "materials": materials, "errors": [
                     {"raw_item_id": error["raw_item_id"], "type": _token(error.get("error_type")),

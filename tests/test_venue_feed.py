@@ -29,6 +29,32 @@ def source() -> SourceConfig:
     })
 
 
+@pytest.mark.asyncio
+async def test_feed_reports_only_fresh_distinct_articles_outside_the_window(source, monkeypatch):
+    from relocant_media.collectors.base import RawItem
+
+    now = datetime.now(UTC)
+    batch = [RawItem(source.id, str(i), f"https://museum.example/{i}/", "A", "B", now)
+             for i in range(23)]
+
+    async def entries():
+        return [*batch, batch[0], RawItem(source.id, "old", "https://museum.example/old/",
+                                         "A", "B", now - timedelta(days=8))]
+
+    async def article(url, hint):
+        return hint
+
+    async with httpx.AsyncClient() as client:
+        collector = VenueFeedCollector(source, client)
+        monkeypatch.setattr(collector, "_entries", entries)
+        monkeypatch.setattr(collector, "_collect_article", article)
+        assert await collector.collect() == batch[:20]
+        assert collector.beyond_limit == 3
+        del batch[3:]
+        assert await collector.collect() == batch
+        assert collector.beyond_limit == 0
+
+
 def feed(date: str, title: str = "Exhibition", extra: str = "") -> str:
     return (f"<rss><channel><item><title>{title}</title>"
             f"<link>https://museum.example/event/</link><pubDate>{date}</pubDate>"

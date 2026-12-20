@@ -214,6 +214,74 @@ async def test_traffic_secretariat_notice_is_ingested_with_nights_and_stable_ide
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, 404, 410, 429, 503])
+async def test_broken_city_card_does_not_hide_its_neighbour(collection, monkeypatch, status):
+    engine, cards, _, _, _ = collection
+    good = item(timedelta(hours=1))
+    bad = replace(good, url=BEOGRAD.replace("116299", "116298"), external_id="116298")
+    cards.extend([bad, good])
+    calls = []
+
+    class Collector:
+        def __init__(self, *args):
+            pass
+
+        async def collect_url(self, url):
+            calls.append(url)
+            if url == bad.url:
+                if status is None:
+                    raise server_cycle.ArticleExtractionError("PRIVATE")
+                httpx.Response(status, request=httpx.Request("GET", url)).raise_for_status()
+            return good
+
+    monkeypatch.setattr(server_cycle, "BelgradeArticleCollector", Collector)
+    result = await server_cycle.collect_sources(engine)
+    counts = result["source_counts"]["city_beograd_news"]
+    if status in (429, 503):
+        assert counts["list_failed"] >= 1 and good.url not in calls
+        assert not rows(engine)
+    else:
+        assert counts["invalid_article" if status is None else "removed_article"] >= 1
+        assert good.url in calls and rows(engine) == [("city_beograd_news", good.url, good.body)]
+    assert "PRIVATE" not in json.dumps(counts) and bad.url not in json.dumps(counts)
+
+
+@pytest.mark.asyncio
+async def test_media_feed_failures_are_separate_from_usable_articles(collection, monkeypatch):
+    engine, *_ = collection
+    configs = server_cycle.media_sources()
+    media = {name: configs[name] for name in ("media_nova", "media_danas")}
+    monkeypatch.setattr(server_cycle, "media_sources", lambda: media)
+    real_build = server_cycle.build_collector
+
+    class Collector:
+        item_failures = [{"url": "PRIVATE"}]
+        beyond_limit = 2
+
+        def __init__(self, key):
+            self.key = key
+
+        async def collect(self):
+            if self.key == "media_nova":
+                raise ValueError("PRIVATE")
+            return [replace(item(timedelta(hours=2)), source_id=self.key,
+                            url="https://www.danas.rs/vesti/drustvo/vest/")]
+
+    monkeypatch.setattr(server_cycle, "build_collector", lambda s, c: (
+        Collector(s.id) if s.id in media else real_build(s, c)))
+    result = await server_cycle.collect_sources(engine)
+    counts = result["source_counts"]
+    assert counts["media_nova"]["media_failed"] == 1
+    assert counts["media_danas"] == {
+        "articles": 1, "deferred": 0, "article_errors": 1, "beyond_limit": 2,
+    }
+    assert "PRIVATE" not in json.dumps(counts)
+    assert rows(engine)[0][0] == "media_danas"
+    intake = await server_cycle.collect_sources(engine, submissions_only=True)
+    assert "source_counts" not in intake
+
+
+@pytest.mark.asyncio
 async def test_broken_municipal_article_does_not_hide_next_card(collection, monkeypatch):
     engine, _, _, _, _ = collection
     good = item(timedelta(hours=1), url=CUKARICA)
