@@ -1821,6 +1821,107 @@ def test_ranked_media_uses_only_balance_before_claiming_second_batch(
             assert state["deadline_at"] == (now + MATERIAL_TTL).isoformat()
 
 
+def _seed_paused_audits(database, *, count=1, delay=86400):
+    from relocant_media.services.material_lifecycle import (
+        after_result,
+        before_attempt,
+        defer_for_quota,
+    )
+
+    with Session(database) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for i in range(2, 2 + count):
+            at = NOW - timedelta(minutes=20+i)
+            session.add(RawItem(id=i, source_id=media.id, external_id=f"audit-{i}",
+                title=f"Vest broj {i}", url=f"https://nova.rs/test/{i}/",
+                body=f"Detalji sektora {i}", published_at=at, published_at_precision="instant",
+                ingested_at=at))
+            session.flush()
+            assert before_attempt(session, i, now=at)
+            session.add(EditorialRun(raw_item_id=i, created_at=at, delivery_status="pending",
+                evidence={}, outcome={"status": "skipped", "reason": "ranking_rejected",
+                    "ranking": {"should_process": False, "category": "sport"}}))
+            session.flush()
+            assert after_result(session, i, now=at)["next_action"] == "audit_rejection"
+            assert defer_for_quota(session, i, now=NOW, seconds=delay, offer_fallback=False)
+        session.commit()
+
+
+def test_full_cycle_can_export_paused_audits_without_consuming_an_attempt(
+    database, tmp_path, monkeypatch,
+):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(primary_cycle, "datetime", Clock)
+    _seed_paused_audits(database, count=3)
+    runtime = MaterialLifecycleRuntime(database, "belgrade", None, NOW, fallback_enabled=True)
+
+    def sweep():
+        current = runtime.reconcile()
+        return list(current.due_ids), set(current.excluded_ids) | {1}
+
+    def run(name, enabled=True, extra=False):
+        return primary_cycle.run_cycle(
+            database, city="belgrade", output=tmp_path / name, now=NOW,
+            ingest=lambda: {"failures": 0, "queue_only": extra}, close_window=not extra,
+            process=lambda _: pytest.fail("Пауза Gemini ещё действует"),
+            lifecycle_due=sweep, refresh_until=True, renew_unstarted=enabled,
+        )
+
+    with Session(database) as session:
+        before = lifecycle_state(session, 4, now=NOW)
+    for report in (run("off", enabled=False), run("extra", extra=True)):
+        assert "quota_audit_fallback_count" not in report
+    report = run("full")
+    assert report["status"] == "PRIMARY_PARTIAL"
+    assert report["quota_audit_fallback_count"] == 2
+    assert report["lifecycle_fallback_ids"] == [4, 3]
+    with Session(database) as session:
+        assert pending_gpt_ids(session, now=NOW) == {3, 4}
+        assert lifecycle_state(session, 2, now=NOW)["next_action"] == "audit_rejection"
+        state = lifecycle_state(session, 4, now=NOW)
+        assert state["next_action"] == "fallback"
+        assert state["deadline_at"] == before["deadline_at"]
+        assert state["audit_attempts"] == state["fallback_attempts"] == 0
+        assert state["unconfirmed_rejection_fallback"] and state["rejection_justified"] is None
+        requests = build_hosted_requests(session, now=NOW, cycle_id=report["run_id"],
+            current_only=True, selection=HostedSelection(),
+            minimum_response_time=timedelta(minutes=5))
+        assert requests
+
+
+@pytest.mark.parametrize("case", [
+    "short", "changed", "host", "spent", "late", "outside", "none", "duplicate", "risk",
+])
+def test_reserve_paused_audits_only_for_eligible_unconfirmed_media(database, case):
+    from relocant_media.services.material_lifecycle import _read_record, reserve_quota_audits
+
+    _seed_paused_audits(database, delay=60 if case == "short" else 86400)
+    with Session(database) as session:
+        record = _read_record(session, 2)
+        run = session.get(EditorialRun, 2)
+        if case == "changed":
+            session.get(RawItem, 2).title = "Changed"
+        if case == "host":
+            session.get(RawItem, 2).url = "https://example.org/news/"
+        if case == "spent":
+            record.details = {**record.details, "fallback_attempts": 1}
+        if case == "duplicate":
+            run.outcome = {**run.outcome, "reason": "event_already_reviewed"}
+        if case == "risk":
+            run.outcome = {**run.outcome, "ranking": {"should_process": False, "category": "law"}}
+        session.flush()
+        deadline = datetime.fromisoformat(record.details["deadline_at"])
+        now = deadline - timedelta(minutes=4) if case == "late" else NOW
+        assert not reserve_quota_audits(session, now=now, slots=0 if case == "none" else 1,
+                                        eligible={1} if case == "outside" else {2})
+        assert record.details["next_action"] == "audit_rejection"
+
+
 def _seed_unstarted_quota(database, count=1):
     from relocant_media.services.material_lifecycle import defer_for_quota
 

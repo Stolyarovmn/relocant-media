@@ -28,7 +28,12 @@ from relocant_media.collectors.bgsaobracaj_notices import match_bgsaobracaj_noti
 from relocant_media.domain.audience import local_utility_notice
 from relocant_media.domain.city_profile import DEFAULT_CITIES_ROOT, load_city_profile
 from relocant_media.domain.flight_notices import FLIGHT_REVIEW_REASON
-from relocant_media.domain.freshness import FreshnessDecision, draft_date_reason, evidence_freshness
+from relocant_media.domain.freshness import (
+    RESERVE_MIN_REMAINING,
+    FreshnessDecision,
+    draft_date_reason,
+    evidence_freshness,
+)
 from relocant_media.domain.policy import (
     AUTO_PUBLISH_CATEGORIES,
     HIGH_RISK_CATEGORIES,
@@ -1166,6 +1171,68 @@ def defer_for_quota(session: Session, raw_id: int, *, now: datetime,
     _set(record, now=now, state="waiting", action=action, reason="primary_quota_cooldown",
          next_at=min(_stamp(data["deadline_at"]), now + timedelta(seconds=seconds)))
     return True
+
+
+def reserve_quota_audits(
+    session: Session, *, now: datetime, slots: int, eligible: set[int],
+) -> list[int]:
+    """№25106. Только когда Gemini вернётся уже после закрытия отказа."""
+    from relocant_media.services.gpt_fallback import _registered_public, _registry
+
+    if slots <= 0 or not eligible:
+        return []
+    now = _now(now)
+    waiting = session.scalars(select(SchedulerRun).where(
+        SchedulerRun.task_type == TASK_TYPE, SchedulerRun.city == "belgrade",
+        SchedulerRun.status == "waiting",
+        SchedulerRun.details["reason"].as_string() == "primary_quota_cooldown",
+        SchedulerRun.details["next_action"].as_string() == "audit_rejection",
+    ))
+    candidates: list[tuple[datetime, int, int]] = []
+    for row in waiting:
+        data = row.details
+        key = data.get("raw_item_id")
+        if (type(key) is not int or key not in eligible or not _validate(data)
+                or row.task_key != _key("belgrade", key) or data["state"] != "waiting"
+                or data["next_attempt_at"] != data["deadline_at"]
+                or data["delivery_attempts"] or data["fallback_attempts"]
+                or data.get("flight_review_attempts") or data.get("fallback_deadline_at")
+                or data.get("fallback_reply_lease") or data.get("lifecycle_root_raw_id")
+                or data.get("replacement_raw_item_id") or data.get("rejection_justified") is True):
+            continue
+        deadline = _stamp(data["deadline_at"])
+        if deadline >= now + RESERVE_MIN_REMAINING:
+            candidates.append((deadline, key, row.id))
+    if not candidates:
+        return []
+    registry = _registry()
+    reserved: list[int] = []
+    for _, key, record_id in sorted(candidates):
+        record = _read_record(session, key)
+        if (record is None or record.id != record_id
+                or record.details.get("next_action") != "audit_rejection"):
+            continue
+        raw, source, run, post = _objects(session, key)
+        ranking = run.outcome.get("ranking") if run else None
+        if (source.ownership != "media" or source.source_type != "news_media"
+                or not _registered_public(raw, source, registry.get(source.id))
+                or run is None or run.outcome.get("status") != "skipped"
+                or run.outcome.get("reason") != "ranking_rejected"
+                or not isinstance(ranking, dict) or ranking.get("should_process") is not False
+                or not isinstance(ranking.get("category"), str)
+                or ranking["category"] not in AUTO_PUBLISH_CATEGORIES
+                or not _retry_snapshot_allowed(session, raw, source, run, post,
+                                               record.details, now=now)):
+            continue
+        # Сохраняем исходный отказ до фактической попытки GPT. Решения
+        # аудита не было, поэтому его историю и счётчик не заполняем.
+        _unconfirmed_rejection_fallback(
+            session, record, run, post, now, reason="rejection_audit_model_unavailable",
+        )
+        reserved.append(key)
+        if len(reserved) >= min(slots, 2):
+            break
+    return reserved
 
 
 def _fallback_counter(data: dict[str, Any]) -> tuple[str, int]:

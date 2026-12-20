@@ -40,7 +40,11 @@ from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PAS
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import source_replacement_target
 from relocant_media.services.gpt_fallback import renew_quota_media
-from relocant_media.services.material_lifecycle import AUDIT_ATTEMPTS, _read_record
+from relocant_media.services.material_lifecycle import (
+    AUDIT_ATTEMPTS,
+    _read_record,
+    reserve_quota_audits,
+)
 from relocant_media.storage.models import EditorialRun, RawItem, Source, SourceRevision
 from relocant_media.storage.primary_lock import primary_lock
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
@@ -1345,6 +1349,16 @@ def run_cycle(
                     if renewed:
                         fallback_ids.extend(renewed)
                         heartbeat["renewed_quota_media_count"] = len(renewed)
+                    if (not remaining["eligible_count"] and not gpt_deferred
+                            and not renewed and len(pending_ids) <= len(fallback_ids)):
+                        with Session(engine) as session, session.begin():
+                            audits_for_gpt = reserve_quota_audits(
+                                session, now=datetime.now(UTC), slots=slots,
+                                eligible=set(lifecycle_excluded) - occupied,
+                            )
+                        if audits_for_gpt:
+                            fallback_ids.extend(audits_for_gpt)
+                            heartbeat["quota_audit_fallback_count"] = len(audits_for_gpt)
             if quota_deferred:
                 heartbeat["quota_deferred_count"] = len(quota_deferred)
             if quota_fallback:
