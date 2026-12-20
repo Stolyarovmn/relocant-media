@@ -285,6 +285,10 @@ class ServerAI:
                   "Не выдумывай отсутствующие детали, не выдавай медицинские обещания "
                   "и обычные скидки/пакеты проживания за городское событие. ")
         policy += title_instruction()
+        if task in {"draft", "repair_draft", "owner_revision"}:
+            policy += ("Переводи сербские нарицательные слова, даже если они написаны "
+                       "кириллицей. В спорте dres или дрес — игровая футболка или форма "
+                       "по контексту. Не переносить это слово в русский текст. ")
         if task in {"claims", "independent_facts"}:
             policy += ("В citations поле quote копируй дословно, без перевода, "
                        "с сохранением пробелов, переносов и пунктуации. "
@@ -2356,7 +2360,8 @@ def main() -> None:
                 # Обрабатываем накопленные записи. Проверки первоисточника
                 # при подготовке и перед доставкой остаются обязательными.
                 return {"queue_only": True, "failures": 0, "queue_first": args.queue_first,
-                        "queue_check": args.queue_check}
+                        "queue_check": args.queue_check,
+                        "primary_probe": args.queue_check and not hosted_key}
             stats = asyncio.run(collect_sources(engine, output=args.output,
                                                submissions_only=args.submissions_only))
             scope.update(stats)
@@ -2380,7 +2385,7 @@ def main() -> None:
                 recent = recent_publications(session, "belgrade", now=datetime.now(UTC))
             return preselect_candidates(
                 items, provider, profile=profile, limit=limit, local_place_aliases=local_places,
-                queue_check=args.queue_check,
+                queue_check=args.queue_check, compare_small_media=not hosted_key,
                 now=datetime.now(UTC), recent_publications=[
                     {"id": str(row["id"]), "title": row["title"], "body": row["body"]}
                     for row in recent[:20]],

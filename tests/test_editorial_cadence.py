@@ -3,6 +3,7 @@
 import configparser
 import json
 import os
+import shutil
 import subprocess
 import time
 from datetime import UTC, datetime, timedelta
@@ -23,7 +24,11 @@ def select_mode(tmp_path, *, event, cron="", requested=""):
     selector = next(step for step in workflow()["jobs"]["cycle"]["steps"]
                     if step.get("id") == "mode")
     output = tmp_path / "output"
-    subprocess.run(["bash", "-eu", "-c", selector["run"]], check=True, env={
+    # На Windows поиск исполняемого файла через CreateProcess берёт системный
+    # запускатель WSL раньше явно выбранного в PATH Git Bash.
+    bash = shutil.which("bash")
+    assert bash
+    subprocess.run([bash, "-eu", "-c", selector["run"]], check=True, env={
         **os.environ, "EVENT_NAME": event, "CRON": cron,
         "REQUESTED_MODE": requested, "GITHUB_OUTPUT": str(output),
     }, capture_output=True, text=True)
@@ -214,6 +219,7 @@ def test_manual_operations_have_separate_workflow_queues_and_shared_state_lock()
 def test_preflight_retry_requires_an_unstarted_cycle_and_releases_the_writer():
     data = workflow()
     retry = data["jobs"]["start_retry"]
+    assert int(retry["timeout-minutes"]) >= 11
     assert retry["needs"] == "cycle"
     assert retry["concurrency"]["group"] != data["jobs"]["cycle"]["concurrency"]["group"]
     assert retry["concurrency"]["cancel-in-progress"] == "false"

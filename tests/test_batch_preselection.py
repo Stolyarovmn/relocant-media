@@ -424,6 +424,30 @@ def test_no_model_call_when_not_needed(rows, limit):
     assert audit["status"] == "not_needed"
 
 
+def test_small_public_probe_requires_real_comparison_and_no_private_fields():
+    rows = candidates(4)
+    provider = Provider()
+    selected, audit = choose(rows, provider, limit=8, queue_check=True, compare_small_media=True)
+    assert audit["status"] == "ranked" and audit["submitted_count"] == 4
+    assert selected == rows[::-1] and len(provider.calls) == 1
+    assert json.loads(provider.calls[0]["prompt"])["full_review_limit"] == 4
+    assert "PRIVATE" not in provider.calls[0]["prompt"]
+    failed = Provider(error=_worker_failure("http_error_429"))
+    _, audit = choose(rows, failed, limit=8, queue_check=True, compare_small_media=True)
+    assert audit["status"] == "fallback" and len(failed.calls) == 1
+
+
+def test_small_probe_keeps_regular_pass_and_non_media_out_of_extra_comparison():
+    rows = candidates(4)
+    provider = Provider()
+    choose(rows, provider, limit=8, queue_check=True)
+    choose(rows, provider, limit=8, compare_small_media=True)
+    choose(rows[:1], provider, limit=8, queue_check=True, compare_small_media=True)
+    rows[0]["source"]["ownership"] = "reader"
+    choose(rows, provider, limit=8, queue_check=True, compare_small_media=True)
+    assert not provider.calls
+
+
 def test_unverified_guide_is_not_given_an_invented_verification_date():
     rows = candidates(7)
     rows[-1]["source"]["type"] = GUIDE_SOURCE_TYPE

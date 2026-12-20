@@ -568,8 +568,9 @@ def run_cycle(
             if queue_only:
                 heartbeat["queue_only"] = True
                 if (queue_check and previous and previous.get("quota_fallback_ids")
-                        and any(isinstance(e, dict) and e.get("scope") == "material_format"
-                                for e in previous.get("processing_errors") or [])):
+                        and (collection.get("primary_probe") is True
+                             or any(isinstance(e, dict) and e.get("scope") == "material_format"
+                                    for e in previous.get("processing_errors") or []))):
                     # Пропущенные при сборке резерва темы могут снова стать доступны.
                     # В пробу не включаем ни один материал из прежнего полного разбора.
                     prior = previous.get("batch_preselection")

@@ -1816,8 +1816,8 @@ def test_primary_records_exhausted_attempts_without_requesting_gpt_again(queue, 
         assert _fallback_required({**report, **change})
 
 
-@pytest.mark.parametrize("quota", [False, True])
-def test_first_only_probe_excludes_previous_errors_and_quota_tail(queue, tmp_path, quota):
+@pytest.mark.parametrize("quota,probe", [(False, False), (True, False), (True, True)])
+def test_first_only_probe_excludes_previous_errors_and_quota_tail(queue, tmp_path, quota, probe):
     engine, process = queue
     with Session(engine) as session:
         ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
@@ -1830,7 +1830,7 @@ def test_first_only_probe_excludes_previous_errors_and_quota_tail(queue, tmp_pat
             errors = [{"raw_item_id": ids[0], "scope": "material_format"},
                       {"raw_item_id": ids[1], "error_phase": "http_error_429"}]
             prior.details = {**prior.details, "queue_first": False, "queue_only": False,
-                             "processing_errors": errors,
+                             "processing_errors": errors[1:] if probe else errors,
                              "quota_fallback_ids": [ids[2]],
                              "batch_preselection": {"full_review_ids": ids[:3]}}
         session.commit()
@@ -1838,7 +1838,7 @@ def test_first_only_probe_excludes_previous_errors_and_quota_tail(queue, tmp_pat
     report = run_cycle(
         engine, city="belgrade", output=tmp_path / "probe", now=NOW, refresh_until=True,
         ingest=lambda: {**ingest_ok(), "queue_only": True,
-                        "queue_first": True, "queue_check": True},
+                        "queue_first": True, "queue_check": True, "primary_probe": probe},
         process=process, lifecycle_due=lambda: ([], set()),
         first_attempt_deadlines=lambda: {i: NOW + timedelta(hours=3) for i in ids},
         preselect=lambda pool, n: (pool[:n], {"status": "ranked"}), close_window=False,

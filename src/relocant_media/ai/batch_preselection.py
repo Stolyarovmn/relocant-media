@@ -190,6 +190,7 @@ def preselect_candidates(
     recent_publications: list[dict[str, str]] | None = None,
     local_place_aliases: tuple[str, ...] = (),
     queue_check: bool = False,
+    compare_small_media: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Вернуть до десяти исходных объектов. Невыбранные не получают отказ и не меняются.
 
@@ -252,13 +253,18 @@ def preselect_candidates(
         )
     ), None)
     audit["eligible_count"] = len(eligible)
-    if len(eligible) > limit:
+    # В пробе без GPT даже короткой группе нужно реальное сравнение Gemini.
+    # При ошибке primary_cycle оставит все её материалы до следующего прохода.
+    check_small = (queue_check and compare_small_media and 2 <= len(eligible) <= limit
+                   and all(c["source"].get("type") == "news_media"
+                           and c["source"].get("ownership") == "media" for c in eligible))
+    if len(eligible) > limit or check_small:
         # Передаём только публичные поля. Дополнительные private/owner/intake поля
         # исходного кандидата никогда не сериализуются в запрос провайдера.
         payload = {
             "city_profile": profile.model_dump(mode="json"),
             "now_utc": now.astimezone(UTC).isoformat(),
-            "full_review_limit": limit,
+            "full_review_limit": min(limit, len(eligible)),
             "candidates": [{
                 "candidate_number": number,
                 "source_id": _short(c.get("source_id"), 100),
@@ -306,7 +312,7 @@ def preselect_candidates(
     provider_failed = audit["status"] == "fallback" and provider_handoff(audit)
     # При нагрузке оставляем модели выбор из ближайших новостей. Если сравнение
     # недоступно, берём ближайший срок. Переносим только одну далёкую тему СМИ.
-    if audit["status"] == "ranked" or provider_failed:
+    if len(ordered_ids) > limit and (audit["status"] == "ranked" or provider_failed):
         urgent = [i for i in ordered_ids
                   if type(by_id[i].get("media_pressure_order")) is int
                   and by_id[i]["media_pressure_order"] >= 0
@@ -328,7 +334,7 @@ def preselect_candidates(
                 ordered_ids[later] = choice
                 ordered_ids.insert(limit, displaced)
                 audit["pressure_media_id"] = choice
-    if ((audit["status"] == "ranked" or provider_failed)
+    if (len(ordered_ids) > limit and (audit["status"] == "ranked" or provider_failed)
             and "pressure_media_id" not in audit
             and not any("early_media_order" in by_id[i] for i in ordered_ids[:limit])):
         later = next((idx for idx in reversed(range(limit))

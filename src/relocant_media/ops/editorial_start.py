@@ -94,7 +94,9 @@ def restart(
     preserved = retry_inputs(mode, blob=blob, cycle_id=cycle_id)
     if mode == "fallback":
         preserved.extend(["-f", f"fallback_retry_source_run={source_run}"])
-    deadline = time.monotonic() + 360
+    # Сборка образа и проверка main могут закончиться позже шестой минуты.
+    # Ожидание идёт вне блокировки редакции. Сроки заданий GPT не меняем.
+    deadline = time.monotonic() + (540 if mode in {"editorial", "auto"} else 360)
     while time.monotonic() < deadline:
         sha = main_sha(repo)
         status = ci_status(repo, sha)
