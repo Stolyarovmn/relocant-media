@@ -1416,6 +1416,42 @@ def test_spare_slots_only_take_live_audits_after_regular_selection(
     assert result["remaining_audit_count"] == len(audits) - 1 - spare
 
 
+@pytest.mark.parametrize(("count", "fresh", "extra"), [
+    (9, 6, 0), (10, 6, 2), (14, 5, 3), (14, 4, 3),
+])
+def test_audits_use_only_spare_space_at_end_of_mixed_pass(
+    queue, tmp_path, count, fresh, extra,
+):
+    engine, process = queue
+    with Session(engine) as session:
+        for i in range(count + fresh - 12):
+            session.add(RawItem(source_id="city_beograd_news", external_id=f"extra-{i}",
+                                url=f"https://example.test/extra/{i}", title=f"Extra {i}",
+                                body=f"Another story {i}", published_at=NOW-timedelta(hours=1)))
+        session.commit()
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    due = ids[:-fresh]
+    seen = []
+
+    def handle(key):
+        seen.append(key)
+        return process(key)
+
+    result = run_cycle(
+        engine, city="belgrade", output=tmp_path / "audits", now=NOW,
+        ingest=ingest_ok, process=handle, limit=8, extend_media=True,
+        lifecycle_due=lambda: ([k for k in due if k not in seen], set(due)),
+        rejection_audits=lambda: set(due),
+        preselect=lambda pool, n: (pool[:n], {"status": "ranked"}),
+    )
+    assert len(due) == count
+    assert set(seen[2:2 + fresh]) == set(ids[-fresh:])
+    assert seen[:2] == due[:2] and seen[2 + fresh:] == due[2:2 + extra]
+    assert result.get("spare_audit_count", 0) == extra
+    assert result["remaining_audit_count"] == count - 2 - extra
+    assert len(seen) <= 10
+
+
 def test_correction_cannot_escape_allowed_scope(queue, tmp_path):
     engine, process = queue
     with Session(engine) as session:

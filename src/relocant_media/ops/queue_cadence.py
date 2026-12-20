@@ -1735,6 +1735,23 @@ def confirmed_owner_handoff(report: dict[str, Any], calls: list[Any], key: int) 
             and tasks[key] == ["rank", "claims", "verify", "draft"])
 
 
+def audit_backlog_after_recheck(report: dict[str, Any]) -> bool:
+    """№24937. Перепроверки исключены из числа свежих, но занимают смешанные места."""
+    available = available_events(report)
+    audits = report.get("remaining_audit_count")
+    due = report.get("remaining_due_count")
+    urgent = report.get("remaining_media_30m_count")
+    return (report.get("queue_only") is True and report.get("queue_first") is True
+            and report.get("scope_limited") is True
+            and available is not None and 0 <= available < LARGE_QUEUE
+            and type(audits) is int and type(due) is int and LARGE_QUEUE <= audits <= due
+            and type(urgent) is int and urgent == 0
+            and not any(report.get(k) for k in (
+                "gpt_deferred_count", "quota_fallback_ids", "quota_deferred_count",
+                "extension_stop", "lifecycle_fallback_ids", "deferred_audit_ids",
+                "scheduled_audit_retry_ids", "recovered_rank_at", "recovered_claims_at")))
+
+
 def completed_recheck(report: dict[str, Any], calls: list[Any], reason: str) -> bool:
     """Вызывается только после сверки успешных вызовов и обычных проверок очереди."""
     if (report.get("queue_only") is not True or report.get("queue_first") is not True
@@ -1752,15 +1769,34 @@ def completed_recheck(report: dict[str, Any], calls: list[Any], reason: str) -> 
             or any(type(i) is not int or i <= 0 for i in processed)
             or len(processed) != len(set(processed))):
         return False
+    audits = audit_backlog_after_recheck(report)
+    if audits:
+        selected = report["batch_preselection"].get("full_review_ids")
+        missed = {e["raw_item_id"] for e in errors}
+        if (not isinstance(selected, list) or len(selected) != len(processed) + len(errors)
+                or any(type(k) is not int or k <= 0 for k in selected)
+                or any(c.get("quota") for c in calls)
+                or sum(c.get("provider") == "gemini" and c.get("task") == "rank"
+                       for c in calls) < len(selected)
+                or [k for k in selected if k not in missed] != processed):
+            return False
     if reason == "backlog":
-        return (available >= LARGE_QUEUE and not errors and not hosted.get("materials")
+        return ((available >= LARGE_QUEUE or audits) and not errors and not hosted.get("materials")
                 and all(row.get("provider") == "gemini" for row in calls))
     if reason not in ("isolated_format_error", "recovered_gemini_5xx") or len(errors) != 1:
         return False
     if errors[0].get("excluded_from_queue") is not True:
         available -= 1
     tasks = _reserve_tasks(hosted, calls)
-    return (available >= LARGE_QUEUE and set(tasks) == {errors[0]["raw_item_id"]}
+    if audits:
+        key = errors[0]["raw_item_id"]
+        if (reason != "recovered_gemini_5xx" or errors[0].get("excluded_from_queue") is not True
+                or [c.get("task") for c in calls if c.get("status") == "failed"] != ["rank"]
+                or tasks != {key: ["rank"]} or not _complete_reserve(hosted, tasks)
+                or hosted["materials"][0].get("settled_for_queue") is not True
+                or not _assigned_decision(hosted["materials"][0], tasks)):
+            return False
+    return ((available >= LARGE_QUEUE or audits) and set(tasks) == {errors[0]["raw_item_id"]}
             and (reason == "recovered_gemini_5xx" or isolated_format(report))
             and _confirmed_batch(report, calls, hosted, tasks))
 

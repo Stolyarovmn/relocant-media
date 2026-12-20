@@ -2168,6 +2168,58 @@ def test_one_mixed_pass_after_productive_recheck(tmp_path, isolated):
         assert not schedule(state(), report, calls)[0]
 
 
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("available", [0, 4, 8])
+def test_mixed_pass_for_audits_after_small_recheck(tmp_path, failed, available):
+    # №24937. После 5xx на первой теме завершены семь оценок и один отказ GPT.
+    report, calls = _recovered_http_report()
+    report.update(queue_only=True, queue_first=True, scope_limited=True,
+                  processed_raw_item_ids=list(range(8 if failed else 7, 15)),
+                  first_attempts={"started": 8}, remaining_eligible_count=available,
+                  remaining_media_30m_count=0, remaining_due_count=14, remaining_audit_count=14,
+                  batch_preselection={"status": "ranked", "full_review_ids": list(range(7, 15))})
+    error, good, reserve = calls
+    calls = [dict(provider="gemini", task="batch_preselect", status="completed"),
+             error if failed else good, *([good] * 7)]
+    if failed:
+        report["processing_errors"][0]["excluded_from_queue"] = True
+        report["hosted_gpt_fallback"].update(packet_sizes=[1])
+        report["hosted_gpt_fallback"]["materials"][0].update(
+            status="skipped", reason="ranking_rejected", settled_for_queue=True,
+            call_count=1, call_offset=0)
+        calls.append(reserve)
+    else:
+        report.update(processing_errors=[], hosted_gpt_fallback={"status": "no_pending_candidates"})
+    full = datetime.now(UTC)
+    finish = full + timedelta(minutes=14)
+    state = {"last_editorial_at": full.isoformat(), "finished_at": finish.isoformat(),
+             "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+
+    def schedule(ready, trace=calls, quota=None, **change):
+        (tmp_path / "server-report.json").write_text(json.dumps({**report, **change}))
+        return runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=trace, quota=quota)
+
+    ready = dict(state)
+    assert schedule(ready) == (True, "queue_after_recovery")
+    assert ready["queue_series"]["kind"] == "after_recheck"
+    assert not schedule(ready)[0]
+    assert not schedule(dict(state), quota={"retry_seconds": 20})[0]
+    assert not schedule(dict(state), trace=calls[:1])[0]
+    for delta in ({"remaining_audit_count": 9}, {"remaining_due_count": 13},
+                  {"remaining_audit_count": True}, {"remaining_media_30m_count": 1},
+                  {"remaining_media_30m_count": None}, {"quota_deferred_count": 1},
+                  {"extension_stop": "time"}, {"scheduled_audit_retry_ids": [1]},
+                  {"batch_preselection": {"status": "ranked", "full_review_ids": [7]*8}},
+                  {"first_attempts": {"started": 7}}, {"scope_limited": False}):
+        assert not schedule(dict(state), **delta)[0]
+    if failed:
+        for key in ("settled_for_queue", "call_offset", "call_count"):
+            hosted = copy.deepcopy(report["hosted_gpt_fallback"])
+            del hosted["materials"][0][key]
+            assert not schedule(dict(state), hosted_gpt_fallback=hosted)[0]
+        assert not schedule(dict(state), trace=[calls[0], error, reserve])[0]
+
+
 def test_scheduled_audit_does_not_prevent_recheck_of_other_news(tmp_path):
     # №23051. Отказ по третьей статье остался на повторе, две другие ошибки закрыл GPT.
     from relocant_media.ops.primary_cycle import _scheduled_audit_retry
