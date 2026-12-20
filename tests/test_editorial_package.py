@@ -19,6 +19,7 @@ NOW = datetime(2026, 10, 19, 8, tzinfo=UTC)
 @pytest.mark.parametrize("body", [
     "Крајњи рок за завршетак изградње моста је пролеће 2027. године.",
     "С 23 по 25 октября пройдёт такмичење у препонском јахању.",
+    "Кошаркаши су победили резултатом 94:79. Матч прошёл в Белграде.",
 ])
 def test_two_perfect_reviews_cannot_approve_untranslated_copy(body):
     payload = package_payload()

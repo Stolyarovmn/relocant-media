@@ -12,6 +12,10 @@ from relocant_media.domain.draft_language import draft_language_reason
     "На аукцион выставили оригинальный дрес футболиста.",
     "На аукцион передали игровой dres.",
     "Деньги от продажи дреса пойдут на восстановление клуба.",
+    "Кошаркаши Партизана победили су екипу Меге резултатом 94:79. Матч прошёл в Белграде.",
+    "Изменения уже в силе. Улице су затворене. Радници су се вратили на терен.",
+    "Деца су добила поклоне.",
+    "«Добиле су награде».",
 ])
 def test_untranslated_body_is_blocked(body):
     assert draft_language_reason("[тестовый запуск] Новость Белграда", body)
@@ -24,12 +28,16 @@ def test_untranslated_body_is_blocked(body):
     "Работы на Egipatska и Vojvođanska продлены до 25 октября.",
     "Движение по улице Карагеоргиевой (Karađorđeva) изменится с 23 октября.",
     "Ремонт на Воеводинской (Vojvođanska) продлится до 31 декабря.",
+    "Баскетболисты «Партизана» победили «Мегу» со счётом 94:79.",
+    "На выставке показали Су-27. Подрядчики представили СУ нового типа.",
+    "Остались в силе ограничения на улице Су Чжоу. Подробнее на https://primer.rs/су.",
 ])
 def test_russian_prose_preserves_local_names(body):
     assert draft_language_reason("[тестовый запуск] Новости Белграда", body) is None
 
 
 def test_non_russian_title_is_also_blocked():
+    assert draft_language_reason("Гости су победили у Београду", "Матч закончился.")
     assert draft_language_reason("Футболист передал дрес на аукцион", "Это форма клуба.")
     assert draft_language_reason("Saobraćaj u Beogradu", "Вход бесплатный.")
 

@@ -9,7 +9,6 @@ _SERBIAN = set("крајњи завршетак изградње пропрат�
 
 
 def _prose(text: str) -> str:
-    text = re.sub(r"https?://\S+", "", text)
     # Short quoted proper names may retain Serbian spelling. Sentences do not.
     text = re.sub(r'[«„“"]([^»“”"\n]{1,70})[»“”"]',
                   lambda m: " " if len(m[1].split()) <= 6 and m[1][0].isupper()
@@ -22,6 +21,13 @@ def _prose(text: str) -> str:
 # navigator, so names are transcribed to Russian with the Latin original in brackets.
 SERBIAN_ONLY_CYRILLIC = re.compile(r"[јљњћђџЈЉЊЋЂЏ]")
 
+# В сербском прошедшем времени «су» может стоять с обеих сторон
+# причастия. Буквы при этом могут целиком совпадать с русским алфавитом.
+# Регистр вспомогательного глагола важен для названий и аббревиатур.
+_SERBIAN_PERFECT = re.compile(
+    r"\b(?:[А-Яа-я][а-я]+л[иеа]\s+су|су\s+(?:се\s+)?[а-я]{2,}л[иеа])\b"
+)
+
 
 def serbian_cyrillic_words(text: str) -> list[str]:
     text = re.sub(r"https?://\S+", "", text)
@@ -31,7 +37,8 @@ def serbian_cyrillic_words(text: str) -> list[str]:
 def draft_language_reason(title: str, body: str) -> str | None:
     """Reject clear Serbian/Latin prose, never claim perfect language detection."""
     for text in (title.removeprefix("[тестовый запуск]"), body):
-        if serbian_cyrillic_words(text):
+        text = re.sub(r"https?://\S+", "", text)
+        if SERBIAN_ONLY_CYRILLIC.search(text) or _SERBIAN_PERFECT.search(text):
             return "draft_requires_russian_translation"
         prose = _prose(text)
         words = re.findall(r"[^\W\d_]+", prose)

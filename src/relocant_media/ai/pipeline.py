@@ -137,7 +137,10 @@ DRAFT_LANGUAGE_RETRY_NOTE = (
     "title and body in Russian. Transcribe street, district and venue names into Russian "
     "Cyrillic; if the address matters for navigation, add the original once in Latin script "
     "in brackets, e.g. «на Воеводинской (Vojvođanska)». Never use the Serbian letters "
-    "ј, љ, њ, ћ, ђ, џ in Russian text."
+    "ј, љ, њ, ћ, ђ, џ in Russian text. "
+    "Переведи каждое предложение целиком, в том числе первое. Сербские фразы "
+    "могут состоять только из букв русского алфавита. Например, «победили су» "
+    "по-русски означает «победили»."
 )
 
 CLAIMS_FORMAT_RETRY_NOTE = (

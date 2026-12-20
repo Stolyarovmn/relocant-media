@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 from typing import Any
 
+import pytest
 from pydantic import BaseModel
 from test_bgsaobracaj_notices import PUBLISHED, SCHEDULE, ZONE
 
@@ -303,10 +304,14 @@ def test_draft_gets_overnight_schedule_without_changing_verified_claims() -> Non
     assert "напечатанный интервал" in provider.draft_instruction
 
 
-def test_serbian_draft_is_regenerated_once_in_russian() -> None:
+@pytest.mark.parametrize("body", [
+    "Градоначелник је изјавио да ће радови крену током године.",
+    "Кошаркаши Партизана победили су екипу Меге резултатом 94:79. Матч прошёл в Белграде.",
+])
+def test_serbian_draft_is_regenerated_once_in_russian(body: str) -> None:
     serbian = RussianDraft(
-        title="Забрана пловидбе Савом",
-        body="Градоначелник је изјавио да ће радови крену током године.",
+        title="Новости Белграда",
+        body=body,
         claim_ids=("c1",),
     )
 
