@@ -77,7 +77,7 @@ def test_report_holds_only_aggregates_of_recent_editorial_posts(reviewed):
              body=f"{secret}. В связи с работами {_words(120)}")
     report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
     stats = report["categories"]["transport"]
-    assert report["posts"] == 1 and report["measured_with_matrix"] == "ru-local-news-v5"
+    assert report["posts"] == 1 and report["measured_with_matrix"] == "ru-local-news-v6"
     assert report["written_with_matrix"] == {} and report["writing_matrix_unknown"] == 1
     assert stats["over_range"] == 1 and stats["with_long_paragraph"] == 1
     assert stats["bureaucratese_terms"] == {"в связи с": 1}
@@ -92,7 +92,7 @@ def test_writing_matrix_version_is_not_replaced_by_measurement_version(reviewed)
              body=_words(62), writing_matrix_version="ru-local-news-v3")
     report = style_report.build_report(session, now=NOW, days=7, city="belgrade")
     cohort = report["written_with_matrix"]["ru-local-news-v3"]
-    assert report["measured_with_matrix"] == "ru-local-news-v5"
+    assert report["measured_with_matrix"] == "ru-local-news-v6"
     assert report["writing_matrix_unknown"] == 0 and cohort["posts"] == 1
     assert cohort["categories"]["city"]["median_words"] == 62
     assert "ru-local-news-v3 — 1" in style_report.markdown(report)

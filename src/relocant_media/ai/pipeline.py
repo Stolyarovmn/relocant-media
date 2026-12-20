@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -56,7 +57,12 @@ from relocant_media.domain.policy import (
     requires_human_review,
 )
 from relocant_media.domain.sensitivity import personal_detail_reason, sensitive_topic_reason
-from relocant_media.domain.style_lint import opening_code
+from relocant_media.domain.style_lint import FORMAT_LABELS, opening_code
+
+_EMPTY_FOOTER = re.compile(
+    r"(?:\r?\n[ \t]*)+(?:" + "|".join(FORMAT_LABELS)
+    + r"):[ \t]*(?:[\U0001F300-\U0001FAFF\u2600-\u27BF]\ufe0f?)?\s*\Z"
+)
 
 
 def _json_payload(value: object) -> str:
@@ -205,7 +211,7 @@ class EditorialPipeline:
         self.city_profile = city_profile
 
     def _ask_draft(self, payload: dict[str, object], style: str) -> RussianDraft:
-        return _ask(
+        draft = _ask(
             self._provider,
             task="draft",
             system_instruction=(DRAFT_BASE_SYSTEM + profile_draft_style(self.city_profile)
@@ -213,6 +219,11 @@ class EditorialPipeline:
             payload=payload,
             response_model=RussianDraft,
         )
+        # Только что созданный текст, до проверок, сохранения и согласования.
+        body = _EMPTY_FOOTER.sub("", draft.body)
+        if body != draft.body and body.strip():
+            return draft.model_copy(update={"body": body})
+        return draft
 
     def run(
         self,

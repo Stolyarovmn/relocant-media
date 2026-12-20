@@ -118,6 +118,19 @@ def test_verified_medium_risk_item_is_ready_at_high_confidence() -> None:
     assert provider.calls == ["rank", "claims", "verify", "draft"]
 
 
+def test_only_empty_final_label_is_removed_before_review() -> None:
+    for tail in ("\n\nОбъезд: 🚧", "\r\nГде: 📍\r\n", "\nКогда:   ",
+                 "\nОбъезд: 🚧 через мост", "\nГде:\nУлица у моста", "\nЦена: 0",
+                 "\nОбъезд: 🚧\nПодробности будут позже.", "\nОбъезд: —"):
+        draft = _draft().model_copy(update={"body": _draft().body + tail})
+        provider = FakeProvider({"rank": _ranking(), "claims": _claims(),
+                                 "verify": _verification(), "draft": draft})
+        result = _run(provider)
+        assert result.draft == (_draft() if tail.strip() in {"Объезд: 🚧", "Где: 📍", "Когда:"}
+                                else draft)
+        assert provider.calls == ["rank", "claims", "verify", "draft"]
+
+
 def test_high_risk_category_always_requires_human_review() -> None:
     provider = FakeProvider(
         {
