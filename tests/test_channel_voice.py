@@ -8,7 +8,9 @@ from relocant_media.ai.prompts import DRAFT_SYSTEM
 
 
 def test_voice_reaches_draft_and_review_prompts() -> None:
-    assert CHANNEL_STYLE_VERSION == "ru-local-news-v5"
+    assert CHANNEL_STYLE_VERSION == "ru-local-news-v6"
+    assert "Удали пустые подписи" in CHANNEL_DRAFT_STYLE
+    assert "Объезд: 🚧" not in CHANNEL_DRAFT_STYLE
     assert "редактор, который сам живёт в этом городе" in CHANNEL_DRAFT_STYLE
     assert CHANNEL_DRAFT_STYLE in DRAFT_SYSTEM
 
