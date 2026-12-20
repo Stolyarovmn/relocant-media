@@ -92,11 +92,15 @@ _ICE = re.compile(r"\b(?:poledic|zaledjen|zbog leda\b|na ledu\b|klizav\w* (?:kol
 
 # В рецепте крышка на банке не означает закрытия объекта. Отступление
 # от проверки возможно лишь для самих оборотов и только при пометке Jev.
-_RECIPE = re.compile(r"\b(?:recept\w*|corba|corbu|supa|supu|kolac\w*|tort[aeu])\b")
-_COOKING = re.compile(r"\b(?:rern\w*|serp\w*|sastojc\w*|provr[ie]\w*|peci)\b")
+_RECIPE = re.compile(
+    r"\b(?:recept\w*|corba|corbu|supa|supu|kolac\w*|tort[aeu]|soliti|soljenj\w*)\b")
+_COOKING = re.compile(
+    r"\b(?:rern\w*|serp\w*|sastojc\w*|provr[ie]\w*|peci|kotlet\w*|przenj\w*)\b")
 _KITCHEN = re.compile(
     r"\b(?:zatvoren(?:oj|u|e) (?:posud[iue]|tegl[iue]|boc[iue]|kutij[iue])|"
-    r"dozvol(?:iti|ite) da provri)\b"
+    r"dozvol(?:iti|ite) da provri|se vodi rasprava|zadrz(?:e|i|ati) vise vode|"
+    r"pravilno soljenje|nece pomoci ako(?= (?:kotlet|meso|povrce))|"
+    r"ne mozemo da uticemo na kolicinu tecnosti)\b"
 )
 _FOOD_ALERT = re.compile(
     r"\b(?:trovanj|otrov|zaraz|alergen|bakterij|salmonel|listerij|kontamin|"
@@ -117,6 +121,20 @@ _POLL_TERMS = re.compile(
 _POLL_ALERT = re.compile(
     r"\b(?:alarm|hitn|pucnj|eksploz|hapse|uhapse|sukob|izbod|stradal|ubij|"
     r"zabran|nared|operacij|pozivaju|pozvala|pozvao|mere\b|merama\b|red voznje|radno vreme)"
+)
+
+# В материале о съёмках название фильма не является адресом. Соседняя
+# буквальная улица, сеанс, фестиваль или происшествие остаются защищёнными.
+_CINEMA = re.compile(r"\b(?:film\w*|dokumentarac|dokumentarc\w+|dokumentarn\w+)\b")
+_PRODUCTION = re.compile(r"\b(?:glum(?:ac|c\w*|ic\w*)|reditelj\w*|ulog\w*|snima\w*)\b")
+_SCREENING = re.compile(
+    r"\b(?:projekcij|premijer|prikaziv|bioskop|ulaznic|kart[aeui]\b|repertoar|"
+    r"otvaranj|dogadjaj|poziv|prikazuj|termin|lokacij|snimanj\w* u ulici)"
+)
+_FILM_WORDS = re.compile(
+    r"\b(?:dokumentarac|dokumentarc\w+|dokumentarn\w* (?:film|serijal|serij)\w*|"
+    r"strava u ulici brestova|odluku koja (?:mu|joj) je otvorila|"
+    r"doneo (?:samo )?reditelj|ovako otvorenog)\b"
 )
 
 
@@ -158,6 +176,11 @@ def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = F
                        for m in _CIVIC_IMPACT.finditer(text))):
             return False
         text = title + " " + _KITCHEN.sub(" ", lead)
+    elif noise and _CINEMA.search(title) and _PRODUCTION.search(text):
+        if any(rule.search(text) for rule in (
+                _CIVIC_IMPACT, _POLL_ALERT, _CLINICAL, _SCREENING, _DISTRICT)):
+            return False
+        text = _FILM_WORDS.sub(" ", title) + " " + _FILM_WORDS.sub(" ", lead)
     if _IMPACT.search(text):
         return False
     if not noise:

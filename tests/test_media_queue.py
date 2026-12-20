@@ -407,6 +407,71 @@ def test_jev_cooking_phrases_only_for_noise_and_not_alerts(db, tail):
     assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
 
 
+@pytest.mark.parametrize(("title", "lead"), [
+    ("Kako soliti meso", "Kada se vodi rasprava o tome kako kotleti da zadrže više vode, "
+     "pravilno soljenje neće pomoći ako kotlete dugo pečete."),
+    ("Glumac o ulozi u filmu", "U hororu Strava u ulici Brestova odluku koja mu je otvorila "
+     "vrata nije doneo samo reditelj."),
+    ("Studio snima dokumentarac o glumcu", "Reditelj najavljuje dokumentarni serijal."),
+])
+@pytest.mark.parametrize("tail", [
+    "", " Ulica u centru je zatvorena.", " Прекид снабдевања водом.",
+    " Nova pravila za dokumenta.", " Izmena saobraćaja.", " Napad na građane.",
+    " Otkrivena opasnost.", " Festival počinje sutra.", " Bez struje.",
+])
+def test_jev_entertainment_and_cooking_check_full_story(db, title, lead, tail):
+    raw = news(2, title, lead + " " + LEAD * 8 + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = MediaPanel(assist=True, cached_only=True)
+    panel.include(MediaItem(2, title, raw.body[:500], NOW + timedelta(hours=4), False, True),
+                  raw, db.get(Source, raw.source_id))
+    digest = panel.items[2][0]
+    panel.confirmed[digest] = panel.fingerprints[2]
+    panel.flags[digest] = False
+    panel.screening[digest] = None
+    assert not panel.decisions(set())
+    panel.screening.clear()
+    panel.noise.add(digest)
+    assert panel.decisions(set()) == {2: ("jev_noise", None, False)}
+    assert not panel.decisions({2})
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
+@pytest.mark.parametrize("tail", ["", " Ulica ostaje zatvorena.", " Nema vode u gradu."])
+def test_jev_noise_checks_complete_word_across_lead_boundary(db, tail):
+    prefix = "Kako soliti kotlete. "
+    phrase = "se vodi rasp"
+    lead = prefix + " " * (500 - len(prefix) - len(phrase)) + phrase
+    raw = news(2, "Kako soliti meso",
+               lead + "rava. Ne možemo da utičemo na količinu tečnosti." + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = MediaPanel(assist=True, cached_only=True)
+    panel.include(MediaItem(2, raw.title, lead, NOW + timedelta(hours=4), False, True),
+                  raw, db.get(Source, raw.source_id))
+    digest = panel.items[2][0]
+    assert 2 in panel.noise_only and 2 not in panel.deferrable
+    panel.confirmed[digest] = panel.fingerprints[2]
+    panel.flags[digest] = False
+    panel.noise.add(digest)
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+
+
+@pytest.mark.parametrize("detail", [
+    "Premijera filma.", "Бесплатна пројекција.", "Nasilje nad ženama.",
+    "Ulaznice za bioskop.", "Glumac stiže u Beograd.", "U ulici Brestova.",
+    "Ponesite dokument.", "Novi termin prikazivanja.", "Radno vreme blagajne.",
+])
+def test_jev_preserves_screenings_documents_and_alerts(detail):
+    from relocant_media.domain.media_triage import can_defer_media
+
+    item = MediaItem(1, "Studio snima dokumentarac", "Reditelj govori. " + detail,
+                     NOW + timedelta(hours=4), False, True)
+    assert not can_defer_media(item, noise=True)
+
+
 @pytest.mark.parametrize(("title", "body"), [
     ("Recept na papiru", "Držati u zatvorenoj tegli."),
     ("Uputstvo za stanare", "Vodu iz šerpe držati u zatvorenoj posudi."),

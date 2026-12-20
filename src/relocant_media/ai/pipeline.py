@@ -140,6 +140,13 @@ DRAFT_LANGUAGE_RETRY_NOTE = (
     "ј, љ, њ, ћ, ђ, џ in Russian text."
 )
 
+CLAIMS_FORMAT_RETRY_NOTE = (
+    "Предыдущий ответ не прошёл проверку формата. Верни объект с массивом claims. "
+    "Для каждого подтверждённого факта нужны уникальный claim_id, text, material и "
+    "массив citations. Каждая ссылка содержит source_id, url и непрерывную дословную "
+    "quote из одного поля источника. Ничего не придумывай для заполнения полей."
+)
+
 CITATION_RETRY_NOTE = (
     "Previous quotes were not found verbatim in the evidence. Copy each quote character for "
     "character from one contiguous passage; no ellipsis, no merged passages, no corrected "
@@ -431,10 +438,14 @@ class EditorialPipeline:
             )
         claims_payload = {"city": city, "category": ranking.category, "evidence": evidence}
 
-        def extract_claims(previous: ClaimSet | None = None) -> ClaimSet:
+        def extract_claims(
+            previous: ClaimSet | None = None, *, bad_format: bool = False,
+        ) -> ClaimSet:
             payload = dict(claims_payload)
             instruction = claims_instruction
-            if previous is not None:
+            if bad_format:
+                payload.update(correction=CLAIMS_FORMAT_RETRY_NOTE)
+            elif previous is not None:
                 payload.update(correction=CITATION_RETRY_NOTE,
                                ungrounded_quotes=_ungrounded_quotes(previous, documents))
                 if article:
@@ -459,8 +470,16 @@ class EditorialPipeline:
                 raise
             time.sleep(1)
             claims = extract_claims()
-        if recovery is None and not _citations_are_grounded(claims, documents):
-            claims = extract_claims(claims)
+        except StructuredOutputError as error:
+            # Только ответ на первый запрос из _ask. Ошибка самого провайдера,
+            # квота и отказ в доступе не дают разрешения повторить запрос.
+            if (article is None or error.stage != "claims"
+                    or not isinstance(error.__cause__, ValidationError)):
+                raise
+            claims = extract_claims(bad_format=True)
+        else:
+            if not _citations_are_grounded(claims, documents):
+                claims = extract_claims(claims)
         if not _citations_are_grounded(claims, documents):
             return EditorialOutcome(
                 status=PublicationStatus.BLOCKED,
