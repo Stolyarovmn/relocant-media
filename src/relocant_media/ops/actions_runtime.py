@@ -1363,6 +1363,26 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     rank_only = recovered is not None and not _failed_calls(calls)
     pending, reason = _queue_eligibility(
         report, calls=calls if rank_only else original, series=queue_only)
+    # №25035. После первого прохода по свежим темам может остаться одна
+    # новая тема, но целый пакет готовых перепроверок отказов. Как после
+    # восстановления, разрешаем один смешанный проход после приёма.
+    if (queue_only and reason == "insufficient_backlog" and quota is None
+            and previous.get("done") == 0 and not previous.get("isolated")
+            and previous.get("last") == previous.get("full") == ready.get("last_editorial_at")
+            and not _failed_calls(original) and report.get("processing_errors") == []
+            and not report.get("fallback_required")
+            and report.get("hosted_gpt_fallback", {}).get("status") in (
+                "no_pending_candidates", "not_configured")
+            and not report["hosted_gpt_fallback"].get("model_calls")
+            and queue_cadence.audit_backlog_after_recheck(report)
+            and queue_cadence.completed_recheck(report, original, "backlog")):
+        full, finished = ready.get("last_editorial_at"), ready.get("finished_at")
+        if (not isinstance(full, str) or not isinstance(finished, str)
+                or not queue_cadence.has_time_for_extra(full, finished)):
+            return False, "queue_window_closed"
+        ready["queue_series"] = {"kind": "after_recheck", "full": full, "done": 1,
+                                 "last": finished}
+        return True, "rejection_audit_backlog"
     if rank_only:
         if (not pending or reason != "backlog" or not report.get("processed_raw_item_ids")
                 or not queue_cadence.made_progress(report, calls)
