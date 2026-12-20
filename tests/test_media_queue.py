@@ -7,9 +7,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from test_jev_queue import NOW, article, source
 
+from relocant_media.ai import jev_media
 from relocant_media.domain.media_copies import article_text, same_media_copy
 from relocant_media.domain.media_triage import MediaItem
 from relocant_media.ops import jev_queue
+from relocant_media.ops.editorial_cycle_observation import _triage_counts
 from relocant_media.ops.jev_queue import MediaPanel
 from relocant_media.ops.primary_cycle import run_cycle
 from relocant_media.services import material_lifecycle as life
@@ -162,6 +164,50 @@ def evaluated(db, raw):
     panel.flags[digest] = False
     panel.noise.add(digest)
     return panel
+
+
+@pytest.mark.parametrize("tail", [
+    "", " Menjaju se cene struje.", " Опрез због леда.", " Isporučeni su računi.",
+    " Zatvoren je most.", " Sutra se primenjuju nova pravila.", " Poledica na putu.",
+])
+def test_jev_recognizes_rhetoric_before_full_guard(db, monkeypatch, tail):
+    title = "Opozicija: politička cena kampanje"
+    raw = news(2, title, "Računajući da dolaze izbori, pravili plan. " + LEAD * 8 + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = MediaPanel(assist=True, cached_only=False)
+    panel.include(MediaItem(2, title, raw.body[:500], NOW + timedelta(hours=5), False, True),
+                  raw, db.get(Source, raw.source_id))
+
+    def request(state, questions, *, model_id):
+        yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
+               "noise_statement", "politics_statement", "city_concert"}
+        scores = {k: 0.99 if k in yes else 0.01 for k in questions}
+        scores.update(politics_0=0.87, noise_0=0.89)
+        return {"status": "ok", "model": model_id, "probabilities": scores}
+
+    monkeypatch.setattr(jev_media, "_request", request)
+    panel.score([{"raw_item_id": 2}])
+    assert panel.stats["politics_marked"] == 1
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    public = _triage_counts({"jev_media": panel.record}, [])["jev_media"]
+    assert public["politics_full_guard"] == public["not_confirmed"] == int(bool(tail))
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
+@pytest.mark.parametrize("hazard", [
+    "Ljudi padaju zbog leda u Beogradu", "Клизави тротоари", "Залеђене улице",
+    "Poledica na putu", "Zaleđen kolovoz",
+])
+def test_jev_does_not_drop_ice_alert_in_lifestyle_section(db, hazard):
+    raw = news(2, "Saveti za šetnju", LEAD * 8 + " " + hazard)
+    raw.url = "https://nova.rs/magazin/lifestyle/test/"
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = evaluated(db, raw)
+    assert not panel.decisions(set())
+    assert not panel.apply(db, now=NOW, protected=set())
+    assert 2 in sweep(db).first_attempt_deadlines
 
 
 def test_jev_removed_for_all_passes_and_record_preserved(db):

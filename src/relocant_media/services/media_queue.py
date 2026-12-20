@@ -138,7 +138,7 @@ def release_orphans(records: dict[str, SchedulerRun], *, now: datetime) -> None:
 
 def close_screened(session: Session, *, now: datetime, key: int, fingerprint: str,
                    reason: str, partner: int | None, partner_fingerprint: str | None,
-                   archive: bool, reviewed: set[int]) -> bool:
+                   archive: bool, reviewed: set[int], full_guard: set[int] | None = None) -> bool:
     """Запись только до первой попытки и только для той версии, которую видел Jev."""
     if key in reviewed or reason not in JEV_REASONS:
         return False
@@ -153,6 +153,8 @@ def close_screened(session: Session, *, now: datetime, key: int, fingerprint: st
     full = MediaItem(key, raw.title, article_text(raw.source_id, raw.body),
                      life._stamp(record.details["deadline_at"]), False, True)
     if not can_defer_media(full, noise=reason == "jev_noise", politics=reason == "jev_politics"):
+        if full_guard is not None:
+            full_guard.add(key)
         return False
     fields: dict[str, Any] = {}
     if reason == "jev_repeat":
