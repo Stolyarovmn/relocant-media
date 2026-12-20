@@ -2361,6 +2361,55 @@ def test_clean_recheck_combines_disjoint_fresh_and_pending_audits(tmp_path):
         assert not schedule(**delta)[0]
 
 
+def test_first_fresh_pass_can_finish_with_one_mixed_audit_pass(tmp_path):
+    # №25035. Все десять новых тем получили попытку. Осталась одна и 16 проверок.
+    ids = list(range(1, 11))
+    report = dict(status="PRIMARY_PARTIAL", queue_only=True, queue_first=True, scope_limited=True,
+                  processed_raw_item_ids=ids, processing_errors=[], fallback_required=False,
+                  first_attempts={"started": 10}, remaining_eligible_count=1,
+                  remaining_media_30m_count=0, remaining_due_count=16, remaining_audit_count=16,
+                  gpt_deferred_count=0, remaining_gpt_event_count=0,
+                  hosted_gpt_fallback={"status": "no_pending_candidates", "model_calls": 0},
+                  batch_preselection={"status": "ranked", "submitted_count": 10,
+                                      "full_review_ids": ids})
+    calls = [dict(provider="gemini", task=t, status="completed")
+             for t in ["batch_preselect", *(["rank"] * 10)]]
+    full = datetime.now(UTC)
+    finish = full + timedelta(minutes=9)
+    series = dict(kind="backlog", done=0, full=full.isoformat(), last=full.isoformat())
+
+    def schedule(*, trace=calls, end=finish, previous=series, quota=None, **changes):
+        ready = dict(last_editorial_at=full.isoformat(), finished_at=end.isoformat(),
+                     queue_series=previous)
+        (tmp_path / "server-report.json").write_text(json.dumps({**report, **changes}))
+        result = runtime._schedule_queue(ready, tmp_path, queue_only=True, calls=trace, quota=quota)
+        if result[0]:
+            follow = ready["queue_series"]
+            assert follow == dict(kind="after_recheck", full=full.isoformat(),
+                                  last=end.isoformat(), done=1)
+            due = end + timedelta(minutes=5)
+            assert not runtime.queue_cadence.series_due(follow, full, end, due)
+            assert runtime.queue_cadence.series_due(follow, full, end + timedelta(minutes=2), due)
+            assert not runtime._schedule_queue(
+                ready, tmp_path, queue_only=True, calls=trace, quota=None)[0]
+        return result
+
+    assert schedule() == (True, "rejection_audit_backlog")
+    assert schedule(remaining_eligible_count=0, remaining_audit_count=10)[0]
+    assert schedule(remaining_audit_count=9)[0]
+    assert schedule(end=full + timedelta(minutes=18)) == (False, "queue_window_closed")
+    for delta in ({"remaining_audit_count": 8}, {"remaining_due_count": 15},
+                  {"remaining_media_30m_count": 1}, {"quota": {"retry_seconds": 60}},
+                  {"first_attempts": {"started": 9}}, {"fallback_required": True},
+                  {"processed_raw_item_ids": ids[::-1]}, {"processing_errors": [{}]},
+                  {"queue_first": False}, {"scope_limited": False}, {"extension_stop": "time"},
+                  {"hosted_gpt_fallback": {"status": "processed"}},
+                  {"trace": calls[:-1]}, {"trace": [*calls, dict(calls[-1], status="failed")]},
+                  {"previous": dict(series, isolated=True)}, {"previous": dict(series, done=1)},
+                  {"previous": dict(series, last=finish.isoformat())}):
+        assert not schedule(**delta)[0], delta
+
+
 @pytest.mark.parametrize("reserve", [False, True])
 @pytest.mark.parametrize("size", [5, 6, 9])
 def test_small_media_probe_after_comparison_outage(tmp_path, reserve, size):
