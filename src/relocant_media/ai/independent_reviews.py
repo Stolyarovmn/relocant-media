@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
 from relocant_media.ai.audience_policy import (
     AUDIENCE_MISMATCH_FLAG,
@@ -23,7 +23,11 @@ from relocant_media.ai.citation_guidance import bind_citation_source, public_art
 from relocant_media.ai.diagnostics import REVIEW_FORMAT_CODES, ReviewEvidenceChanged
 from relocant_media.ai.draft_coverage import (
     FACTS_COVERAGE_INSTRUCTION,
+    REFERENCE_COVERAGE_INSTRUCTION,
+    CoverageCitation,
+    DraftCoverageSegment,
     DraftFactsCheck,
+    PublicationScope,
     draft_coverage_reason,
 )
 from relocant_media.ai.evidence_scope import ACTIVE_SEARCH_INSTRUCTION
@@ -75,6 +79,81 @@ class _FactsResponse(_Response):
 
 class _UtilityResponse(_Response):
     rubric: _Rubric
+
+
+class _ReferenceSegment(BaseModel):
+    """В коротком ответе выбор доказательств по-прежнему делает проверяющий."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    field: Literal["title", "body"]
+    text: str = Field(min_length=1)
+    claim_ids: tuple[str, ...]
+    quote_ids: tuple[str, ...] = Field(max_length=12)
+    assessment: Literal["supported", "unsupported", "uncertain"]
+
+    @field_validator("quote_ids")
+    @classmethod
+    def known_quotes(cls, ids: tuple[str, ...], info: ValidationInfo) -> tuple[str, ...]:
+        if len(set(ids)) != len(ids) or not set(ids) <= set(info.context or ()):
+            raise ValueError("unknown or repeated quote reference")
+        return ids
+
+
+class _ReferenceCheck(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    segments: tuple[_ReferenceSegment, ...] = Field(min_length=2)
+    publication_scope: PublicationScope
+    scope_claim_ids: tuple[str, ...]
+    reason: str = Field(min_length=1)
+
+
+class _ReferenceResponse(_Response):
+    facts_check: _ReferenceCheck
+
+    def expand(self, citations: dict[str, CoverageCitation]) -> _FactsResponse:
+        check = self.facts_check
+        return _FactsResponse(
+            verdict=self.verdict, score=self.score, flags=self.flags, reason=self.reason,
+            facts_check=DraftFactsCheck(
+                policy_version="draft-coverage-v1", publication_scope=check.publication_scope,
+                scope_claim_ids=check.scope_claim_ids, reason=check.reason,
+                segments=tuple(DraftCoverageSegment(
+                    field=s.field, text=s.text, claim_ids=s.claim_ids, assessment=s.assessment,
+                    citations=tuple(citations[k] for k in s.quote_ids),
+                ) for s in check.segments),
+            ),
+        )
+
+
+def _retry_with_references(
+    provider: StructuredAIProvider, instructions: str, payload: dict[str, Any],
+    article: EvidenceDocument, quotes: tuple[str, ...],
+) -> _FactsResponse:
+    """Только одна открытая статья. После раскрытия действует обычная проверка покрытия."""
+    catalog = {
+        f"Q{i}": CoverageCitation(source_id=article.source_id, url=article.url, quote=quote)
+        for i, quote in enumerate(quotes, 1)
+    }
+    schema = _ReferenceResponse.model_json_schema()
+    fields = schema["$defs"]["_ReferenceSegment"]["properties"]
+    fields["quote_ids"]["items"]["enum"] = list(catalog)
+    raw = provider.generate_json(
+        task="independent_facts",
+        system_instruction=instructions + REFERENCE_COVERAGE_INSTRUCTION + (
+            " Для этого повтора действует короткая форма ответа. Вместо копирования "
+            "citations выбери для каждого сегмента quote_ids из quote_catalog. "
+            "Коды Q1, Q2 и далее обозначают дословные цитаты единственной статьи. "
+            "У каждого указанного claim_id должна быть своя подтверждающая цитата "
+            "именно из этого claim. Сверь её со статьёй. Если доказательств нет, "
+            "верни пустой quote_ids, unsupported и не одобряй текст. Не добавляй "
+            "citations, policy_version и linked_update_check. Точный текст каждого "
+            "фрагмента, оценка, область риска, причины и флаги по-прежнему обязательны."
+        ),
+        prompt=canonical_json({**payload, "quote_catalog": {
+            key: citation.quote for key, citation in catalog.items()}}),
+        response_schema=schema,
+    )
+    return _ReferenceResponse.model_validate_json(raw, context=catalog).expand(catalog)
 
 
 _RECHECK_COVERAGE = {
@@ -137,12 +216,32 @@ def _ask_review(
     schema = response_model.model_json_schema()
     if role == "facts" and article is not None:
         bind_citation_source(schema, article)
+        check = schema["$defs"]["DraftFactsCheck"]["properties"]
+        version = check["policy_version"]
+        version["enum"] = [version.pop("const")]
+        if not payload["package"].get("linked_update"):
+            del check["linked_update_check"]
+            del schema["$defs"]["LinkedUpdateFactsCheck"]
         if quotes:
             schema["$defs"]["CoverageCitation"]["properties"]["quote"]["enum"] = list(quotes)
 
+    full_instructions = instructions
+    if role == "facts":
+        full_instructions += " " + FACTS_COVERAGE_INSTRUCTION + (
+            " Для каждого указанного claim_id скопируй целиком хотя бы одну подходящую "
+            "запись из citations именно этого claim. Сохрани source_id, url и полный "
+            "quote со всеми пробелами и переносами. "
+        )
+        if quotes:
+            full_instructions += (
+                "Допустимые цитаты ограничены проверенными утверждениями черновика. "
+                "Если ни одна цитата не доказывает фрагмент, оставь citations пустым, "
+                "укажи unsupported и не одобряй текст. "
+            )
+
     def request(note: str, data: dict[str, Any]) -> _FactsResponse | _UtilityResponse:
         raw = provider.generate_json(
-            task=f"independent_{role}", system_instruction=instructions + note,
+            task=f"independent_{role}", system_instruction=full_instructions + note,
             prompt=canonical_json(data), response_schema=schema,
         )
         return response_model.model_validate_json(raw)
@@ -167,16 +266,23 @@ def _ask_review(
             "role": f"{role}_format_retry", **correction,
             "context_sha256": payload["context_sha256"], "draft_sha256": payload["draft_sha256"],
         })
+    note = (
+        " Повтори независимое ревью того же текста и источников. Предыдущий ответ "
+        "не соответствует схеме. Верни один JSON-объект со всеми обязательными полями. "
+        "В response_format_correction.problems указаны пути и коды ошибок. "
+        "Для extra_forbidden указан объект с лишними полями. Соблюдай точные типы, "
+        "перечисления и вложенные поля. Если фактов не хватает, верни корректный "
+        "hold или reject с препятствиями, сохранив обязательные поля."
+    )
+    corrected = {**payload, "response_format_correction": {**correction, "problems": problems}}
     try:
-        return request(
-            " Повтори независимое ревью того же текста и источников. Предыдущий ответ "
-            "не соответствует схеме. Верни один JSON-объект со всеми обязательными полями; "
-            "в response_format_correction.problems указаны пути и коды ошибок. "
-            "Для extra_forbidden указан объект с лишними полями. Соблюдай точные типы, "
-            "перечисления и вложенные поля. Если фактов не хватает, верни корректный "
-            "hold или reject с препятствиями, сохранив обязательные поля.",
-            {**payload, "response_format_correction": {**correction, "problems": problems}},
-        ), True
+        if (role == "facts" and article is not None and quotes
+                and not payload["package"].get("linked_update")
+                and "coverage_correction" not in payload):
+            return _retry_with_references(
+                provider, instructions + note + " ", corrected, article, quotes,
+            ), True
+        return request(note, corrected), True
     except ValidationError as error:
         message = f"invalid independent {role} review after format retry"
         raise StructuredOutputError(message, stage=f"independent_{role}") from error
@@ -416,13 +522,6 @@ def reviewed_package(
             instructions += READER_REPORT_REVIEW
         if role == "facts":
             instructions += PROCEDURAL_GUIDANCE_POLICY
-            instructions += FACTS_COVERAGE_INSTRUCTION
-            if quotes:
-                instructions += (
-                    "Допустимые цитаты ограничены проверенными утверждениями черновика. "
-                    "Если ни одна цитата не доказывает фрагмент, оставь citations пустым, "
-                    "укажи unsupported и не одобряй текст. "
-                )
             if marked_titles:
                 instructions += (
                     "Если в начале заголовка есть эмодзи рубрики, включи его в тот же "
@@ -431,9 +530,7 @@ def reviewed_package(
             instructions += (
                 "Роль facts. Проверь каждое утверждение, цитаты и полный комплект источников. "
                 "Сначала найди подтверждённый claim в package.outcome.claims.claims. "
-                "Для каждого указанного claim_id скопируй целиком хотя бы одну подходящую "
-                "запись из citations именно этого claim. Сохрани source_id, url и полный "
-                "quote со всеми пробелами и переносами. Проверь точность заголовка и "
+                "Проверь точность заголовка и "
                 "отсутствие неподтверждённых выводов. "
                 "Сверь номера линий (включая буквы), направления, остановки и даты с "
                 "профильным первоисточником. Проверь, к какому изменению относится каждый срок. "

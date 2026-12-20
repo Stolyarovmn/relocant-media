@@ -774,10 +774,11 @@ def test_invalid_initial_review_has_one_delayed_full_retry(engine, task, case):
     assert not pending_owner_decision_holds(engine, now=due - timedelta(seconds=1))
     if case in ("rejected_facts", "correction"):
         assert not pending_owner_decision_holds(engine, now=due)
-        assert not any(e.get("error_detail") == "review_format_interrupted" for e in entries)
+        assert not any(e.get("error_detail", "").startswith("review_format_interrupted")
+                       for e in entries)
         return
     assert pending_owner_decision_holds(engine, now=due) == [raw_id]
-    assert entries[-1]["error_detail"] == "review_format_interrupted"
+    assert entries[-1]["error_detail"] == f"review_format_interrupted.{task}.missing.verdict"
     provider = ReviewProvider() if case == "restored" else Invalid()
     result = prepare_owner_decision_holds(engine, provider, _live, now=due)
     if case == "restored":
@@ -793,6 +794,65 @@ def test_invalid_initial_review_has_one_delayed_full_retry(engine, task, case):
         run = session.get(EditorialRun, raw_id)
         assert run.outcome["status"] == "human_review"
         assert ("_package" in run.outcome) == (case == "restored")
+        assert session.scalar(select(func.count()).select_from(Submission)) == 0
+
+
+@pytest.mark.parametrize("case", [
+    "facts_retry", "utility", "utility_retry", "utility_format", "rejected", "long_delay",
+])
+def test_owner_format_retry_preserves_primary_review_stage_and_limits(engine, case):
+    raw_id = _manual_draft(engine, "policy_requires_human_review", ownership="media")
+    with Session(engine) as session:
+        lifecycle_state(session, raw_id, now=NOW)
+        session.commit()
+
+    class Interrupted(ReviewProvider):
+        def generate_json(self, **kwargs):
+            answer = super().generate_json(**kwargs)
+            task = kwargs["task"]
+            if task == "independent_facts":
+                if self.calls.count(task) == 1:
+                    return "{}"
+                if case == "rejected":
+                    return json.dumps({**json.loads(answer), "verdict": "reject"})
+                if case != "facts_retry":
+                    return answer
+            elif case == "utility_format":
+                return json.dumps({**json.loads(answer), "private_field": "private_value"})
+            elif case == "utility_retry" and self.calls.count(task) == 1:
+                return "{}"
+            error = GeminiWorkerError("HTTP")
+            error.phase = "http_error_5xx"
+            if case == "long_delay":
+                error.server_delay = True
+            else:
+                error.transient_http = True
+            raise error
+
+    for minute in (0, 30):
+        broken, audit = Interrupted(), []
+        assert prepare_owner_decision_holds(
+            engine, broken, _live, now=NOW + timedelta(minutes=minute), audit=audit.append,
+        ) == {"prepared": 0, "blocked": 1}
+        utility_calls = 0 if case == "facts_retry" else 1 + int(
+            case in ("utility_format", "utility_retry"))
+        assert broken.calls == ["independent_facts"] * 2 + ["independent_utility"] * utility_calls
+        assert sum(e["role"] == "facts_format_retry" for e in audit) == 1
+        if case == "utility_format":
+            assert audit[-1]["error_detail"] == (
+                "review_format_interrupted.independent_utility.extra_forbidden")
+            assert "private_" not in json.dumps(audit)
+    due = NOW + timedelta(hours=1)
+    assert not pending_owner_decision_holds(engine, now=due - timedelta(seconds=1))
+    restored = ReviewProvider()
+    allowed = case not in ("rejected", "long_delay")
+    assert prepare_owner_decision_holds(engine, restored, _live, now=due) == {
+        "prepared": int(allowed), "blocked": 0,
+    }
+    assert restored.calls == (["independent_facts", "independent_utility"] if allowed else [])
+    assert not pending_owner_decision_holds(engine, now=due + timedelta(minutes=30))
+    with Session(engine) as session:
+        assert session.get(EditorialRun, raw_id).outcome["status"] == "human_review"
         assert session.scalar(select(func.count()).select_from(Submission)) == 0
 
 

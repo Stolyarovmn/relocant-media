@@ -381,7 +381,7 @@ class _OwnerReviewAttempt:
                  audit: Callable[[dict[str, Any]], None] | None) -> None:
         self.provider = provider
         self.audit = audit
-        self.tasks: list[str] = []
+        self.stages: list[str] = []
         self.facts_approved = False
         self.interruption: GeminiWorkerError | None = None
         self.format_stage: str | None = None
@@ -391,26 +391,31 @@ class _OwnerReviewAttempt:
         self.format_stage = None
         if entry.get("repair_attempt") == 0:
             if (entry.get("role") == "facts_format_retry"
-                    and self.tasks == ["independent_facts"]):
+                    and self.stages == ["independent_facts"]):
                 self.format_stage = "independent_facts"
             elif (entry.get("role") == "utility_format_retry" and self.facts_approved
-                  and self.tasks == ["independent_facts", "independent_utility"]):
+                  and self.stages == ["independent_facts", "independent_utility"]):
                 self.format_stage = "independent_utility"
-        self.facts_approved = (
-            entry.get("role") == "facts" and entry.get("verdict") == "approve"
-            and entry.get("flags") == [] and entry.get("computed_score", 0) >= 75
-        )
+        if self.format_stage:
+            # Повтор заменяет ответ без вердикта только при распознавании этапа.
+            # Оба вызова остаются в бюджете и журнале, одобрение фактов сохраняется.
+            self.stages.pop()
+        else:
+            self.facts_approved = (
+                entry.get("role") == "facts" and entry.get("verdict") == "approve"
+                and entry.get("flags") == [] and entry.get("computed_score", 0) >= 75
+            )
         if self.audit is not None:
             self.audit(entry)
 
     def generate_json(self, *, task: str, **kwargs: Any) -> str:
-        self.tasks.append(task)
+        self.stages.append(task)
         try:
             return self.provider.generate_json(task=task, **kwargs)
         except GeminiWorkerError as error:
             self.server_delay = error.phase == "http_error_5xx" and error.server_delay is True
-            if (self.tasks == ["independent_facts"] or self.facts_approved
-                    and self.tasks == ["independent_facts", "independent_utility"]):
+            if (self.stages == ["independent_facts"] or self.facts_approved
+                    and self.stages == ["independent_facts", "independent_utility"]):
                 self.interruption = error
             raise
 
@@ -418,11 +423,11 @@ class _OwnerReviewAttempt:
         """Оба ответа нарушили схему. Ошибка проверки источника сюда не попадает."""
         if not isinstance(error, StructuredOutputError) or not self.format_stage:
             return False
-        expected = [self.format_stage, self.format_stage]
+        expected = [self.format_stage]
         if self.format_stage == "independent_utility":
             expected.insert(0, "independent_facts")
         return (error.stage == self.format_stage and isinstance(error.__cause__, ValidationError)
-                and self.tasks == expected)
+                and self.stages == expected)
 
     def can_retry(self, error: Exception) -> bool:
         if not isinstance(error, GeminiWorkerError) or self.interruption is not error:
@@ -455,12 +460,18 @@ def _worker_detail(error: GeminiWorkerError) -> str:
     return "gemini_worker_error"
 
 
+_REVIEW_FIELDS = {
+    "verdict", "score", "flags", "reason", "rubric", "local_relevance", "practical_value",
+    "timeliness", "clarity", "facts_check", "policy_version", "publication_scope",
+    "scope_claim_ids", "linked_update_check", "segments", "field", "text", "assessment",
+    "claim_ids", "quote_ids", "citations", "source_id", "url", "quote",
+}
+
+
 def _block_detail(error: Exception, phase: str | None) -> str | None:
     """Фиксированные коды без текста источника, черновика и ответов моделей."""
     if isinstance(error, GeminiWorkerError):
         return _worker_detail(error)
-    if phase == "review_format_interrupted":
-        return phase
     if isinstance(error, DeliveryBlockedError):
         if error.args == ("official primary evidence is required",):
             return "official_evidence_required"
@@ -472,7 +483,11 @@ def _block_detail(error: Exception, phase: str | None) -> str | None:
         issues = error.__cause__.errors(
             include_url=False, include_context=False, include_input=False)
         code = issues[0]["type"] if issues else "other"
-        return f"{error.stage}.{code if code in REVIEW_FORMAT_CODES else 'other'}"
+        path = issues[0]["loc"] if issues and code != "extra_forbidden" else ()
+        field = next((part for part in reversed(path) if part in _REVIEW_FIELDS), None)
+        prefix = "review_format_interrupted." if phase == "review_format_interrupted" else ""
+        detail = f"{error.stage}.{code if code in REVIEW_FORMAT_CODES else 'other'}"
+        return prefix + detail + (f".{field}" if field else "")
     return None
 
 
