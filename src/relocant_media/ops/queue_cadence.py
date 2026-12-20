@@ -1553,16 +1553,21 @@ def completed_audit_reserve(report: dict[str, Any], calls: list[Any]) -> bool:
     if (not isinstance(hosted, dict) or not isinstance(hosted.get("materials"), list)
             or not all(isinstance(r, dict) for r in hosted["materials"])
             or report.get("processing_errors") != [] or report.get("fallback_required") is not True
-            or report.get("deferred_audit_ids") or report.get("queue_only")
+            or report.get("queue_only")
             or ranking_result(report) != "ranked" or not 0 < len(calls) < 200
             or any(not isinstance(c, dict) or c.get("status") != "completed"
-                   or c.get("error_phase") for c in calls)):
+                   or c.get("error_phase") or c.get("quota") for c in calls)):
         return False
     batch = report["batch_preselection"]
     deferred = _checked_unselected(batch)
     protected = batch.get("protected_ids", [])
     tasks = _reserve_tasks(hosted, calls)
+    # Это список передач на момент работы Gemini. После завершения GPT
+    # у каждой переданной темы должно быть проверенное окончательное решение.
+    handed_off = report.get("deferred_audit_ids", [])
     if (deferred is None or len(deferred) != available_events(report)
+            or not isinstance(handed_off, list) or not all(type(i) is int for i in handed_off)
+            or len(set(handed_off)) != len(handed_off) or not set(handed_off) <= tasks.keys()
             or not isinstance(protected, list) or not all(type(i) is int for i in protected)
             or not set(protected) <= set(batch["full_review_ids"])
             or tasks.keys() & set(protected)):
@@ -1632,7 +1637,7 @@ def audit_backlog_after_outage(report: dict[str, Any], calls: list[Any]) -> bool
 
 
 def _mixed_audit_order(report: dict[str, Any], primary: list[Any], full: list[int],
-                       audits: list[int]) -> bool:
+                       audits: list[int], *, clean: bool = False) -> bool:
     batch = report["batch_preselection"]
     attempts = report.get("first_attempts")
     started = attempts.get("started") if isinstance(attempts, dict) else None
@@ -1643,12 +1648,23 @@ def _mixed_audit_order(report: dict[str, Any], primary: list[Any], full: list[in
     checked = len(full) - started
     fresh = batch["selected_ids"] + batch.get("media_extension_ids", []) + protected
     order = [c.get("task") for c in primary]
-    return (1 <= checked <= 2 and set(audits) <= set(full[:checked])
+    if not 1 <= checked <= 2:
+        return False
+    prefix = ["batch_preselect", "audit_rejection"]
+    if checked == 2:
+        # №25089. Первую тему после оспоренного отказа заново оценили
+        # до второй перепроверки. Эти вызовы не засчитываем свежим темам.
+        if clean and full[0] not in audits and order[2:3] == ["rank"]:
+            prefix.append("rank")
+            if order[3:4] == ["rank"]:
+                prefix.append("rank")
+        prefix.append("audit_rejection")
+    return (set(audits) <= set(full[:checked])
             and len(fresh) == started and set(fresh) == set(full[checked:])
             and all(c.get("provider") == "gemini" for c in primary)
-            and order[:checked + 1] == ["batch_preselect"] + ["audit_rejection"] * checked
+            and order[:len(prefix)] == prefix
             and order.count("batch_preselect") == 1 and order.count("audit_rejection") == checked
-            and order.count("rank") >= started)
+            and order[len(prefix):].count("rank") >= started)
 
 
 def _only_audits_settled(report: dict[str, Any], calls: list[Any],
@@ -1686,7 +1702,7 @@ def _only_audits_settled(report: dict[str, Any], calls: list[Any],
     primary = calls[:-hosted["model_calls"]]
     order = [call.get("task") for call in primary]
     if clean:
-        return _mixed_audit_order(report, primary, done, audits)
+        return _mixed_audit_order(report, primary, done, audits, clean=True)
     # Единственные ошибки в журнале — уже сверенные 5xx перепроверок.
     last_failure = max(i for i, call in enumerate(primary) if call.get("status") == "failed")
     return (all(call.get("provider") == "gemini" for call in primary)
