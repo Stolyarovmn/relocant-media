@@ -296,18 +296,23 @@ def verified_deferred_media(previous: dict[str, Any], *, paused: bool,
 
 def verified_unselected(batch: dict[str, Any]) -> set[int]:
     """Нетронутая часть сравнения, без пересечений с полным разбором."""
+    return _checked_unselected(batch) or set()
+
+
+def _checked_unselected(batch: dict[str, Any]) -> set[int] | None:
+    """Пустой остаток допустим, повреждённый список отличаем от пустого."""
     selected, deferred = batch.get("selected_ids"), batch.get("deferred_ids")
     full, extra = batch.get("full_review_ids"), batch.get("media_extension_ids", [])
     if not all(isinstance(ids, list) and all(type(i) is int and i > 0 for i in ids)
                for ids in (selected, deferred, full, extra)):
-        return set()
+        return None
     assert isinstance(selected, list) and isinstance(deferred, list) and isinstance(full, list)
     compared = selected + deferred + extra
     if (not selected or not 0 < len(full) == len(set(full)) <= MAX_PRIMARY_ITEMS
             or not set(selected + extra) <= set(full) or set(full).intersection(deferred)
             or type(batch.get("submitted_count")) is not int
             or not len(compared) == len(set(compared)) == batch["submitted_count"] <= 30):
-        return set()
+        return None
     return set(deferred)
 
 
@@ -1542,10 +1547,35 @@ def small_queue_recovered(report: dict[str, Any], calls: list[Any], *,
             and any(c.get("task") == "audit_rejection" for c in primary[failed[0] + 1:]))
 
 
+def completed_audit_reserve(report: dict[str, Any], calls: list[Any]) -> bool:
+    """№25068. Резерв закончил назначенные проверки, хотя свежих тем уже нет."""
+    hosted = report.get("hosted_gpt_fallback")
+    if (not isinstance(hosted, dict) or not isinstance(hosted.get("materials"), list)
+            or not all(isinstance(r, dict) for r in hosted["materials"])
+            or report.get("processing_errors") != [] or report.get("fallback_required") is not True
+            or report.get("deferred_audit_ids") or report.get("queue_only")
+            or ranking_result(report) != "ranked" or not 0 < len(calls) < 200
+            or any(not isinstance(c, dict) or c.get("status") != "completed"
+                   or c.get("error_phase") for c in calls)):
+        return False
+    batch = report["batch_preselection"]
+    deferred = _checked_unselected(batch)
+    protected = batch.get("protected_ids", [])
+    tasks = _reserve_tasks(hosted, calls)
+    if (deferred is None or len(deferred) != available_events(report)
+            or not isinstance(protected, list) or not all(type(i) is int for i in protected)
+            or not set(protected) <= set(batch["full_review_ids"])
+            or tasks.keys() & set(protected)):
+        return False
+    return _only_audits_settled(report, calls, hosted, tasks, clean=True)
+
+
 def _only_audits_settled(report: dict[str, Any], calls: list[Any],
-                         hosted: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
-    """После сбоя перепроверки новые темы уже разобраны, решения резерва сохранены."""
-    if (not _complete_reserve(hosted, tasks) or not verified_deferred_media(report, paused=False)
+                         hosted: dict[str, Any], tasks: dict[int, list[str]], *,
+                         clean: bool = False) -> bool:
+    """Состав пакета и решение резерва проверяем и при успешной работе Gemini."""
+    if (not _complete_reserve(hosted, tasks)
+            or (not clean and not verified_deferred_media(report, paused=False))
             or any(report.get(k) for k in ("quota_deferred_count", "quota_fallback_ids",
                                            "flight_review_ids", "error_media_tail_ids",
                                            "extension_stop", "scheduled_audit_retry_ids"))):
@@ -1572,9 +1602,21 @@ def _only_audits_settled(report: dict[str, Any], calls: list[Any],
                 or sequence not in (["rank"], ["rank", "rank"])
                 or not (exhausted or _assigned_decision(row, tasks, allow_rank_retry=True))):
             return False
-    # Единственные ошибки в журнале — уже сверенные 5xx перепроверок.
     primary = calls[:-hosted["model_calls"]]
     order = [call.get("task") for call in primary]
+    if clean:
+        # Перепроверки составляют начало пакета, остальные места заняли свежие темы.
+        checked = len(done) - attempts["started"]
+        fresh = (batch["selected_ids"] + batch.get("media_extension_ids", [])
+                 + batch.get("protected_ids", []))
+        return (1 <= checked <= 2 and set(audits) <= set(done[:checked])
+                and len(fresh) == attempts["started"] and set(fresh) == set(done[checked:])
+                and all(c.get("provider") == "gemini" for c in primary)
+                and order[:checked + 1] == ["batch_preselect"] + ["audit_rejection"] * checked
+                and order.count("batch_preselect") == 1
+                and order.count("audit_rejection") == checked
+                and order.count("rank") >= attempts["started"])
+    # Единственные ошибки в журнале — уже сверенные 5xx перепроверок.
     last_failure = max(i for i, call in enumerate(primary) if call.get("status") == "failed")
     return (all(call.get("provider") == "gemini" for call in primary)
             and order[0] == "batch_preselect" and order.count("batch_preselect") == 1
