@@ -1153,6 +1153,7 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
     primary = report["processing_errors"][0] if failed_id else {}
     claims_recovered = "recovered_claims_at" in report
     audit_recovered = False
+    owner_drafts = False
     if claims_recovered:
         if not recovered_claims(report, calls):
             return False, "model_or_observation_failure"
@@ -1163,7 +1164,10 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
                 and not resolved_by_reserve(hosted, primary["raw_item_id"], calls)
                 and not (recheck and queue_cadence.confirmed_owner_handoff(
                     report, calls, primary["raw_item_id"]))):
-            return False, "fallback_unconfirmed"
+            if series or not queue_cadence.confirmed_owner_drafts(
+                    report, calls, primary["raw_item_id"]):
+                return False, "fallback_unconfirmed"
+            owner_drafts = True
     elif calls is not None and _failed_calls(calls):
         if series or not queue_cadence.small_queue_recovered(report, calls):
             return False, "model_or_observation_failure"
@@ -1201,6 +1205,7 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
         if primary.get("excluded_from_queue") is not True:
             available -= 1
         reason = ("isolated_fallback_error" if failures else
+                  "recovered_owner_drafts" if owner_drafts else
                   "recovered_gemini_5xx" if primary["scope"] == "gemini_5xx" else
                   "isolated_format_error" if primary["scope"] == "material_format"
                   else "isolated_material_error")
