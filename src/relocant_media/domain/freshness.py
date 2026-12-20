@@ -254,6 +254,50 @@ _DATED_PERFORMANCE = re.compile(
 )
 
 
+_PERIOD_START = re.compile(r"\b(?:od|од)\s*$")
+_SHORT_PERIOD = re.compile(r"\b(?:od|од)\s+\d{1,2}\.\s+(?:do|до)\s*$")
+_SURVEY = re.compile(
+    r"\b(?:istraživan\w*|истраживањ\w*|anket\w*|анкет\w*)\b.{0,150}?"
+    r"\b(?:obavljen|sproveden|rađen|обављен|спроведен|рађен)\w*\b"
+)
+_VIEWING = re.compile(r"\b(?:minuta gledanja|sati gledanja|минута гледања|сати гледања)\b")
+_PRICE = re.compile(r"\b(?:cen[aeu]|цен[аеу])\b")
+_MONEY = re.compile(r"\b(?:evr[ao]|dinar[ai]?|евр[ао]|динар[аи]?)\b|€")
+
+
+def _background_period(clause: str, dates: list[re.Match[str]]) -> bool:
+    """Период измерения и два сезонных тарифа сами по себе не задают срок новости."""
+    if not dates or not (_SURVEY.search(clause) or _VIEWING.search(clause)
+                         or _PRICE.search(clause)):
+        return False
+    # Сохраняем сроки концертов, работ, услуг и заявок даже рядом со статистикой.
+    without_ranges = re.sub(r"\b(?:do|до)\s+(?=\d)", "", clause)
+    if (_EVENT.search(without_ranges) or _SERVICE.search(clause)
+            or _DATED_PERFORMANCE.search(clause) or _SINGLE_EVENT.search(clause)):
+        return False
+    if _SURVEY.search(clause) or _VIEWING.search(clause):
+        if len(dates) == 1:
+            return bool(_SHORT_PERIOD.search(clause[:dates[0].start()]))
+        return (len(dates) == 2 and bool(_PERIOD_START.search(clause[:dates[0].start()]))
+                and clause[dates[0].end():dates[1].start()].strip(" .") in {"do", "до"})
+    # Без года зимняя и летняя цены перечисляются в одном предложении.
+    # Нельзя считать последний летний день общим сроком и придумывать год для зимы.
+    if (len(dates) != 4 or len(_MONEY.findall(clause)) < 2
+            or any(d["year"] or d["numyear"] for d in dates)
+            or not all(_PERIOD_START.search(clause[:dates[i].start()])
+                       and clause[dates[i].end():dates[i+1].start()].strip(" .") in {"do", "до"}
+                       for i in (0, 2))):
+        return False
+    # Два коротких периода скидок не образуют непрерывный годовой тариф.
+    try:
+        days = [date(2000, _MONTH_LOOKUP[d["month"]], int(d["day"])).timetuple().tm_yday
+                for d in dates]
+    except ValueError:
+        return False
+    return (days[0] != days[2] and days[1] % 366 + 1 == days[2]
+            and days[3] % 366 + 1 == days[0])
+
+
 def _event_deadlines(text: str, published: datetime) -> list[date]:
     deadlines: list[date] = []
     # Do not join separate sentences: an unrelated historical date must not
@@ -264,6 +308,8 @@ def _event_deadlines(text: str, published: datetime) -> list[date]:
         if not (_EVENT.search(clause) or performance):
             continue
         matches = list(_DATE.finditer(clause))
+        if _background_period(clause, matches):
+            continue
         dates: list[tuple[date, int, int]] = []
         for match in matches:
             day = int(match["day"] or match["numday"])
