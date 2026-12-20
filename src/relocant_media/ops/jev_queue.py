@@ -16,6 +16,7 @@ from relocant_media.domain.media_copies import article_text
 from relocant_media.domain.media_triage import (
     MediaItem,
     _clean,
+    _political_text,
     _roots,
     _statement,
     can_defer_media,
@@ -30,7 +31,7 @@ _HOSTS = {
     "media_danas": "danas.rs", "media_n1_srbija": "n1info.rs",
     "media_nova": "nova.rs", "media_rts": "rts.rs",
 }
-_VERSION = 3
+_VERSION = 4
 
 
 def _fingerprint(source: str, key: int, title: str, lead: str) -> str:
@@ -111,7 +112,7 @@ class MediaPanel:
         if item.id != row.key or not (article := _article(item, source)):
             return
         title = _clean(row.title)
-        if _statement(title, title + " " + _clean(row.lead), row.title):
+        if _statement(title, _political_text(title, _clean(row.lead)), row.title):
             self.statements.add(row.key)
         if row.movable and not row.local:
             self.movable[row.key] = row.deadline
@@ -392,15 +393,18 @@ class MediaPanel:
         reviewed = {key for row in _owner_reviews(session)
                     if type(key := row.payload.get("raw_item_id")) is int}
         removed = set()
+        full_guard: set[int] = set()
         for key, (reason, partner, archive) in decisions.items():
             if close_screened(session, key=key, now=now, fingerprint=self.fingerprints[key],
                               reason=reason, partner=partner, archive=archive,
                               partner_fingerprint=self.fingerprints.get(partner or 0),
-                              reviewed=reviewed):
+                              reviewed=reviewed, full_guard=full_guard):
                 removed.add(key)
         for kind in ("repeat", "noise", "politics"):
             self.stats[kind + "_closed"] = sum(
                 decisions[key][0] == "jev_" + kind for key in removed)
+            self.stats[kind + "_full_guard"] = sum(
+                decisions[key][0] == "jev_" + kind for key in full_guard)
         self.stats["not_confirmed"] = len(decisions) - len(removed)
         return removed
 

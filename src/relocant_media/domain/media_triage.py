@@ -58,7 +58,9 @@ _RHETORIC = re.compile(
     r"\b(?:vodi (?:drzavu|drzava|kampanju|pregovore|razgovore|istragu|politiku)|"
     r"politick(?:u cenu|a cena|e cene|oj ceni)|(?:kritik\w*|optuzb\w*) na racun|"
     r"donosenje odluka(?= nec[eu] cekati\b)|donosio odluke(?= (?:kazao|pred nama)\b)|"
-    r"odluka(?= biramo coveka\b)|a ne povratak(?= u jedno)|ne kao jednog)\b"
+    r"odluka(?= biramo coveka\b)|a ne povratak(?= u jedno)|ne kao jednog|"
+    r"racunajuci da|racunamo i verujemo|pravili (?:neku tajnu|plan)|"
+    r"otvoreni smo za (?:razgovor|dijalog|suocavanje))\b"
 )
 
 # В тексте политического комментария отделяем название ведомства от угрозы,
@@ -86,6 +88,16 @@ _PERSONAL = re.compile(
     r"\b(?:sebi dozvol\w* da|dozvol\w* sebi da|"
     r"(?:moze|mogu) (?:nam|vam|ti|im) pomoci da|povezan\w* sa zdravljem mozga)\b"
 )
+_ICE = re.compile(r"\b(?:poledic|zaledjen|zbog leda\b|na ledu\b|klizav\w* (?:kolovoz|trotoar))")
+
+
+def _political_text(title: str, lead: str) -> str:
+    # Не образуем оборот на границе заголовка и статьи. Новое употребление
+    # в полном тексте проверяем даже при согласии модели с первой оценкой.
+    text = title + " " + lead
+    if not _CIVIC_IMPACT.search(text) and _POLITICS.search(text):
+        lead = _INSTITUTION.sub(" ", lead)
+    return _RHETORIC.sub(" ", title) + " " + _RHETORIC.sub(" ", lead)
 
 
 def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = False) -> bool:
@@ -93,14 +105,11 @@ def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = F
     title = _clean(row.title)
     lead = _clean(row.lead)
     text = title + " " + lead
-    if not row.movable or row.local or _CHANGE.search(title) or _service(title, text):
+    if (not row.movable or row.local or _CHANGE.search(title) or _service(title, text)
+            or _ICE.search(text)):
         return False
     if politics:
-        # Не образуем оборот на границе заголовка и статьи. Отрицания
-        # в самом заголовке и все признаки услуг проверяем без подстановки.
-        if not _CIVIC_IMPACT.search(text) and _POLITICS.search(text):
-            lead = _INSTITUTION.sub(" ", lead)
-        text = _RHETORIC.sub(" ", title) + " " + _RHETORIC.sub(" ", lead)
+        text = _political_text(title, lead)
     elif (noise and _ADVICE.search(title) and _WELLBEING.search(title)
           and not _CLINICAL.search(text)):
         text = title + " " + _PERSONAL.sub(" ", lead)

@@ -152,6 +152,41 @@ def test_political_signals_count_only_current_items_without_changing_decisions(m
     assert screening == {3: None, 4: None}
 
 
+def test_noise_counters_exclude_archive_rhetoric_and_protected_news(monkeypatch):
+    yes = {"scope_positive", "change_positive", "detour", "repeat_test1", "update_test2",
+           "noise_statement", "politics_statement", "city_concert",
+           "update_0", "action_2", "scope_3", "politics_4"}
+    yes.update({"noise_" + str(k) for k in range(6)})
+
+    def request(state, questions, *, model_id):
+        assert "street hazard" in questions["action_2"]["instructions"]
+        assert "poll" in questions["politics_4"]["instructions"]
+        assert "lifestyle" in questions["noise_5"]["instructions"]
+        return {"status": "ok", "model": model_id,
+                "probabilities": {k: 0.99 if k in yes else 0.01 for k in questions}}
+
+    monkeypatch.setattr(jev_media, "_request", request)
+    screen, noise = {}, set()
+    result, _ = jev_media.evaluate([{}] * 6, history_size=1, screen=screen, noise=noise)
+    assert screen == {4: None} and noise == {5}
+    public = _triage_counts({"jev_media": {"stats": result}}, [])["jev_media"]
+    assert public["noise_signals"] == 4
+    assert public["noise_marked"] == public["noise_updates"] == 1
+    assert public["noise_changes"] == public["noise_scope"] == 1
+
+
+def test_previous_criteria_cannot_apply_a_cached_screen(outcomes):
+    old = history()
+    data = old["jev_media"]
+    digest = data["versions"]["60"]
+    data.update(version=3, stats={"status": "ok", "controls_passed": 18},
+                screening={digest: None})
+    panel = MediaPanel(assist=True, cached_only=True)
+    panel.include(item(60), article(60), source())
+    panel.restore([old], session=outcomes, now=NOW)
+    assert not panel.flags and not panel.screening and not panel.decisions(set())
+
+
 def history(good=True):
     panel = MediaPanel(assist=False, cached_only=True)
     for i in range(50, 70):
@@ -160,7 +195,7 @@ def history(good=True):
     signals = {v: i < 5 for i, v in enumerate(versions.values())}
     labels = {v: (i < 3 if good else i >= 5) for i, v in enumerate(versions.values())}
     return {"jev_media": {"signals": signals, "comparisons": labels,
-                          "version": 3, "versions": versions}}
+                          "version": 4, "versions": versions}}
 
 
 def test_early_screen_keeps_changes_and_rechecks_full_versions(monkeypatch, outcomes):
