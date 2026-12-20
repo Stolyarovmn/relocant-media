@@ -1570,6 +1570,87 @@ def completed_audit_reserve(report: dict[str, Any], calls: list[Any]) -> bool:
     return _only_audits_settled(report, calls, hosted, tasks, clean=True)
 
 
+def audit_backlog_after_outage(report: dict[str, Any], calls: list[Any]) -> bool:
+    """№25074. Подтверждаем работу перепроверок независимо от сбоя сравнения."""
+    available = available_events(report)
+    audits, due = report.get("remaining_audit_count"), report.get("remaining_due_count")
+    batch = report.get("batch_preselection")
+    if (available is None or not 0 <= available < SMALL_PASS
+            or type(audits) is not int or type(due) is not int or not SMALL_PASS <= audits <= due
+            or report.get("status") != "PRIMARY_PARTIAL"
+            or not isinstance(batch, dict) or not _comparison_outage(batch)
+            or batch.get("retry_block") or report.get("fallback_required") is not True
+            or not 0 < len(calls) < 200 or any(not isinstance(c, dict) or c.get("quota")
+                                              for c in calls)
+            or any(report.get(k) for k in (
+                "queue_only", "scope_limited", "submissions_only", "quota_deferred_count",
+                "quota_fallback_ids", "gpt_deferred_count", "scheduled_audit_retry_ids",
+                "flight_review_ids", "error_media_tail_ids", "extension_stop", "deferred_audit_ids",
+                "outage_media_ids", "recheck_spare_ids", "quota_spare_ids"))):
+        return False
+    deferred = _checked_unselected(batch)
+    pending = report.get("lifecycle_fallback_ids")
+    hosted = report.get("hosted_gpt_fallback")
+    if (deferred is None or len(deferred) != available
+            or not isinstance(pending, list) or not 1 <= len(pending) <= 2
+            or not all(type(i) is int for i in pending) or len(set(pending)) != len(pending)
+            or not isinstance(hosted, dict) or not isinstance(hosted.get("materials"), list)
+            or not all(isinstance(r, dict) and r.get("settled_for_queue") is True
+                       and r.get("lifecycle_state") == "blocked" and not r.get("failure_step")
+                       and not r.get("retry_released") for r in hosted["materials"])):
+        return False
+    full = batch["full_review_ids"]
+    failed = isolated_material_error(report)
+    expected = set(pending)
+    if failed is not None:
+        error = report["processing_errors"][0]
+        if (error["scope"] != "gemini_5xx" or error.get("excluded_from_queue") is not True
+                or failed not in batch["selected_ids"]):
+            return False
+        expected.add(failed)
+    elif report.get("processing_errors") != []:
+        return False
+    tasks = _reserve_tasks(hosted, calls)
+    if (set(tasks) != expected or not _complete_reserve(hosted, tasks)
+            or report.get("processed_raw_item_ids") != [i for i in full if i != failed]
+            or not all(tasks[r["raw_item_id"]] in (["rank"], ["rank", "rank"])
+                       and _assigned_decision(r, tasks, allow_rank_retry=True)
+                       for r in hosted["materials"])):
+        return False
+    primary = calls[:-hosted["model_calls"]]
+    if not _outage_trace(report, primary):
+        return False
+    last = max(i for i, c in enumerate(primary) if c["status"] == "failed")
+    if failed is not None and (
+            primary[last].get("occurred_at") != error.get("call_started_at")
+            or primary[last]["task"] not in ("rank", "claims")):
+        return False
+    # Проверяем фактическую работу оценки после ошибки, без вывода о
+    # восстановлении извлечения фактов. Не запрашиваем новый резерв заранее.
+    return (any(c["task"] == "rank" for c in primary[last + 1:])
+            and _mixed_audit_order(report, primary, full, pending))
+
+
+def _mixed_audit_order(report: dict[str, Any], primary: list[Any], full: list[int],
+                       audits: list[int]) -> bool:
+    batch = report["batch_preselection"]
+    attempts = report.get("first_attempts")
+    started = attempts.get("started") if isinstance(attempts, dict) else None
+    protected = batch.get("protected_ids", [])
+    if (type(started) is not int or started < SMALL_PASS or not isinstance(protected, list)
+            or not all(type(i) is int for i in protected)):
+        return False
+    checked = len(full) - started
+    fresh = batch["selected_ids"] + batch.get("media_extension_ids", []) + protected
+    order = [c.get("task") for c in primary]
+    return (1 <= checked <= 2 and set(audits) <= set(full[:checked])
+            and len(fresh) == started and set(fresh) == set(full[checked:])
+            and all(c.get("provider") == "gemini" for c in primary)
+            and order[:checked + 1] == ["batch_preselect"] + ["audit_rejection"] * checked
+            and order.count("batch_preselect") == 1 and order.count("audit_rejection") == checked
+            and order.count("rank") >= started)
+
+
 def _only_audits_settled(report: dict[str, Any], calls: list[Any],
                          hosted: dict[str, Any], tasks: dict[int, list[str]], *,
                          clean: bool = False) -> bool:
@@ -1605,17 +1686,7 @@ def _only_audits_settled(report: dict[str, Any], calls: list[Any],
     primary = calls[:-hosted["model_calls"]]
     order = [call.get("task") for call in primary]
     if clean:
-        # Перепроверки составляют начало пакета, остальные места заняли свежие темы.
-        checked = len(done) - attempts["started"]
-        fresh = (batch["selected_ids"] + batch.get("media_extension_ids", [])
-                 + batch.get("protected_ids", []))
-        return (1 <= checked <= 2 and set(audits) <= set(done[:checked])
-                and len(fresh) == attempts["started"] and set(fresh) == set(done[checked:])
-                and all(c.get("provider") == "gemini" for c in primary)
-                and order[:checked + 1] == ["batch_preselect"] + ["audit_rejection"] * checked
-                and order.count("batch_preselect") == 1
-                and order.count("audit_rejection") == checked
-                and order.count("rank") >= attempts["started"])
+        return _mixed_audit_order(report, primary, done, audits)
     # Единственные ошибки в журнале — уже сверенные 5xx перепроверок.
     last_failure = max(i for i, call in enumerate(primary) if call.get("status") == "failed")
     return (all(call.get("provider") == "gemini" for call in primary)

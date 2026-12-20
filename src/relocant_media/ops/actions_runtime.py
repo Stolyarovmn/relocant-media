@@ -1372,6 +1372,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     rank_only = recovered is not None and not _failed_calls(calls)
     pending, reason = _queue_eligibility(
         report, calls=calls if rank_only else original, series=queue_only)
+    if (not queue_only and quota is None and reason == "preselection_unavailable"
+            and recovered is None and queue_cadence.audit_backlog_after_outage(report, original)):
+        return True, "recovered_audit_backlog"
     # №25035. После первого прохода по свежим темам может остаться одна
     # новая тема, но целый пакет готовых перепроверок отказов. Как после
     # восстановления, разрешаем один смешанный проход после приёма.
