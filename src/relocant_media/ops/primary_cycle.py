@@ -390,6 +390,15 @@ def _recovery_pool(pool: list[dict[str, Any]], older: list[int] | None = None,
     return [row for row in pool if row["raw_item_id"] in required]
 
 
+def _exclude_previous_batch(previous: dict[str, Any], *, probe: bool) -> bool:
+    if probe and gemini_preselection_phase(previous) == "http_error_5xx":
+        return True
+    if not previous.get("quota_fallback_ids"):
+        return False
+    return probe or any(isinstance(e, dict) and e.get("scope") == "material_format"
+                        for e in previous.get("processing_errors") or [])
+
+
 def _missed_early_media(previous: dict[str, Any] | None) -> bool:
     attempts = previous.get("first_attempts") if previous else None
     if not isinstance(attempts, dict):
@@ -567,10 +576,8 @@ def run_cycle(
                     ).order_by(SchedulerRun.id.desc()).limit(1))
             if queue_only:
                 heartbeat["queue_only"] = True
-                if (queue_check and previous and previous.get("quota_fallback_ids")
-                        and (collection.get("primary_probe") is True
-                             or any(isinstance(e, dict) and e.get("scope") == "material_format"
-                                    for e in previous.get("processing_errors") or []))):
+                probe = collection.get("primary_probe") is True
+                if queue_check and previous and _exclude_previous_batch(previous, probe=probe):
                     # Пропущенные при сборке резерва темы могут снова стать доступны.
                     # В пробу не включаем ни один материал из прежнего полного разбора.
                     prior = previous.get("batch_preselection")

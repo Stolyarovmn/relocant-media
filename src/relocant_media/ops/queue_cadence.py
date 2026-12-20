@@ -5,6 +5,7 @@ from typing import Any
 from relocant_media.ai.diagnostics import gemini_preselection_phase
 from relocant_media.ai.openai_responses import MAX_CALLS, MIN_CALLS_TO_START
 from relocant_media.ops.material_errors import (
+    isolated_material_error,
     local_validation_failure,
     recovered_response,
     resolved_by_reserve,
@@ -1944,6 +1945,59 @@ def _short_quota_after_limit(report: dict[str, Any], calls: list[Any],
     return _format_then_quota_settled(report, calls, hosted, _reserve_tasks(hosted, calls))
 
 
+def _small_comparison_recovered(report: dict[str, Any], calls: list[Any]) -> bool:
+    """Проба без GPT для оставшихся 5–9 тем после сбоя сравнения, как в №24979."""
+    available = available_events(report) or 0
+    if (not SMALL_PASS <= available < LARGE_QUEUE
+            or not 0 < len(calls) < 200 or not all(isinstance(c, dict) for c in calls)
+            or any(c.get("quota") for c in calls)
+            or any(report.get(k) for k in (
+                "quota_deferred_count", "quota_fallback_ids", "gpt_deferred_count",
+                "scheduled_audit_retry_ids", "deferred_audit_ids", "lifecycle_fallback_ids",
+                "flight_review_ids", "extension_stop", "error_media_tail_ids",
+                "outage_media_ids", "recheck_spare_ids", "quota_spare_ids"))
+            or len(verified_deferred_media(report, paused=True)) != available
+            or not _comparison_outage(report["batch_preselection"])):
+        return False
+    hosted = report.get("hosted_gpt_fallback")
+    done = report.get("processed_raw_item_ids")
+    batch = report["batch_preselection"]
+    if (len(batch["selected_ids"]) < SMALL_PASS
+            or not isinstance(hosted, dict) or not isinstance(done, list)
+            or not all(type(i) is int and i > 0 for i in done)):
+        return False
+    primary = calls
+    if report.get("processing_errors") == []:
+        if (done != batch["full_review_ids"] or report.get("fallback_required")
+                or hosted.get("status") not in ("no_pending_candidates", "not_configured")
+                or hosted.get("materials") or hosted.get("model_calls")):
+            return False
+    else:
+        # Одна отдельная ошибка допустима только после её изоляции и
+        # подтверждённого завершения всего резерва. Решение по тексту не меняем.
+        failed = isolated_material_error(report)
+        rows = hosted.get("materials")
+        if (failed not in batch["selected_ids"] or not isinstance(rows, list)
+                or len(rows) != 1 or not isinstance(rows[0], dict)
+                or rows[0].get("settled_for_queue") is not True
+                or rows[0].get("lifecycle_state") != "blocked"
+                or rows[0].get("status") not in ("human_review", "skipped", "blocked")
+                or rows[0].get("failure_step") or rows[0].get("retry_released")
+                or done != [i for i in batch["full_review_ids"] if i != failed]):
+            return False
+        tasks = _reserve_tasks(hosted, calls)
+        if list(tasks) != [failed] or not _complete_reserve(hosted, tasks):
+            return False
+        primary = calls[:-hosted["model_calls"]]
+        error = report["processing_errors"][0]
+        if (error.get("scope") != "gemini_5xx" or error.get("excluded_from_queue") is not True
+                or not recovered_response(error, primary[1:])):
+            return False
+    return (_outage_trace(report, primary)
+            and sum(c["task"] == "rank" and c["status"] == "completed" for c in primary)
+            >= SMALL_PASS)
+
+
 def recheck_gate(report: dict[str, Any], calls: list[Any],
                  quota: dict[str, Any] | None) -> str:
     """Разрешает одну попытку сравнения других тем. Успех GPT не доказывает
@@ -1955,6 +2009,8 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
     if _short_quota_after_limit(report, calls, quota):
         return "quota_tail_settled"
     if (available_events(report) or 0) < LARGE_QUEUE:
+        if quota is None and _small_comparison_recovered(report, calls):
+            return "comparison_tail_settled"
         return "small_queue"
     if not 0 < len(calls) < 200:
         return "call_count"

@@ -2361,6 +2361,71 @@ def test_clean_recheck_combines_disjoint_fresh_and_pending_audits(tmp_path):
         assert not schedule(**delta)[0]
 
 
+@pytest.mark.parametrize("reserve", [False, True])
+@pytest.mark.parametrize("size", [5, 6, 9])
+def test_small_media_probe_after_comparison_outage(tmp_path, reserve, size):
+    # №24979. Два аудита, шесть первых попыток и ещё шесть вне разбора.
+    report, (error, good, gpt) = _recovered_http_report()
+    batch = {"status": "fallback", "error_stage": "provider", "error_type": "GeminiWorkerError",
+             "error_phase": "http_error_5xx", "full_review_ids": list(range(5, 13)),
+             "selected_ids": list(range(7, 13)), "submitted_count": 6 + size,
+             "deferred_ids": list(range(13, 13 + size))}
+    report.update(batch_preselection=batch, processed_raw_item_ids=batch["full_review_ids"],
+                  remaining_eligible_count=size, remaining_due_count=8, remaining_audit_count=8,
+                  first_attempts={"started": 6})
+    calls = [dict(error, task="batch_preselect", occurred_at="2026-12-13T09:20:55+00:00"),
+             *([dict(good, task="audit_rejection")] * 2)]
+    if reserve:
+        report["processed_raw_item_ids"] = [5, 6, 8, 9, 10, 11, 12]
+        report["processing_errors"][0]["excluded_from_queue"] = True
+        stages = ["rank", "rank", "claims", "verify", "draft", "repair_draft",
+                  "independent_facts", "independent_utility", "repair_draft",
+                  "independent_facts", "independent_utility"]
+        hosted = report["hosted_gpt_fallback"]
+        hosted.update(packet_sizes=[1], model_calls=len(stages))
+        hosted["materials"][0].update(reason="draft_requires_russian_translation",
+                                      lifecycle_reason="draft_coverage_incomplete",
+                                      settled_for_queue=True, call_offset=0, call_count=len(stages))
+        calls.extend([error, *([good] * 6), *(dict(gpt, task=t) for t in stages)])
+    else:
+        report.update(processing_errors=[], hosted_gpt_fallback={"status": "no_pending_candidates"})
+        calls.extend([good] * 6)
+    full = datetime.now(UTC).isoformat()
+    state = {"last_editorial_at": full, "finished_at": full}
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert runtime._schedule_queue(state, tmp_path, queue_only=False, calls=calls, quota=None) == (
+        True, "primary_probe_after_decisions")
+    assert state["queue_series"]["kind"] == "primary_probe"
+    assert runtime.queue_cadence.previous_reserve_calls(state) is None
+    assert not runtime._schedule_queue(state, tmp_path, queue_only=True, calls=calls, quota=None)[0]
+
+    def rejected(trace=calls, **change):
+        gate = runtime.queue_cadence.recheck_gate({**report, **change}, trace, None)
+        assert gate == "small_queue"
+
+    assert runtime.queue_cadence.recheck_gate(report, calls, {"retry_seconds": 60}) == "small_queue"
+    for delta in ({"remaining_eligible_count": 4}, {"remaining_eligible_count": size - 1},
+                  {"extension_stop": "time"}, {"quota_fallback_ids": [13]},
+                  {"deferred_audit_ids": [5]}, {"gpt_deferred_count": 1},
+                  {"processed_raw_item_ids": report["processed_raw_item_ids"][:-1]},
+                  {"batch_preselection": dict(batch, submitted_count=42)},
+                  {"batch_preselection": dict(batch, deferred_ids=[7, *range(14, 13 + size)])}):
+        rejected(**delta)
+    rejected(calls[1:])
+    rejected(calls[:3] + calls[5:])
+    rejected([dict(calls[0], quota={"retry_seconds": 10}), *calls[1:]])
+    if reserve:
+        rejected(calls[:-1])
+        rejected(hosted_gpt_fallback=dict(hosted, stop_reason="call_budget"))
+        for key in ("settled_for_queue", "call_count", "call_offset", "lifecycle_state"):
+            changed = copy.deepcopy(hosted)
+            del changed["materials"][0][key]
+            rejected(hosted_gpt_fallback=changed)
+        original = report["processing_errors"][0]
+        rejected(processing_errors=[dict(original, excluded_from_queue=False)])
+        rejected([*calls[:4], *[dict(good, model="other")] * 6, *calls[10:]])
+
+
 def test_scheduled_audit_does_not_prevent_recheck_of_other_news(tmp_path):
     # №23051. Отказ по третьей статье остался на повторе, две другие ошибки закрыл GPT.
     from relocant_media.ops.primary_cycle import _scheduled_audit_retry
