@@ -15,6 +15,7 @@ from relocant_media.ai.citation_guidance import (
 from relocant_media.ai.independent_reviews import _FactsResponse
 from relocant_media.ai.models import ClaimSet, EvidenceCitation, RankingResult
 from relocant_media.ai.pipeline import EditorialPipeline
+from relocant_media.ai.provider import StructuredOutputError
 from relocant_media.domain.city_profile import load_city_profile
 
 ARTICLE = _document().model_copy(update={
@@ -58,6 +59,74 @@ def test_schema_only_restricts_identity_and_is_not_shared(model, key):
     assert props["source_id"]["enum"] == [ARTICLE.source_id]
     assert props["quote"] == original
     assert "enum" not in model.model_json_schema()["$defs"][key]["properties"]["url"]
+
+
+class MalformedClaimsProvider(CapturingProvider):
+    def __init__(self, *answers):
+        super().__init__({"rank": _ranking(), "verify": _verification(), "draft": _draft()})
+        self.answers = iter(answers)
+
+    def generate_json(self, **kwargs):
+        if kwargs["task"] != "claims":
+            return super().generate_json(**kwargs)
+        self.requests.append(kwargs)
+        self.calls.append("claims")
+        answer = next(self.answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+@pytest.mark.parametrize("invalid", [
+    "malformed PRIVATE-TEXT", '{"claims":[]}', '{"claims":[{"claim_id":"c1"}]}',
+])
+def test_first_invalid_public_claims_get_one_correction_before_verification(invalid):
+    provider = MalformedClaimsProvider(invalid, claims(ARTICLE.body).model_dump_json())
+    result = EditorialPipeline(provider).run(city="belgrade", documents=(ARTICLE,))
+    assert result.draft and result.verification
+    assert provider.calls == ["rank", "claims", "claims", "verify", "draft"]
+    first, second = provider.requests[1:3]
+    assert first["response_schema"] == second["response_schema"]
+    correction = json.loads(second["prompt"])
+    assert "claim_id" in correction.pop("correction")
+    assert correction == json.loads(first["prompt"])
+    assert "PRIVATE-TEXT" not in second["prompt"]
+
+
+@pytest.mark.parametrize("first_bad", [True, False])
+def test_public_claims_format_and_quote_share_one_retry(first_bad):
+    invalid = '{"claims":[]}'
+    wrong = claims("unsupported quote").model_dump_json()
+    provider = MalformedClaimsProvider(*([invalid, wrong] if first_bad else [wrong, invalid]))
+    if first_bad:
+        result = EditorialPipeline(provider).run(city="belgrade", documents=(ARTICLE,))
+        assert result.reason == "ungrounded_citation" and not result.draft
+    else:
+        with pytest.raises(StructuredOutputError):
+            EditorialPipeline(provider).run(city="belgrade", documents=(ARTICLE,))
+    assert provider.calls == ["rank", "claims", "claims"]
+
+
+@pytest.mark.parametrize("error", [
+    StructuredOutputError("Недоступно", stage="claims"), TimeoutError(),
+])
+def test_claims_transport_or_provider_error_is_not_a_format_retry(error):
+    provider = MalformedClaimsProvider(error)
+    with pytest.raises(type(error)):
+        EditorialPipeline(provider).run(city="belgrade", documents=(ARTICLE,))
+    assert provider.calls == ["rank", "claims"]
+
+
+def test_format_retry_is_limited_to_one_public_news_document():
+    for documents in [(_document(),), (ARTICLE, _document())]:
+        provider = MalformedClaimsProvider("{}")
+        with pytest.raises(StructuredOutputError):
+            EditorialPipeline(provider).run(city="belgrade", documents=documents)
+        assert provider.calls == ["rank", "claims"]
+    provider = MalformedClaimsProvider("{}", "{}")
+    with pytest.raises(StructuredOutputError):
+        EditorialPipeline(provider).run(city="belgrade", documents=(ARTICLE,))
+    assert provider.calls == ["rank", "claims", "claims"]
 
 
 def test_review_receives_original_spacing_before_drafting():
