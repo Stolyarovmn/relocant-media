@@ -38,9 +38,12 @@ PublicationScope = Literal[
 ]
 
 
+CoverageVersion = Literal["draft-coverage-v1"]
+
+
 class DraftFactsCheck(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    policy_version: Literal["draft-coverage-v1"]
+    policy_version: CoverageVersion
     segments: tuple[DraftCoverageSegment, ...] = Field(min_length=2)
     publication_scope: PublicationScope
     scope_claim_ids: tuple[str, ...]

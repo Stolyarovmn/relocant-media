@@ -3,9 +3,11 @@ from datetime import datetime, timedelta
 
 import pytest
 from facts_check_helpers import facts_check_for
+from pydantic import ValidationError
 from test_bgsaobracaj_notices import PUBLISHED, SCHEDULE, ZONE
 from test_editorial_package import NOW, event_payload, parse
 
+from relocant_media.ai.draft_coverage import DraftFactsCheck
 from relocant_media.ai.independent_reviews import reviewed_package
 from relocant_media.ai.models import EvidenceDocument
 from relocant_media.ai.package import context_sha256
@@ -72,6 +74,41 @@ def referenced_facts(original, facts):
     return {**facts, "facts_check": check}
 
 
+@pytest.mark.parametrize("source", [package, media_package])
+@pytest.mark.parametrize("verdict", ["approve", "hold"])
+def test_facts_version_bound_to_request_but_still_required_in_storage(source, verdict):
+    original = source()
+    provider = Provider()
+    expected = facts_check_for(original.model_dump(mode="json"))
+    check = expected.copy()
+    del check["policy_version"]
+    provider.responses[0].update(facts_check=check, verdict=verdict)
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert len(provider.calls) == 2
+    request = provider.calls[0]
+    contract = request["response_schema"]["$defs"]["_RequestedFactsCheck"]
+    assert "policy_version" not in contract["properties"]
+    assert "policy_version" not in contract["required"]
+    assert "Не включай policy_version" in request["system_instruction"]
+    assert "policy_version" in DraftFactsCheck.model_json_schema()["required"]
+    with pytest.raises(ValidationError):
+        DraftFactsCheck.model_validate_json(json.dumps(check))
+    assert result.reviews[0].verdict == verdict
+    assert result.reviews[0].facts_check.model_dump(mode="json") == expected
+    assert context_sha256(result) == context_sha256(original)
+
+
+@pytest.mark.parametrize("version", ["other", "", None, 1])
+def test_explicit_invalid_review_version_is_never_replaced(version):
+    original = package()
+    provider = Provider()
+    bad = dict(facts_check_for(event_payload()), policy_version=version)
+    provider.responses = [{**provider.responses[0], "facts_check": bad}] * 2
+    with pytest.raises(StructuredOutputError) as raised:
+        reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert raised.value.stage == "independent_facts" and len(provider.calls) == 2
+
+
 def test_media_retry_restores_only_references_chosen_by_independent_reviewer():
     original = media_package()
     provider = Provider()
@@ -83,8 +120,8 @@ def test_media_retry_restores_only_references_chosen_by_independent_reviewer():
     first, retry, last = provider.calls
     assert [c["task"] for c in (first, retry, last)] == [
         "independent_facts", "independent_facts", "independent_utility"]
-    normal = first["response_schema"]["$defs"]["DraftFactsCheck"]["properties"]
-    assert normal["policy_version"]["enum"] == ["draft-coverage-v1"]
+    normal = first["response_schema"]["$defs"]["_RequestedFactsCheck"]["properties"]
+    assert "policy_version" not in normal
     assert "linked_update_check" not in normal
     assert "скопируй целиком" in first["system_instruction"]
     assert "скопируй целиком" not in retry["system_instruction"]

@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from relocant_media.ai.audience_policy import (
     AUDIENCE_MISMATCH_FLAG,
@@ -25,6 +26,7 @@ from relocant_media.ai.draft_coverage import (
     FACTS_COVERAGE_INSTRUCTION,
     REFERENCE_COVERAGE_INSTRUCTION,
     CoverageCitation,
+    CoverageVersion,
     DraftCoverageSegment,
     DraftFactsCheck,
     PublicationScope,
@@ -73,8 +75,14 @@ class _Rubric(BaseModel):
     clarity: int = Field(ge=0, le=4)
 
 
+class _RequestedFactsCheck(DraftFactsCheck):
+    """Версия задана запросом. Явное противоречие по-прежнему блокирует ответ."""
+
+    policy_version: SkipJsonSchema[CoverageVersion] = "draft-coverage-v1"
+
+
 class _FactsResponse(_Response):
-    facts_check: DraftFactsCheck
+    facts_check: _RequestedFactsCheck
 
 
 class _UtilityResponse(_Response):
@@ -114,8 +122,8 @@ class _ReferenceResponse(_Response):
         check = self.facts_check
         return _FactsResponse(
             verdict=self.verdict, score=self.score, flags=self.flags, reason=self.reason,
-            facts_check=DraftFactsCheck(
-                policy_version="draft-coverage-v1", publication_scope=check.publication_scope,
+            facts_check=_RequestedFactsCheck(
+                publication_scope=check.publication_scope,
                 scope_claim_ids=check.scope_claim_ids, reason=check.reason,
                 segments=tuple(DraftCoverageSegment(
                     field=s.field, text=s.text, claim_ids=s.claim_ids, assessment=s.assessment,
@@ -214,20 +222,19 @@ def _ask_review(
 ) -> tuple[_FactsResponse | _UtilityResponse, bool]:
     """Второй результат показывает, израсходован ли единственный повтор формата."""
     schema = response_model.model_json_schema()
+    if role == "facts" and not payload["package"].get("linked_update"):
+        del schema["$defs"]["_RequestedFactsCheck"]["properties"]["linked_update_check"]
+        del schema["$defs"]["LinkedUpdateFactsCheck"]
     if role == "facts" and article is not None:
         bind_citation_source(schema, article)
-        check = schema["$defs"]["DraftFactsCheck"]["properties"]
-        version = check["policy_version"]
-        version["enum"] = [version.pop("const")]
-        if not payload["package"].get("linked_update"):
-            del check["linked_update_check"]
-            del schema["$defs"]["LinkedUpdateFactsCheck"]
         if quotes:
             schema["$defs"]["CoverageCitation"]["properties"]["quote"]["enum"] = list(quotes)
 
     full_instructions = instructions
     if role == "facts":
         full_instructions += " " + FACTS_COVERAGE_INSTRUCTION + (
+            " Версию проверки задаёт редакция. Не включай policy_version в facts_check "
+            "и не переноси туда версию отбора новостей."
             " Для каждого указанного claim_id скопируй целиком хотя бы одну подходящую "
             "запись из citations именно этого claim. Сохрани source_id, url и полный "
             "quote со всеми пробелами и переносами. "
@@ -653,6 +660,7 @@ def reviewed_package(
             context_sha256=context_hash, reviewed_at=now or datetime.now(UTC),
             verdict=response.verdict, score=score, flags=tuple(response.flags),
             live_source_checked=True,
-            facts_check=response.facts_check if isinstance(response, _FactsResponse) else None,
+            facts_check=(DraftFactsCheck.model_validate(response.facts_check.model_dump())
+                         if isinstance(response, _FactsResponse) else None),
         ))
     return package.model_copy(update={"reviews": tuple(reviews)})
