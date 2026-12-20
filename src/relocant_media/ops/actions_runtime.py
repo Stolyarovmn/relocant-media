@@ -1164,10 +1164,17 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
                 and not resolved_by_reserve(hosted, primary["raw_item_id"], calls)
                 and not (recheck and queue_cadence.confirmed_owner_handoff(
                     report, calls, primary["raw_item_id"]))):
-            if series or not queue_cadence.confirmed_owner_drafts(
-                    report, calls, primary["raw_item_id"]):
+            if series:
                 return False, "fallback_unconfirmed"
-            owner_drafts = True
+            if (primary.get("excluded_from_queue") is True
+                    and queue_cadence.small_queue_recovered(
+                        report, calls, primary_error_id=primary["raw_item_id"],
+                        selection_repair=True)):
+                audit_recovered = True
+            elif queue_cadence.confirmed_owner_drafts(report, calls, primary["raw_item_id"]):
+                owner_drafts = True
+            else:
+                return False, "fallback_unconfirmed"
     elif calls is not None and _failed_calls(calls):
         if series or not queue_cadence.small_queue_recovered(report, calls):
             return False, "model_or_observation_failure"

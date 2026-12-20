@@ -1563,6 +1563,55 @@ def _closed_ranking_report():
     return report, calls
 
 
+@pytest.mark.parametrize("reason", ["selection_brief_missing", "selection_rubric_mismatch"])
+def test_separate_selection_repair_leaves_one_mixed_pass_for_other_items(tmp_path, reason):
+    report, (failed, success, reserve) = _recovered_http_report()
+    report["processing_errors"][0]["excluded_from_queue"] = True
+    full = [1, 2, 3, 4, 5, 6, 8, 9, 7, 10]
+    report.update(remaining_eligible_count=2, remaining_audit_count=18, remaining_due_count=18,
+                  processed_raw_item_ids=full[:8] + [10], first_attempts={"started": 8},
+                  batch_preselection={"status": "ranked", "full_review_ids": full})
+    hosted = report["hosted_gpt_fallback"]
+    hosted.update(packet_sizes=[1], model_calls=2)
+    row = hosted["materials"][0]
+    row.update(call_offset=0, call_count=2, settled_for_queue=True, lifecycle_state="waiting",
+               reason=reason, lifecycle_reason=reason)
+    calls = [failed, success, reserve, dict(reserve, occurred_at="2026-12-13T09:21:15+00:00")]
+
+    def schedule(data=report, log=calls, quota=None, extra=False):
+        (tmp_path / "server-report.json").write_text(json.dumps(data))
+        ready = {}
+        decision = runtime._schedule_queue(
+            ready, tmp_path, queue_only=extra, calls=log, quota=quota)
+        assert "queue_series" not in ready
+        return decision
+
+    assert schedule() == (True, "recovered_audit_backlog")
+    assert not schedule(quota={"reports": [{}]})[0]
+    assert not schedule(dict(report, queue_only=True), extra=True)[0]
+    for changes in (
+        {"remaining_audit_count": 4}, {"remaining_due_count": 17},
+        {"first_attempts": {"started": 0}}, {"processed_raw_item_ids": full},
+        {"deferred_audit_ids": [7]}, {"lifecycle_fallback_ids": [7]},
+        {"processing_errors": [dict(report["processing_errors"][0], excluded_from_queue=False)]},
+        {"batch_preselection": {"status": "not_needed", "full_review_ids": full}},
+        {"batch_preselection": {"status": "ranked", "full_review_ids": full[:-1]}},
+    ):
+        assert not schedule({**report, **changes})[0], changes
+    for changes in ({"settled_for_queue": False}, {"raw_item_id": 11}, {"call_count": 1},
+                    {"lifecycle_reason": "waiting_for_owner_approval"}, {"reason": "unknown"},
+                    {"lifecycle_state": "blocked"}):
+        assert not schedule(dict(report, hosted_gpt_fallback={
+            **hosted, "materials": [{**row, **changes}]}))[0]
+    for changes in ({"stop_reason": "call_budget"}, {"packet_sizes": [2]}, {"model_calls": 1}):
+        assert not schedule(dict(report, hosted_gpt_fallback={**hosted, **changes}))[0]
+    for log in (
+        [failed, reserve, reserve], [failed, success, reserve, dict(reserve, task="claims")],
+        [dict(failed, task="claims"), dict(success, task="claims"), reserve, reserve],
+    ):
+        assert not schedule(log=log)[0]
+
+
 def test_recovered_primary_rank_keeps_audits_moving_with_no_fresh_backlog(tmp_path):
     report, calls = _closed_ranking_report()
     selected = [8, 9, 7, 10, 11, 12, 13, 14]

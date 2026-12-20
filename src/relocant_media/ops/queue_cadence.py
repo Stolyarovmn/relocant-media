@@ -1475,7 +1475,8 @@ def _confirmed_audits(report: dict[str, Any], materials: list[Any], failures: in
 
 
 def small_queue_recovered(report: dict[str, Any], calls: list[Any], *,
-                          primary_error_id: int | None = None) -> bool:
+                          primary_error_id: int | None = None,
+                          selection_repair: bool = False) -> bool:
     """Сверить весь пакет после единственного сбоя проверки или первичной обработки."""
     available = available_events(report)
     if (available is None or not 0 <= available < SMALL_PASS or not isinstance(calls, list)
@@ -1493,10 +1494,19 @@ def small_queue_recovered(report: dict[str, Any], calls: list[Any], *,
     if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
         return False
     tasks = _reserve_tasks(hosted, calls)
-    if (not _complete_reserve(hosted, tasks)
-            or rows[0].get("settled_for_queue") is not True
-            or rows[0].get("lifecycle_state") != "blocked"
-            or not _assigned_decision(rows[0], tasks, allow_rank_retry=True)):
+    if not _complete_reserve(hosted, tasks) or rows[0].get("settled_for_queue") is not True:
+        return False
+    if selection_repair:
+        # №25057. После восстановления Gemini обе оценки GPT сохранены.
+        # Исправление обоснования остаётся отдельной задачей исходной темы.
+        if (primary_error_id is None or ranking_result(report) != "ranked"
+                or not made_progress(report, calls) or report.get("lifecycle_fallback_ids")
+                or not _selection_held(rows[0], tasks)
+                or not any(c.get("provider") == "gemini" and c.get("task") == "rank"
+                           and c.get("error_phase") == "http_error_5xx" for c in calls)):
+            return False
+    elif (rows[0].get("lifecycle_state") != "blocked"
+          or not _assigned_decision(rows[0], tasks, allow_rank_retry=True)):
         return False
     done = report.get("processed_raw_item_ids")
     batch = report.get("batch_preselection")
@@ -1508,7 +1518,8 @@ def small_queue_recovered(report: dict[str, Any], calls: list[Any], *,
             or not all(type(i) is int and i > 0 for i in selected)):
         return False
     if primary_error_id is not None:
-        # Вызывается только после recovered_response и resolved_by_reserve.
+        # Вызывается после recovered_response и подтверждённого решения или
+        # проверенного выше назначения исправления.
         # В отличие от перепроверки, первичная ошибка вынесена из processed.
         return (list(tasks) == [primary_error_id] and primary_error_id not in done
                 and not report.get("deferred_audit_ids")
