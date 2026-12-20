@@ -63,6 +63,88 @@ def wrong_quote(original, facts):
     return {**facts, "facts_check": check}
 
 
+def referenced_facts(original, facts):
+    check = facts_check_for(original.model_dump(mode="json"))
+    del check["policy_version"]
+    for segment in check["segments"]:
+        assert len(segment.pop("citations")) == 1
+        segment["quote_ids"] = ["Q1"]
+    return {**facts, "facts_check": check}
+
+
+def test_media_retry_restores_only_references_chosen_by_independent_reviewer():
+    original = media_package()
+    provider = Provider()
+    facts, utility = provider.responses
+    invalid = referenced_facts(original, facts)
+    invalid["facts_check"]["publication_scope"] = "PRIVATE"
+    provider.responses = [invalid, referenced_facts(original, facts), utility]
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    first, retry, last = provider.calls
+    assert [c["task"] for c in (first, retry, last)] == [
+        "independent_facts", "independent_facts", "independent_utility"]
+    normal = first["response_schema"]["$defs"]["DraftFactsCheck"]["properties"]
+    assert normal["policy_version"]["enum"] == ["draft-coverage-v1"]
+    assert "linked_update_check" not in normal
+    assert "скопируй целиком" in first["system_instruction"]
+    assert "скопируй целиком" not in retry["system_instruction"]
+    assert "quote_ids" in retry["system_instruction"]
+    schema = retry["response_schema"]["$defs"]["_ReferenceSegment"]["properties"]
+    assert "citations" not in schema and schema["quote_ids"]["items"]["enum"] == ["Q1"]
+    payload = json.loads(retry["prompt"])
+    assert payload.pop("quote_catalog") == {"Q1": original.evidence.body}
+    correction = payload.pop("response_format_correction")
+    assert {"path": "facts_check.publication_scope", "code": "literal_error"} in (
+        correction["problems"])
+    assert payload == json.loads(first["prompt"])
+    assert "PRIVATE" not in retry["prompt"] and "quote_catalog" not in last["prompt"]
+    assert result.reviews[0].facts_check.model_dump(mode="json") == facts_check_for(
+        original.model_dump(mode="json"))
+    assert context_sha256(result) == context_sha256(original)
+
+
+@pytest.mark.parametrize("bad", [["Q0"], ["Q2"], [True], ["Q1", "Q1"], "Q1", None])
+def test_media_retry_never_guesses_a_quote(bad):
+    original = media_package()
+    provider = Provider()
+    retry = referenced_facts(original, provider.responses[0])
+    retry["facts_check"]["segments"][0]["quote_ids"] = bad
+    provider.responses = ["{}", retry]
+    with pytest.raises(StructuredOutputError) as raised:
+        reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert raised.value.stage == "independent_facts" and len(provider.calls) == 2
+
+
+@pytest.mark.parametrize("change", ["extra", "omitted", "verdict", "held", "unsupported", "full"])
+def test_short_review_cannot_skip_checks_or_reverse_an_editorial_decision(change):
+    original = media_package()
+    provider = Provider()
+    retry = referenced_facts(original, provider.responses[0])
+    part = retry["facts_check"]["segments"][0]
+    if change == "extra":
+        part["citations"] = []
+    elif change == "omitted":
+        del part["claim_ids"]
+    elif change == "verdict":
+        retry["verdict"] = "одобрено"
+    elif change == "full":
+        retry = wrong_quote(original, provider.responses[0])
+    elif change == "held":
+        retry.update(verdict="hold", flags=["risk"], score=18)
+    else:
+        part.update(assessment="unsupported", quote_ids=[])
+    provider.responses[:1] = ["{}", retry]
+    if change in ("extra", "omitted", "verdict", "full"):
+        with pytest.raises(StructuredOutputError):
+            reviewed_package(original, provider, lambda: documents(original), now=NOW)
+        assert len(provider.calls) == 2
+    else:
+        result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+        assert result.reviews[0].verdict == "hold"
+        expected = "risk" if change == "held" else "draft_coverage_unsupported"
+        assert result.reviews[0].flags == (expected,)
+
+
 @pytest.mark.parametrize("with_audit", [True, False])
 def test_media_fact_recheck_can_use_unspent_format_retry(with_audit):
     original = media_package()
@@ -94,11 +176,20 @@ def test_media_fact_recheck_shares_format_budget_and_never_grants_approval(first
     original = media_package()
     provider = Provider()
     wrong = wrong_quote(original, provider.responses[0])
-    provider.responses = ["{}", wrong, "{}"] if first_error else [wrong, "{}", "{}"]
+    if first_error:
+        retry = referenced_facts(original, provider.responses[0])
+        retry["facts_check"]["segments"][0]["claim_ids"] = ["unknown"]
+        provider.responses = ["{}", retry, "{}"]
+    else:
+        provider.responses = [wrong, "{}", "{}"]
     with pytest.raises(StructuredOutputError) as error:
         reviewed_package(original, provider, lambda: documents(original), now=NOW)
     assert error.value.stage == "independent_facts"
     assert [c["task"] for c in provider.calls] == ["independent_facts"] * 3
+    if first_error:
+        assert "quote_catalog" in provider.calls[1]["prompt"]
+        assert "coverage_correction" in provider.calls[2]["prompt"]
+        assert "quote_catalog" not in provider.calls[2]["prompt"]
 
 
 @pytest.mark.parametrize("problem", ["wrong_source", "not_verbatim", "large", "not_verified"])

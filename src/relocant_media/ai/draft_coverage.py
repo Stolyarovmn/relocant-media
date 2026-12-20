@@ -33,13 +33,16 @@ class DraftCoverageSegment(BaseModel):
     assessment: Literal["supported", "unsupported", "uncertain"]
 
 
+PublicationScope = Literal[
+    "ordinary_local", "confirmed_transport_notice", "sensitive_substance", "uncertain",
+]
+
+
 class DraftFactsCheck(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     policy_version: Literal["draft-coverage-v1"]
     segments: tuple[DraftCoverageSegment, ...] = Field(min_length=2)
-    publication_scope: Literal[
-        "ordinary_local", "confirmed_transport_notice", "sensitive_substance", "uncertain",
-    ]
+    publication_scope: PublicationScope
     scope_claim_ids: tuple[str, ...]
     reason: str = Field(min_length=1)
     linked_update_check: LinkedUpdateFactsCheck | None = None
@@ -113,22 +116,22 @@ def draft_coverage_reason(
     return None
 
 
-FACTS_COVERAGE_INSTRUCTION = (
+_COVERAGE_START = (
     "Обязателен facts_check версии draft-coverage-v1. Независимо разложи весь точный "
     "draft.title и draft.body на последовательные минимальные фрагменты; каждое "
     "атомарное утверждение и отдельный причинный вывод проверяй отдельно. text копируй "
     "посимвольно: конкатенация segments каждого field должна полностью воспроизводить "
     "это поле, включая пробелы и переносы. Для каждого содержательного фрагмента укажи "
-    "только реально использованные draft.claim_ids с supported verification и точные "
-    "citations этих claims (source_id, URL, непрерывная дословная quote целиком "
-    "из evidence.title или evidence.body). "
+    "только реально использованные draft.claim_ids с supported verification и "
+)
+_COVERAGE_RULES = (
     "Проверь смысловое следование фрагмента именно из этих claims и цитат, а не просто "
     "их тематическое сходство. Несуществующая связь или новое существенное последствие "
     "означает unsupported/uncertain даже при правдоподобии. Нельзя охватить одним "
     "фрагментом несколько выводов и скрыть неподтверждённый среди подтверждённых. "
     "Отсутствующий claim нельзя заменить любым подходящим отрывком evidence. "
     "selection.benefit, ranking.rationale, категория и предыдущие оценки — не источники. "
-    "При supported только чистые пробелы и переносы могут иметь пустые claim_ids/citations. Нельзя "
+    "При supported только пробелы и переносы могут остаться без claim_ids и доказательств. Нельзя "
     "пометить произвольный текст не-фактом. Атрибутированное мнение допустимо, если "
     "источник подтверждает автора и само высказывание, а draft сохраняет атрибуцию. "
     "Отдельно независимо оцени publication_scope по смыслу всего текста и источников, "
@@ -149,7 +152,13 @@ FACTS_COVERAGE_INSTRUCTION = (
 ) + EVENT_SCOPE_INSTRUCTION + PRACTICAL_IMPACT_INSTRUCTION + UTILITY_PRECISION_INSTRUCTION
 
 
-FACTS_COVERAGE_INSTRUCTION += (
+REFERENCE_COVERAGE_INSTRUCTION = (
+    _COVERAGE_START + "идентификаторы дословных цитат этих claims в quote_ids. "
+    + _COVERAGE_RULES
+)
+FACTS_COVERAGE_INSTRUCTION = (
+    _COVERAGE_START + "точные citations этих claims (source_id, URL, непрерывная дословная "
+    "quote целиком из evidence.title или evidence.body). " + _COVERAGE_RULES +
     " Если пакет содержит linked_update, независимо открой прежнюю публичную новость "
     "с указанным message_id в собственном канале и сопоставь событие и новые факты. "
     "Верни linked_update_check: parent_message_id, parent_publication_checked, same_event, "
