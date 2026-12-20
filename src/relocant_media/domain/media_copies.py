@@ -10,6 +10,11 @@ from relocant_media.domain.dedup import EventCandidate
 from relocant_media.domain.event_facts import conflicting_facts
 from relocant_media.domain.media_triage import _clean, _roots, _topics
 
+PUBLIC_MEDIA_HOSTS = {
+    "media_danas": "danas.rs", "media_n1_srbija": "n1info.rs",
+    "media_nova": "nova.rs", "media_rts": "rts.rs",
+}
+
 _CHANGE = re.compile(
     r"\b(?:ne\b|nije\b|nisu\b|bez\b|demant|opovrg|isprav|otkaz|otvor|zatvor|odloz|"
     r"povuc|ukida|obnov|produz|nastav|ponovo|izmen|promen|potvrd|zavrs|opet|prekid|"

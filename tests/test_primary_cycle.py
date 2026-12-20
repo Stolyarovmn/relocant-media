@@ -595,6 +595,105 @@ def test_extra_media_only_when_eligible_and_at_risk(status, stage, minutes, coun
     assert selected == (rows[:1] if allowed else [])
 
 
+@pytest.mark.parametrize(("change", "expected"), [
+    ({}, [12, 10]), ({"submitted_count": 8}, []), ({"status": "fallback"}, []),
+    ({"status": "not_needed"}, []), ({"selected_ids": [1, 2, 3, 4, 9]}, []),
+    ({"deferred_ids": [12, 10, 10, 9]}, []), ({"deferred_ids": [35, 12, 9, 10]}, []),
+    ({"deferred_ids": [12, True, 11, 10]}, []),
+])
+def test_full_review_only_extends_a_confirmed_comparison(change, expected):
+    source = {"ownership": "media", "type": "news_media", "auto_publish": True, "high_risk": False}
+    rows = [{"raw_item_id": i, "source": source} for i in range(4, 13)]
+    audit = {"status": "ranked", "selected_ids": [4, 5, 6, 7, 8],
+             "deferred_ids": [12, 10, 11, 9], "submitted_count": 9, **change}
+    dates = dict.fromkeys(range(4, 13), NOW + timedelta(hours=6))
+    result = _media_extension(rows, audit, dates, occupied=set(range(1, 9)), review_at=NOW,
+                              review_budget=timedelta(minutes=5), early_count=0, fill_ranked=True)
+    assert [row["raw_item_id"] for row in result] == expected
+
+
+def test_full_extension_keeps_urgent_slots_and_excludes_unavailable_media():
+    source = {"ownership": "media", "type": "news_media", "auto_publish": True, "high_risk": False}
+    rows = [{"raw_item_id": i, "source": source} for i in range(1, 17)]
+    rows[8]["source"] = {**source, "high_risk": True}
+    rows[9]["source"] = {**source, "auto_publish": False}
+    rows[10]["source"] = {**source, "ownership": "official"}
+    rows[11]["local_road_closure"] = True
+    rows[15]["urgent_media"] = True
+    dates = dict.fromkeys(range(1, 17), NOW + timedelta(hours=3))
+    del dates[13]
+    dates[14] = NOW + timedelta(minutes=90)
+    dates[15] = NOW + timedelta(hours=5)
+    dates[16] = NOW + timedelta(minutes=25)
+    audit = {"status": "ranked", "selected_ids": list(range(1, 9)),
+             "deferred_ids": list(range(9, 17)), "submitted_count": 16}
+    result = _media_extension(rows, audit, dates, occupied=set(range(1, 9)), review_at=NOW,
+                              review_budget=timedelta(minutes=5), early_count=0, fill_ranked=True)
+    assert [row["raw_item_id"] for row in result] == [16, 15]
+
+
+@pytest.mark.parametrize(("extra", "quota", "attempted"), [
+    (False, False, 8), (False, True, 6), (True, False, 6),
+])
+def test_ranked_media_fill_after_two_retries_without_waiting_for_deadlines(
+        queue, tmp_path, extra, quota, attempted):
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        for i, key in enumerate(ids[2:]):
+            row = session.get(RawItem, key)
+            row.source_id = media.id
+            row.url = f"https://nova.rs/vesti/{i}/"
+            row.title = f"Vest o privredi broj {i}"
+            row.ingested_at = row.published_at = NOW - timedelta(minutes=5)
+            row.published_at_precision = "instant"
+            session.flush()
+            lifecycle_state(session, key, now=NOW)
+        session.commit()
+    fresh = ids[2:]
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", None, now=NOW)
+    seen = []
+
+    def choose(pool, n):
+        assert n == 6
+        keys = [row["raw_item_id"] for row in pool]
+        assert set(keys) == set(fresh)
+        return pool[:n], {"status": "ranked", "selected_ids": keys[:n],
+                          "deferred_ids": keys[n:], "submitted_count": len(keys)}
+
+    def handle(key):
+        seen.append(key)
+        if quota and len(seen) == 8:
+            return {"status": "quota_deferred"}
+        if key in fresh:
+            return runtime.process(key, lambda _: {"status": "skipped"})
+        return process(key)
+
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "ranked", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": extra}, close_window=not extra,
+        process=handle, limit=8, extend_media=True, newest_first=True,
+        lifecycle_due=lambda: ([i for i in ids[:2] if i not in seen], set()),
+        first_attempt_deadlines=lambda: runtime.reconcile().first_attempt_deadlines,
+        preselect=choose,
+        freshness_timezone="Europe/Belgrade")
+    assert seen[:2] == ids[:2]
+    assert len(seen) == len(set(seen)) == 2 + attempted
+    audit = result["batch_preselection"]
+    assert seen[2:8] == audit["selected_ids"]
+    if extra:
+        assert "media_extension_ids" not in audit
+    else:
+        assert len(audit["media_extension_ids"]) == 2
+        assert result["first_attempts"]["media_extra_started"] == (0 if quota else 2)
+        assert not set(audit["media_extension_ids"]) & set(audit["deferred_ids"])
+        if quota:
+            assert result["extension_stop"] == "quota"
+        else:
+            assert seen[8:] == audit["media_extension_ids"]
+
+
 @pytest.mark.parametrize("mixed,stop", [
     (False, None), (True, None), (False, "quota"), (False, "reserve_deadline"),
 ])

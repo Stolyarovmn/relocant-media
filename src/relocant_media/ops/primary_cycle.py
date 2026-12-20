@@ -133,7 +133,7 @@ def _reserve_early_media(
 def _media_extension(
     pool: list[dict[str, Any]], audit: dict[str, Any], deadlines: dict[int, datetime],
     *, occupied: set[int], review_at: datetime, review_budget: timedelta, early_count: int,
-    older_media: list[int] | None = None,
+    older_media: list[int] | None = None, fill_ranked: bool = False,
 ) -> list[dict[str, Any]]:
     """Только дополнительные места после штатного отбора и проверки свежести."""
     if audit.get("status") != "ranked" and not (
@@ -185,6 +185,28 @@ def _media_extension(
                 viable.append(spare[key])
                 if len(viable) == slots:
                     break
+    # №24842. Две перепроверки и шесть свежих тем заняли базовую восьмёрку.
+    # Если остались места, можно продолжить уже выполненное сравнение до десяти.
+    # Приоритеты срочных тем и больших очередей выше остаются без изменений.
+    selected = audit.get("selected_ids")
+    if (fill_ranked and audit["status"] == "ranked" and len(viable) < slots
+            and len(occupied) == MIXED_PASS and isinstance(selected, list) and selected
+            and all(type(i) is int and i > 0 for i in selected + deferred)
+            and type(audit.get("submitted_count")) is int
+            and 0 < len(selected + deferred) == len(set(selected + deferred))
+            == audit["submitted_count"] <= 30
+            and set(selected) <= occupied and not occupied.intersection(deferred)
+            and set(selected + deferred) <= {row["raw_item_id"] for row in pool}):
+        # При равных сроках сохраняем порядок сравнения. Берём только первые
+        # попытки открытых СМИ, которым до срока ещё больше 90 минут.
+        spare = {row["raw_item_id"]: row for row in pool if row["raw_item_id"] in available
+                 and _public_media(row) and row["source"].get("auto_publish") is True
+                 and row["source"].get("high_risk") is False
+                 and not row.get("local_road_closure") and row not in viable
+                 and deadlines.get(row["raw_item_id"], review_at)
+                 > max(earliest, review_at + MEDIA_LOOKAHEAD)}
+        order = sorted((i for i in deferred if i in spare), key=deadlines.__getitem__)
+        viable.extend(spare[i] for i in order[:slots - len(viable)])
     return viable[:slots]
 
 
@@ -926,6 +948,8 @@ def run_cycle(
                     review_at=now + timedelta(seconds=monotonic() - cycle_started),
                     review_budget=review_budget, early_count=manifest["early_media_count"],
                     older_media=older_media,
+                    fill_ranked=(city == "belgrade" and close_window and not queue_only
+                                 and not submissions_only and allowed is None),
                 )
                 if extra:
                     extra_ids = {row["raw_item_id"] for row in extra}
