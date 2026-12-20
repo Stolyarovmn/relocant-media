@@ -1,5 +1,6 @@
 import os
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -11,6 +12,7 @@ from relocant_media.collectors.base import RawItem as CollectedRawItem
 from relocant_media.ingestion.persistence import (
     ReviewedEvidenceChangedError,
     capture_collected_batch,
+    evidence_changed,
     record_collector_failure,
     sync_source,
     upsert_raw_items,
@@ -132,6 +134,55 @@ def local_batch(tmp_path):
     with Session(engine) as session:
         yield session
     engine.dispose()
+
+
+def _danas_body(count: int) -> str:
+    return (f"Foto: Primer / Danas {count} komentara Linija 17 do 20. decembra. "
+            f"Danas . {count} komentara Komentari Odustani od odgovora Ostali komentari ({count})")
+
+
+def test_comment_counter_preserves_danas_rejection_and_exact_snapshot(local_batch):
+    session = local_batch
+    source = load_source_file(Path("cities/belgrade/sources/media_danas.yaml"))
+    sync_source(session, "belgrade", source)
+    initial = CollectedRawItem("media_danas", "a", "https://www.danas.rs/a/", "Vest",
+                               _danas_body(0), None)
+    upsert_raw_items(session, [initial])
+    saved = session.scalar(select(RawItem))
+    original_hash = saved.content_sha256
+    run = EditorialRun(raw_item_id=saved.id, delivery_status="pending", evidence={},
+                       outcome={"status": "skipped", "reason": "ranking_rejected"})
+    session.add(run)
+    session.commit()
+    updated = replace(initial, body=_danas_body(12))
+    assert capture_collected_batch(session, [updated]) == (1, 0)
+    session.commit()
+    assert run.outcome == {"status": "skipped", "reason": "ranking_rejected"}
+    assert saved.body == initial.body and saved.content_sha256 == original_hash
+    assert session.scalar(select(func.count()).select_from(SourceRevision)) == 0
+    bare = RawItem(source_id=source.id, title=initial.title, url=initial.url,
+                   body=initial.body.removeprefix("Foto: Primer / Danas "),
+                   published_at_precision="unknown")
+    assert not evidence_changed(bare, replace(
+        updated, body=updated.body.removeprefix("Foto: Primer / Danas ")))
+    for change in (
+        replace(updated, title="Nova vest"), replace(updated, url="https://www.danas.rs/b/"),
+        replace(updated, published_at_precision="instant"),
+        replace(updated, body=updated.body.replace("do", "od", 1)),
+        replace(updated, body=updated.body.replace("(12)", "(11)")),
+        replace(updated, body=updated.body.replace("12 komentara", "11 komentara", 1)),
+        replace(updated, body=updated.body.replace("Primer", "Novo")),
+        replace(updated, body=updated.body + " Izmena"),
+    ):
+        assert evidence_changed(saved, change)
+    other = RawItem(source_id="media_nova", title=initial.title, body=initial.body,
+                    url=initial.url, published_at_precision="unknown")
+    assert evidence_changed(other, replace(updated, source_id="media_nova"))
+    changed = replace(updated, body=updated.body.replace("17", "18"))
+    assert capture_collected_batch(session, [changed]) == (0, 1)
+    session.commit()
+    assert run.outcome["reason"] == "source_changed_requires_review"
+    assert session.scalar(select(SourceRevision)).evidence["body"] == changed.body
 
 
 @pytest.mark.parametrize("closed", ["lifecycle", "owner"])

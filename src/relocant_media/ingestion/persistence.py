@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -63,9 +64,29 @@ def _derived_metadata(item: CollectedRawItem) -> tuple[str, str]:
     return canonical_url, content_sha256(item.title, item.body)
 
 
+_DANAS_HEAD = re.compile(r"\A(?:(?:[Ff]oto:? |Izvor: ).{1,160}? )?([0-9]{1,8}) komentara ")
+_DANAS_FOOT = re.compile(
+    r" ([0-9]{1,8}) komentara Komentari Odustani od odgovora Ostali komentari \(\1\)\Z")
+
+
+def _danas_counter_only(old: str, new: str) -> bool:
+    """Меняться могут только три одинаковых счётчика в известных элементах страницы."""
+    a, b = _DANAS_HEAD.match(old), _DANAS_HEAD.match(new)
+    if not a or not b or a[1] == b[1]:
+        return False
+    x, y = _DANAS_FOOT.search(old, a.end()), _DANAS_FOOT.search(new, b.end())
+    return bool(x and y and a[1] == x[1] and b[1] == y[1]
+                and old[:a.start(1)] == new[:b.start(1)]
+                and old[a.end(1):x.start()] == new[b.end(1):y.start()])
+
+
 def evidence_changed(previous: RawItem, current: CollectedRawItem) -> bool:
     if any(getattr(previous, key) != getattr(current, key)
-           for key in ("source_id", "url", "title", "body", "published_at")):
+           for key in ("source_id", "url", "title", "published_at")):
+        return True
+    if previous.body != current.body and not (
+        previous.source_id == "media_danas" and _danas_counter_only(previous.body, current.body)
+    ):
         return True
     return (previous.published_at_precision != current.published_at_precision
             and not same_legacy_publication_time(
@@ -199,7 +220,8 @@ def _upsert_locked(
             # Media provenance is intentionally frozen once any editorial run references
             # the raw item, so a later page fetch cannot rewrite reviewed visual context.
             existing.canonical_url = canonical_url
-            existing.content_sha256 = fingerprint
+            existing.content_sha256 = (fingerprint if existing.body == item.body
+                                       else content_sha256(existing.title, existing.body))
             continue
         # До записи запоминаем только хеш проверяемой версии той же статьи.
         # Для документов, упомянутых в редакционных решениях, выше действует заморозка.
