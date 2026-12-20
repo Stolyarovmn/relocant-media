@@ -391,7 +391,10 @@ def _recovery_pool(pool: list[dict[str, Any]], older: list[int] | None = None,
 
 
 def _exclude_previous_batch(previous: dict[str, Any], *, probe: bool) -> bool:
-    if probe and gemini_preselection_phase(previous) == "http_error_5xx":
+    batch = previous.get("batch_preselection")
+    if probe and (gemini_preselection_phase(previous) == "http_error_5xx"
+                  or isinstance(batch, dict) and batch.get("status") == "ranked"
+                  and not previous.get("queue_only") and previous.get("processing_errors")):
         return True
     if not previous.get("quota_fallback_ids"):
         return False

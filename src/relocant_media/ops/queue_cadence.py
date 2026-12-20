@@ -1945,8 +1945,42 @@ def _short_quota_after_limit(report: dict[str, Any], calls: list[Any],
     return _format_then_quota_settled(report, calls, hosted, _reserve_tasks(hosted, calls))
 
 
+def _ranked_group_settled(report: dict[str, Any], calls: list[Any],
+                          hosted: dict[str, Any]) -> bool:
+    """№25008. Сравнение прошло, GPT закончил прерванные темы, Gemini продолжил отбор."""
+    errors = report.get("processing_errors")
+    rows = hosted.get("materials")
+    if (not isinstance(errors, list) or not 1 <= len(errors) <= 5
+            or not isinstance(rows, list) or len(rows) != len(errors)
+            or not all(isinstance(e, dict) and type(e.get("raw_item_id")) is int
+                       and e.get("error_type") == "GeminiWorkerError"
+                       and e.get("scope") == "gemini_5xx"
+                       and e.get("error_phase") == "http_error_5xx" for e in errors)
+            or not all(isinstance(r, dict) and r.get("settled_for_queue") is True
+                       and not r.get("failure_step") and not r.get("retry_released")
+                       for r in rows)):
+        return False
+    failed = {e["raw_item_id"] for e in errors}
+    batch = report["batch_preselection"]
+    selected = set(batch["selected_ids"] + batch.get("media_extension_ids", []))
+    tasks = _reserve_tasks(hosted, calls)
+    if (not failed <= selected or set(tasks) != failed or not _complete_reserve(hosted, tasks)
+            or report["processed_raw_item_ids"] != [
+                i for i in batch["full_review_ids"] if i not in failed]
+            or not all(_assigned_decision(r, tasks, allow_rank_retry=True) for r in rows)
+            or not made_progress(report, calls)):
+        return False
+    primary = calls[:-hosted["model_calls"]]
+    if not _outage_trace(report, primary) or primary[0].get("status") != "completed":
+        return False
+    last = max(i for i, c in enumerate(primary) if c.get("status") == "failed")
+    # Не предполагаем восстановление Gemini на основании ответов другой модели.
+    return (sum(c["task"] == "rank" and c.get("status") == "completed" for c in primary)
+            >= SMALL_PASS and any(c["task"] == "rank" for c in primary[last + 1:]))
+
+
 def _small_comparison_recovered(report: dict[str, Any], calls: list[Any]) -> bool:
-    """Проба без GPT для оставшихся 5–9 тем после сбоя сравнения, как в №24979."""
+    """Проба без GPT для оставшихся 5–9 тем после восстановления Gemini."""
     available = available_events(report) or 0
     if (not SMALL_PASS <= available < LARGE_QUEUE
             or not 0 < len(calls) < 200 or not all(isinstance(c, dict) for c in calls)
@@ -1956,8 +1990,7 @@ def _small_comparison_recovered(report: dict[str, Any], calls: list[Any]) -> boo
                 "scheduled_audit_retry_ids", "deferred_audit_ids", "lifecycle_fallback_ids",
                 "flight_review_ids", "extension_stop", "error_media_tail_ids",
                 "outage_media_ids", "recheck_spare_ids", "quota_spare_ids"))
-            or len(verified_deferred_media(report, paused=True)) != available
-            or not _comparison_outage(report["batch_preselection"])):
+            or len(verified_deferred_media(report, paused=True)) != available):
         return False
     hosted = report.get("hosted_gpt_fallback")
     done = report.get("processed_raw_item_ids")
@@ -1966,6 +1999,8 @@ def _small_comparison_recovered(report: dict[str, Any], calls: list[Any]) -> boo
             or not isinstance(hosted, dict) or not isinstance(done, list)
             or not all(type(i) is int and i > 0 for i in done)):
         return False
+    if batch.get("status") == "ranked":
+        return _ranked_group_settled(report, calls, hosted)
     primary = calls
     if report.get("processing_errors") == []:
         if (done != batch["full_review_ids"] or report.get("fallback_required")
