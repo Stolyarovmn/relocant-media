@@ -70,15 +70,17 @@ _DANAS_FOOT = re.compile(
     r" ([0-9]{1,8}) komentara Komentari Odustani od odgovora Ostali komentari \(\1\)\Z")
 
 
-def _danas_counter_only(old: str, new: str) -> bool:
-    """Меняться могут только три одинаковых счётчика в известных элементах страницы."""
+def unchanged_danas_article(old: str, new: str) -> str | None:
+    """Дословное тело между счётчиками, когда изменились только три копии одного числа."""
     a, b = _DANAS_HEAD.match(old), _DANAS_HEAD.match(new)
     if not a or not b or a[1] == b[1]:
-        return False
+        return None
     x, y = _DANAS_FOOT.search(old, a.end()), _DANAS_FOOT.search(new, b.end())
-    return bool(x and y and a[1] == x[1] and b[1] == y[1]
-                and old[:a.start(1)] == new[:b.start(1)]
-                and old[a.end(1):x.start()] == new[b.end(1):y.start()])
+    if (x and y and a[1] == x[1] and b[1] == y[1]
+            and old[:a.start(1)] == new[:b.start(1)]
+            and old[a.end():x.start()] == new[b.end():y.start()]):
+        return old[a.end():x.start()] or None
+    return None
 
 
 def evidence_changed(previous: RawItem, current: CollectedRawItem) -> bool:
@@ -86,7 +88,7 @@ def evidence_changed(previous: RawItem, current: CollectedRawItem) -> bool:
            for key in ("source_id", "url", "title", "published_at")):
         return True
     if previous.body != current.body and not (
-        previous.source_id == "media_danas" and _danas_counter_only(previous.body, current.body)
+        previous.source_id == "media_danas" and unchanged_danas_article(previous.body, current.body)
     ):
         return True
     return (previous.published_at_precision != current.published_at_precision

@@ -22,6 +22,7 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.batch_preselection import preselect_candidates
+from relocant_media.ai.citation_guidance import public_article
 from relocant_media.ai.diagnostics import AI_PHASES
 from relocant_media.ai.gemini_process import (
     ClaimsRecovery,
@@ -32,6 +33,7 @@ from relocant_media.ai.gemini_process import (
 from relocant_media.ai.model_roles import RoleRoutedProvider, cache_model_id, role_models
 from relocant_media.ai.models import (
     EditorialOutcome,
+    EvidenceCitation,
     EvidenceDocument,
     PublicationStatus,
     RankingResult,
@@ -119,6 +121,7 @@ from relocant_media.domain.story_fingerprint import find_same_story
 from relocant_media.ingestion.persistence import (
     capture_collected_batch,
     sync_source,
+    unchanged_danas_article,
     upsert_media_snapshot,
 )
 from relocant_media.ops.collection_timing import measure_collection
@@ -673,6 +676,40 @@ def _live_document(original: EvidenceDocument, item: CollectedRawItem) -> Eviden
     return live
 
 
+def _danas_snapshot(package: EditorialPackage, live: EvidenceDocument) -> EvidenceDocument:
+    """Сохраняем версию Danas только при неизменной статье и всех дословных цитатах."""
+    if (live.source_id != "media_danas" or not isinstance(package, EditorialPackage)
+            or package.city != "belgrade" or package.source_id != live.source_id
+            or package.linked_update is not None or package.event is None
+            or len(package.event.documents) != 1 or package.event.documents[0].ownership != "media"
+            or not public_article((live,))):
+        return live
+    old = package.evidence
+    if (old.body == live.body
+            or old.model_dump(exclude={"body"}) != live.model_dump(exclude={"body"})):
+        return live
+    article = unchanged_danas_article(old.body, live.body)
+    if not article or not article.strip():
+        return live
+    # Цитата про число комментариев или из подписи фото не подтверждает новость.
+    selection = package.outcome.ranking.selection
+    refs: list[EvidenceCitation] = [
+        c for claim in package.outcome.claims.claims for c in claim.citations
+    ]
+    if selection:
+        if any(c.quote not in article for c in selection.evidence_refs):
+            return live
+        refs.extend(selection.evidence_refs)
+    for review in package.reviews:
+        if review.facts_check:
+            for segment in review.facts_check.segments:
+                refs.extend(segment.citations)
+    if any(c.source_id != live.source_id or c.url != live.url or not c.quote.strip()
+           or (c.quote not in article and c.quote not in live.title) for c in refs):
+        return live
+    return live.model_copy(update={"body": old.body})
+
+
 def fetch_documents(package: EditorialPackage) -> tuple[EvidenceDocument, ...]:
     assert package.event is not None
     documents: list[EvidenceDocument] = []
@@ -736,6 +773,10 @@ def fetch_documents(package: EditorialPackage) -> tuple[EvidenceDocument, ...]:
         notice_document = EvidenceDocument.model_validate(notice, from_attributes=True)
         if transport_point(primary, notice_document, notice.source_html or "") != point:
             raise ValueError("official transport map changed in live source")
+    # Сначала проверяем карты по свежей странице. Для одиночной статьи
+    # применяем то же правило счётчиков, что и при сборе.
+    if len(documents) == 1:
+        return (_danas_snapshot(package, documents[0]),)
     return tuple(documents)
 
 
