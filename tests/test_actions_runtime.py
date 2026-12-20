@@ -1398,6 +1398,102 @@ def _recovered_http_report():
     return report, calls
 
 
+def _owner_drafts_report():
+    report, calls = _recovered_http_report()
+    report.update(processed_raw_item_ids=[1, 2, 3, 4, 5, 6, 8, 9, 10],
+                  batch_preselection={"status": "ranked", "full_review_ids": list(range(1, 11))},
+                  lifecycle_fallback_ids=[1], first_attempts={"started": 8},
+                  remaining_eligible_count=7, remaining_audit_count=3, remaining_due_count=3,
+                  remaining_gpt_event_count=0, fallback_required=True)
+    report["processing_errors"][0]["excluded_from_queue"] = True
+    reserve = calls.pop()
+    tasks = ["rank", "claims", "verify", "draft"]
+    calls.extend({**reserve, "task": task, "occurred_at": f"2026-12-13T09:21:{i}+00:00"}
+                 for i, task in enumerate(["rank", *tasks, *tasks], 10))
+    draft = dict(status="human_review", lifecycle_state="waiting", settled_for_queue=True,
+                 lifecycle_reason="waiting_for_owner_review_preparation")
+    report["hosted_gpt_fallback"].update(model_calls=9, packet_sizes=[2], materials=[
+        dict(draft, raw_item_id=1, call_offset=0, call_count=5,
+             reason="policy_requires_human_review"),
+        dict(draft, raw_item_id=7, call_offset=5, call_count=4,
+             reason="sensitive_topic_requires_human_review"),
+    ])
+    return report, calls
+
+
+@pytest.mark.parametrize("remaining", [5, 7, 18])
+def test_owner_drafts_allow_only_one_mixed_pass_after_recovery(tmp_path, remaining):
+    report, calls = _owner_drafts_report()
+    report["remaining_eligible_count"] = remaining
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    ready = {}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls, quota=None) == (
+        True, "recovered_owner_drafts")
+    assert "queue_series" not in ready
+    assert not runtime._schedule_queue({}, tmp_path, queue_only=False, calls=calls, quota={})[0]
+    assert not runtime._queue_eligibility(report, calls=calls, series=True)[0]
+
+
+@pytest.mark.parametrize("problem", [
+    "small", "audit_missing", "duplicate", "unrelated", "incomplete", "wrong_order",
+    "stale", "wrong_action", "other_hold", "wrong_step", "no_draft", "overlap",
+    "quota", "stop", "omitted", "partial", "retry", "not_excluded", "second_failure",
+    "unrecovered", "limited", "no_start", "missing_row",
+])
+def test_owner_drafts_require_confirmed_decisions_for_whole_group(tmp_path, problem):
+    report, calls = _owner_drafts_report()
+    hosted = report["hosted_gpt_fallback"]
+    audit, failed = hosted["materials"]
+    if problem == "small":
+        report["remaining_eligible_count"] = 4
+    elif problem == "audit_missing":
+        report["lifecycle_fallback_ids"] = []
+    elif problem == "duplicate":
+        report["lifecycle_fallback_ids"].append(1)
+    elif problem == "unrelated":
+        audit["raw_item_id"] = 22
+    elif problem == "incomplete":
+        report["batch_preselection"]["full_review_ids"].pop()
+    elif problem == "wrong_order":
+        report["processed_raw_item_ids"].reverse()
+    elif problem == "stale":
+        del audit["settled_for_queue"]
+    elif problem == "wrong_action":
+        failed["lifecycle_reason"] = "processing_error"
+    elif problem == "other_hold":
+        failed["reason"] = "unknown"
+    elif problem == "wrong_step":
+        calls[-2]["task"] = "rank"
+    elif problem == "no_draft":
+        calls.pop()
+    elif problem == "overlap":
+        failed["call_offset"] = 4
+    elif problem == "quota":
+        calls[0]["quota"] = True
+    elif problem == "stop":
+        hosted["stop_reason"] = "limit"
+    elif problem == "omitted":
+        hosted["omitted"] = {"8": "deadline"}
+    elif problem == "partial":
+        hosted["packet_sizes"] = [1]
+    elif problem == "retry":
+        report["deferred_audit_ids"] = [9]
+    elif problem == "not_excluded":
+        report["processing_errors"][0]["excluded_from_queue"] = False
+    elif problem == "second_failure":
+        calls[-1]["status"] = "failed"
+    elif problem == "unrecovered":
+        calls[1]["model"] = "other"
+    elif problem == "limited":
+        report["scope_limited"] = True
+    elif problem == "no_start":
+        report["first_attempts"]["started"] = 0
+    elif problem == "missing_row":
+        hosted["materials"].pop()
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    assert not runtime._schedule_queue({}, tmp_path, queue_only=False, calls=calls, quota=None)[0]
+
+
 def _closed_citations_report():
     report, calls = _recovered_http_report()
     hosted = report["hosted_gpt_fallback"]

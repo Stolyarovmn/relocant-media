@@ -1677,6 +1677,49 @@ def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str,
                     for error in errors))
 
 
+def confirmed_owner_drafts(report: dict[str, Any], calls: list[Any], key: int) -> bool:
+    """После isolated_material_error и recovered_response сверить весь пакет сбора."""
+    if (ranking_result(report) != "ranked" or not made_progress(report, calls)
+            or any(report.get(k) for k in (
+                "queue_only", "queue_first", "submissions_only", "scope_limited",
+                "quota_deferred_count", "quota_fallback_ids", "gpt_deferred_count",
+                "remaining_gpt_event_count", "scheduled_audit_retry_ids", "deferred_audit_ids",
+                "flight_review_ids", "extension_stop", "error_media_tail_ids"))
+            or report["processing_errors"][0].get("excluded_from_queue") is not True):
+        return False
+    done = report["processed_raw_item_ids"]
+    selected = report["batch_preselection"].get("full_review_ids")
+    audits = report.get("lifecycle_fallback_ids", [])
+    if (not isinstance(selected, list) or not 2 <= len(selected) <= MAX_PRIMARY_ITEMS
+            or not all(type(i) is int and i > 0 for i in selected)
+            or len(set(selected)) != len(selected) or selected.count(key) != 1
+            or [i for i in selected if i != key] != done
+            or not isinstance(audits, list) or not all(type(i) is int and i in done for i in audits)
+            or len(set(audits)) != len(audits)):
+        return False
+    hosted = report["hosted_gpt_fallback"]
+    rows = hosted.get("materials")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return False
+    tasks = _reserve_tasks(hosted, calls)
+    if not _complete_reserve(hosted, tasks) or set(tasks) != {key, *audits}:
+        return False
+    primary = calls[:-hosted["model_calls"]]
+    if (any(c.get("quota") for c in calls)
+            or any(c.get("provider") != "gemini" for c in primary)
+            or [c.get("task") for c in primary if c.get("status") == "failed"] != ["rank"]):
+        return False
+    # №24863. Проверка отказа и первая попытка могут обе дать черновики.
+    # Подтверждение сохранения требуется отдельно для каждой версии.
+    draft = ["rank", "claims", "verify", "draft"]
+    return all(row.get("settled_for_queue") is True and row.get("status") == "human_review"
+               and row.get("reason") in ("policy_requires_human_review",
+                                         "sensitive_topic_requires_human_review")
+               and row.get("lifecycle_state") == "waiting"
+               and row.get("lifecycle_reason") == "waiting_for_owner_review_preparation"
+               and tasks[row["raw_item_id"]] in (draft, ["rank", *draft]) for row in rows)
+
+
 def confirmed_owner_handoff(report: dict[str, Any], calls: list[Any], key: int) -> bool:
     """Одна тема из проверочного прохода осталась на подготовке к согласованию."""
     hosted = report.get("hosted_gpt_fallback")
