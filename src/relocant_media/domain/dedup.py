@@ -562,6 +562,29 @@ def _publication_content(value: str) -> str:
     return content.rstrip() if separator and is_topic_footer(footer) else plain
 
 
+def related_publications(
+    title: str, body: str, history: Sequence[tuple[str, str, str]],
+) -> list[dict[str, str]]:
+    """Подсказка для сравнения новизны. Сходство слов не доказывает повтор."""
+    def terms(text: str) -> set[str]:
+        return {word[:5] for word in normalize_text(text).split()
+                if len(word) >= 4 and word.isalpha()}
+
+    headline = terms(title)
+    text = terms(_publication_content(body)[:600])
+    matches = []
+    for stamp, previous, lead in history:
+        shared = headline & terms(previous)
+        if len(shared) < 3 or 2 * len(shared) < len(headline):
+            continue
+        overlap = text & terms(_publication_content(lead)[:600])
+        if len(overlap) >= 6 and 2 * len(overlap) >= len(text):
+            matches.append((len(shared) + len(overlap), {
+                "published_at": stamp, "title": previous[:200], "body": lead[:600],
+            }))
+    return [post for _, post in sorted(matches, key=lambda x: -x[0])[:2]]
+
+
 def _update_active_cluster(
     index: defaultdict[str, Counter[int]], key: str, cluster: int, increment: int,
 ) -> None:

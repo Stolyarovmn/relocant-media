@@ -59,6 +59,39 @@ def media_package():
     return parse(payload)
 
 
+@pytest.mark.parametrize("kind", ["media", "official", "update", "no_match", "repeat"])
+def test_only_public_media_utility_review_compares_similar_published_texts(kind):
+    from relocant_media.ai.review_repair import review_with_repairs
+
+    original = package() if kind == "official" else media_package()
+    title = "На Звездаре временно отключат воду в нескольких кварталах"
+    earlier = "Часть Звездары останется без воды из-за ремонта магистральной трубы на улице Мира."
+    body = earlier + (" Подачу уже восстановили." if kind == "update" else "")
+    draft = original.outcome.draft.model_copy(
+        update={"title": "[тестовый запуск] " + title, "body": body},
+    )
+    original = original.model_copy(update={
+        "outcome": original.outcome.model_copy(update={"draft": draft}),
+    })
+    provider = Provider()
+    if kind == "repeat":
+        provider.responses[1]["rubric"]["practical_value"] = 0
+    history = ((NOW.isoformat(), "В другом городе" if kind == "no_match" else title, earlier),)
+    result = review_with_repairs(
+        original, provider, lambda: documents(original), published_history=history,
+    )
+    facts, utility = provider.calls
+    assert "published_comparisons" not in json.loads(facts["prompt"])
+    prompt = json.loads(utility["prompt"])
+    if kind in ("official", "no_match"):
+        assert "published_comparisons" not in prompt
+    else:
+        assert prompt["published_comparisons"] == [
+            {"published_at": NOW.isoformat(), "title": title, "body": earlier}]
+    assert result.reviews[1].verdict == ("hold" if kind == "repeat" else "approve")
+    assert result.outcome.draft == draft
+
+
 def wrong_quote(original, facts):
     check = facts_check_for(original.model_dump(mode="json"))
     check["segments"][0]["citations"][0]["quote"] = "Не из статьи"

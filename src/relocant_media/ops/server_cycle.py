@@ -157,6 +157,7 @@ from relocant_media.services.editorial import (
 from relocant_media.services.editorial_products import (
     build_presentation,
     present_draft,
+    published_comparisons,
     recent_publications,
     rubric_plan,
     verify_live_map,
@@ -1793,8 +1794,11 @@ def _prepare_reviewed(
         reviews=placeholders)))
     audit: list[dict[str, Any]] = []
     try:
-        package = review_with_repairs(package, provider, lambda: fetch_documents(package),
-                                   audit=audit.append)
+        package = review_with_repairs(
+            package, provider, lambda: fetch_documents(package), audit=audit.append,
+            published_history=(published_comparisons(prompt_history, now=datetime.now(UTC))
+                               if revision is None else ()),
+        )
     finally:
         (output / f"review-audit-{raw_id}.json").write_text(
             json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
