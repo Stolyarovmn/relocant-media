@@ -567,6 +567,8 @@ def run_cycle(
                     heartbeat["queue_isolated_raw_item_id"] = failed
             else:
                 heartbeat["collection_failures"] = collection["failures"]
+                if collection.get("source_counts"):
+                    heartbeat["source_counts"] = collection["source_counts"]
             if collection_seconds := collection.get("collection_seconds"):
                 heartbeat["collection_seconds"] = collection_seconds
             if collection["failures"] and not allow_partial_ingest:

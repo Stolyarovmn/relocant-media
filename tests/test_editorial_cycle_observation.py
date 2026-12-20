@@ -457,6 +457,12 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
                 "collection": 12.7, "material_review": 0, "candidate_selection": -2,
                 "batch_preselection": True, "remaining_scan": 100_000,
                 "PRIVATE source": 3,
+            }, "source_counts": {
+                "media_nova": {"articles": 9, "article_errors": 2, "deferred": 0,
+                               "beyond_limit": 4, "PRIVATE": "PRIVATE"},
+                "city_beograd_news": {"removed_article": 1, "list_failed": True},
+                "media_danas": {"media_failed": -1, "articles": "PRIVATE"},
+                "PRIVATE": {"articles": 2},
             }, "collection_seconds": {
                 "city_pages": 10.12345, "reader_links": None, "channel_previews": True,
                 "persist_articles": 0.4321, "parallel_sources": 11.4567,
@@ -509,6 +515,10 @@ def test_cycle_observation_exposes_only_bounded_stage_measurements(tmp_path, rou
         "new_from_previews": 4, "eligible": 3,
     }
     assert report["stage_seconds"] == {"collection": 12.7, "material_review": 0}
+    assert report["source_counts"] == {
+        "media_nova": {"articles": 9, "article_errors": 2, "deferred": 0, "beyond_limit": 4},
+        "city_beograd_news": {"removed_article": 1},
+    }
     assert report["collection_seconds"] == {
         "parallel_sources": 11.457,
         "city_pages": 10.123, "sports": 0.723, "cited_tickets": 1.5, "persist_articles": 0.432,
