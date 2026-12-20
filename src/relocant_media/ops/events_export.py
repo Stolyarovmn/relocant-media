@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -738,7 +739,10 @@ def export_events(session: Session, *, observed_at: datetime, city: str = "belgr
 
 
 def export_events_snapshot(database: Path, output: Path, observed_at: str) -> None:
-    engine = create_engine(f"sqlite:///{database.resolve().as_uri()}?mode=ro&uri=true")
+    # При разборе вложенного URL SQLAlchemy превращает %23 в начало фрагмента.
+    # Передаём SQLite исходный экранированный адрес вместе с режимом чтения.
+    uri = f"{database.resolve().as_uri()}?mode=ro"
+    engine = create_engine("sqlite://", creator=lambda: sqlite3.connect(uri, uri=True))
     try:
         with Session(engine) as session:
             feed = export_events(session, observed_at=datetime.fromisoformat(observed_at))

@@ -545,7 +545,7 @@ def test_owner_path_requires_matching_published_owner_receipt(session, valid):
 
 
 def test_readonly_snapshot_and_pages_copy_preserve_feed(tmp_path):
-    database = tmp_path / "editorial database.sqlite3"
+    database = tmp_path / "editorial #1 database.sqlite3"
     engine = create_engine(f"sqlite:///{database}")
     Base.metadata.create_all(engine)
     with Session(engine) as session:
