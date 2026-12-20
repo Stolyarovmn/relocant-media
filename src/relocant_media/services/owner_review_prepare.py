@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from relocant_media.ai.diagnostics import REVIEW_FORMAT_CODES
 from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.models import EditorialOutcome, EvidenceDocument, PublicationStatus
 from relocant_media.ai.package import EditorialPackage, canonical_json, evaluate_package
@@ -331,7 +332,9 @@ def summarize_preparation_audit(entries: list[dict[str, Any]]) -> list[dict[str,
     pending: list[dict[str, Any]] = []
     for entry in entries:
         role = entry.get("role")
-        if role in ("facts", "utility"):
+        if role == "owner_review_prepare" and entry.get("status") == "started":
+            pending = []
+        elif role in ("facts", "utility"):
             review: dict[str, Any] = {"role": role}
             if isinstance(entry.get("verdict"), str) and _TOKEN.fullmatch(entry["verdict"]):
                 review["verdict"] = entry["verdict"]
@@ -452,6 +455,27 @@ def _worker_detail(error: GeminiWorkerError) -> str:
     return "gemini_worker_error"
 
 
+def _block_detail(error: Exception, phase: str | None) -> str | None:
+    """Фиксированные коды без текста источника, черновика и ответов моделей."""
+    if isinstance(error, GeminiWorkerError):
+        return _worker_detail(error)
+    if phase == "review_format_interrupted":
+        return phase
+    if isinstance(error, DeliveryBlockedError):
+        if error.args == ("official primary evidence is required",):
+            return "official_evidence_required"
+        if error.args == ("high-risk package failed independent review",):
+            return "independent_review_blocked"
+    if (isinstance(error, StructuredOutputError)
+            and error.stage in ("independent_facts", "independent_utility", "repair_draft")
+            and isinstance(error.__cause__, ValidationError)):
+        issues = error.__cause__.errors(
+            include_url=False, include_context=False, include_input=False)
+        code = issues[0]["type"] if issues else "other"
+        return f"{error.stage}.{code if code in REVIEW_FORMAT_CODES else 'other'}"
+    return None
+
+
 def prepare_owner_decision_holds(
     engine: Engine,
     provider: StructuredAIProvider,
@@ -472,6 +496,8 @@ def prepare_owner_decision_holds(
             break
         claimed_at = now or datetime.now(UTC)
         attempt = _OwnerReviewAttempt(provider, audit)
+        if audit is not None:
+            audit({"role": "owner_review_prepare", "raw_item_id": raw_item_id, "status": "started"})
         try:
             with Session(engine) as session:
                 if not owner_preparation_due(
@@ -519,15 +545,14 @@ def prepare_owner_decision_holds(
                         server_delay=attempt.server_delay,
                     )
             if audit is not None:
+                detail = _block_detail(error, phase)
                 audit(
                     {
                         "role": "owner_review_prepare",
                         "raw_item_id": raw_item_id,
                         "status": "blocked",
                         "error_type": type(error).__name__,
-                        **({"error_detail": phase} if phase == "review_format_interrupted" else {}),
-                        **({"error_detail": _worker_detail(error)}
-                           if isinstance(error, GeminiWorkerError) else {}),
+                        **({"error_detail": detail} if detail else {}),
                     }
                 )
             # Для 5xx с Retry-After клиент передаёт только признак, без

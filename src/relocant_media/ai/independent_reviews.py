@@ -131,10 +131,14 @@ def _ask_review(
     response_model: type[_FactsResponse] | type[_UtilityResponse],
     *, retry_format: bool = False, audit: Callable[[dict[str, Any]], None] | None = None,
     article: EvidenceDocument | None = None,
-) -> _FactsResponse | _UtilityResponse:
+    quotes: tuple[str, ...] = (),
+) -> tuple[_FactsResponse | _UtilityResponse, bool]:
+    """Второй результат показывает, израсходован ли единственный повтор формата."""
     schema = response_model.model_json_schema()
     if role == "facts" and article is not None:
         bind_citation_source(schema, article)
+        if quotes:
+            schema["$defs"]["CoverageCitation"]["properties"]["quote"]["enum"] = list(quotes)
 
     def request(note: str, data: dict[str, Any]) -> _FactsResponse | _UtilityResponse:
         raw = provider.generate_json(
@@ -144,10 +148,12 @@ def _ask_review(
         return response_model.model_validate_json(raw)
 
     try:
-        return request("", payload)
+        return request("", payload), False
     except ValidationError as error:
         if not retry_format:
-            raise StructuredOutputError(f"invalid independent {role} review") from error
+            raise StructuredOutputError(
+                f"invalid independent {role} review", stage=f"independent_{role}",
+            ) from error
         problems = _format_problems(error, schema)
         fields = sorted({
             location[0] for issue in error.errors(
@@ -170,10 +176,30 @@ def _ask_review(
             "перечисления и вложенные поля. Если фактов не хватает, верни корректный "
             "hold или reject с препятствиями, сохранив обязательные поля.",
             {**payload, "response_format_correction": {**correction, "problems": problems}},
-        )
+        ), True
     except ValidationError as error:
         message = f"invalid independent {role} review after format retry"
         raise StructuredOutputError(message, stage=f"independent_{role}") from error
+
+
+def _review_quotes(
+    package: EditorialPackage, article: EvidenceDocument, verified_ids: set[str],
+) -> tuple[str, ...]:
+    """Ограничиваем только генерацию. Каждую связь с утверждением проверяем как прежде."""
+    quotes: dict[str, None] = {}
+    for claim in package.outcome.claims.claims:
+        if claim.claim_id not in verified_ids:
+            continue
+        for citation in claim.citations:
+            quote = citation.quote
+            if (citation.source_id != article.source_id or citation.url != article.url
+                    or not quote.strip() or len(quote) > 512
+                    or (quote not in article.body and quote not in article.title)):
+                return ()
+            quotes[quote] = None
+    if len(quotes) > 12 or sum(map(len, quotes)) > 2400:
+        return ()
+    return tuple(quotes)
 
 
 def _evidence(document: EvidenceDocument) -> dict[str, object]:
@@ -239,6 +265,7 @@ def reviewed_package(
     verified_ids = set(package.outcome.draft.claim_ids) & {
         claim.claim_id for claim in package.outcome.verification.claims if claim.supported
     }
+    quotes = _review_quotes(package, article, verified_ids) if article else ()
 
     def coverage(response: _FactsResponse) -> str | None:
         return draft_coverage_reason(
@@ -390,6 +417,12 @@ def reviewed_package(
         if role == "facts":
             instructions += PROCEDURAL_GUIDANCE_POLICY
             instructions += FACTS_COVERAGE_INSTRUCTION
+            if quotes:
+                instructions += (
+                    "Допустимые цитаты ограничены проверенными утверждениями черновика. "
+                    "Если ни одна цитата не доказывает фрагмент, оставь citations пустым, "
+                    "укажи unsupported и не одобряй текст. "
+                )
             if marked_titles:
                 instructions += (
                     "Если в начале заголовка есть эмодзи рубрики, включи его в тот же "
@@ -449,9 +482,9 @@ def reviewed_package(
             **({"verified_draft_claim_ids": sorted(verified_ids)} if role == "facts" else {}),
             "draft_sha256": draft_hash, "context_sha256": context_hash,
         }
-        response = _ask_review(
+        response, retried_format = _ask_review(
             provider, role, instructions, review_payload, response_model,
-            retry_format=True, audit=audit, article=article,
+            retry_format=True, audit=audit, article=article, quotes=quotes,
         )
         coverage_reason = coverage(response) if isinstance(response, _FactsResponse) else None
         correction: dict[str, Any] | None = None
@@ -488,9 +521,13 @@ def reviewed_package(
                 audit({"role": f"{role}_answer_retry", "reason": correction["reason"],
                        "context_sha256": context_hash, "draft_sha256": draft_hash})
             field = "coverage_correction" if role == "facts" else "timing_correction"
-            response = _ask_review(
+            # Если формат первой проверки был корректен, его повтор ещё доступен
+            # при повторной сверке цитат. Не более трёх обращений к роли за раунд.
+            response, _ = _ask_review(
                 provider, role, instructions + correction_note,
                 {**review_payload, field: correction}, response_model, article=article,
+                retry_format=role == "facts" and article is not None and not retried_format,
+                audit=audit, quotes=quotes,
             )
             coverage_reason = coverage(response) if isinstance(response, _FactsResponse) else None
         score = response.score

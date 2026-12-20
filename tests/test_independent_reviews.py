@@ -45,6 +45,116 @@ def documents(value):
         d.model_dump(include=set(EvidenceDocument.model_fields))) for d in value.event.documents)
 
 
+def media_package():
+    payload = package().model_dump(mode="json")
+    article = {"source_id": "media_rts", "url": "https://www.rts.rs/vesti/test.html"}
+    payload["source_id"] = article["source_id"]
+    payload["evidence"].update(article)
+    payload["event"]["documents"][0].update(article, ownership="media")
+    payload["outcome"]["claims"]["claims"][0]["citations"][0].update(article)
+    for review in payload["reviews"]:
+        review["source_id"] = article["source_id"]
+    return parse(payload)
+
+
+def wrong_quote(original, facts):
+    check = facts_check_for(original.model_dump(mode="json"))
+    check["segments"][0]["citations"][0]["quote"] = "Не из статьи"
+    return {**facts, "facts_check": check}
+
+
+@pytest.mark.parametrize("with_audit", [True, False])
+def test_media_fact_recheck_can_use_unspent_format_retry(with_audit):
+    original = media_package()
+    provider = Provider()
+    facts, utility = provider.responses
+    provider.responses = [wrong_quote(original, facts), "PRIVATE", facts, utility]
+    audit = []
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW,
+                              audit=audit.append if with_audit else None)
+    assert [c["task"] for c in provider.calls] == ["independent_facts"] * 3 + [
+        "independent_utility"]
+    for call in provider.calls[:3]:
+        props = call["response_schema"]["$defs"]["CoverageCitation"]["properties"]
+        assert props["quote"]["enum"] == [original.evidence.body]
+        assert "не одобряй текст" in call["system_instruction"]
+    _, before, after = [json.loads(c["prompt"]) for c in provider.calls[:3]]
+    assert after.pop("response_format_correction")["problems"][0]["code"] == "json_invalid"
+    assert before == after and "coverage_correction" in after
+    assert "PRIVATE" not in str(provider.calls) + str(audit)
+    if with_audit:
+        assert [a["role"] for a in audit] == [
+            "facts_answer_retry", "facts_format_retry", "facts", "utility"]
+    assert [r.verdict for r in result.reviews] == ["approve", "approve"]
+    assert context_sha256(result) == context_sha256(original)
+
+
+@pytest.mark.parametrize("first_error", [True, False])
+def test_media_fact_recheck_shares_format_budget_and_never_grants_approval(first_error):
+    original = media_package()
+    provider = Provider()
+    wrong = wrong_quote(original, provider.responses[0])
+    provider.responses = ["{}", wrong, "{}"] if first_error else [wrong, "{}", "{}"]
+    with pytest.raises(StructuredOutputError) as error:
+        reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert error.value.stage == "independent_facts"
+    assert [c["task"] for c in provider.calls] == ["independent_facts"] * 3
+
+
+@pytest.mark.parametrize("problem", ["wrong_source", "not_verbatim", "large", "not_verified"])
+def test_review_never_lists_unverified_or_overlong_passages(problem):
+    from relocant_media.ai.independent_reviews import _review_quotes
+
+    original = media_package()
+    evidence = original.evidence
+    claim = original.outcome.claims.claims[0]
+    citation = claim.citations[0]
+    ids = {"c1"}
+    if problem == "not_verified":
+        ids.clear()
+    if problem == "large":
+        evidence = evidence.model_copy(update={"body": evidence.body + "я" * 513})
+        citation = citation.model_copy(update={"quote": evidence.body})
+    if problem == "wrong_source":
+        citation = citation.model_copy(update={"source_id": "other"})
+    if problem == "not_verbatim":
+        citation = citation.model_copy(update={"quote": "неверно"})
+    claims = original.outcome.claims.model_copy(update={
+        "claims": (claim.model_copy(update={"citations": (*claim.citations, citation)}),),
+    })
+    updated = original.model_copy(update={
+        "outcome": original.outcome.model_copy(update={"claims": claims}),
+    })
+    assert _review_quotes(updated, evidence, ids) == ()
+
+
+def test_media_schema_cannot_override_failed_quote_or_negative_review():
+    original = media_package()
+    provider = Provider()
+    facts, utility = provider.responses
+    wrong = wrong_quote(original, facts)
+    provider.responses = [wrong, wrong, utility]
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert result.reviews[0].verdict == "hold"
+    assert result.reviews[0].flags == ("draft_coverage_ungrounded",)
+    provider.responses = [{**wrong, "verdict": "reject", "flags": ["нет доказательств"]},
+                          utility]
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert len(provider.calls) == 5 and "нет доказательств" in result.reviews[0].flags
+
+
+def test_official_recheck_does_not_add_a_call_or_list_source_quotes():
+    original = package()
+    provider = Provider()
+    provider.responses = [wrong_quote(original, provider.responses[0]), "{}"]
+    with pytest.raises(StructuredOutputError):
+        reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert len(provider.calls) == 2
+    for call in provider.calls:
+        props = call["response_schema"]["$defs"]["CoverageCitation"]["properties"]
+        assert "enum" not in props["quote"]
+
+
 def test_independent_prompts_fetches_and_computed_rubric():
     original = package()
     provider = Provider()
