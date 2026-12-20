@@ -49,7 +49,7 @@ from relocant_media.domain.audience import (
     local_utility_notice,
 )
 from relocant_media.domain.city_profile import CityEditorialProfile
-from relocant_media.domain.draft_language import draft_language_reason
+from relocant_media.domain.draft_language import draft_language_reason, normalize_draft_letters
 from relocant_media.domain.freshness import publication_date_context
 from relocant_media.domain.policy import (
     AUTO_PUBLISH_CATEGORIES,
@@ -137,7 +137,10 @@ DRAFT_LANGUAGE_RETRY_NOTE = (
     "title and body in Russian. Transcribe street, district and venue names into Russian "
     "Cyrillic; if the address matters for navigation, add the original once in Latin script "
     "in brackets, e.g. «на Воеводинской (Vojvođanska)». Never use the Serbian letters "
-    "ј, љ, њ, ћ, ђ, џ in Russian text."
+    "ј, љ, њ, ћ, ђ, џ in Russian text. "
+    "Переведи каждое предложение целиком, в том числе первое. Сербские фразы "
+    "могут состоять только из букв русского алфавита. Например, «победили су» "
+    "по-русски означает «победили»."
 )
 
 CLAIMS_FORMAT_RETRY_NOTE = (
@@ -227,9 +230,12 @@ class EditorialPipeline:
             response_model=RussianDraft,
         )
         # Только что созданный текст, до проверок, сохранения и согласования.
-        body = _EMPTY_FOOTER.sub("", draft.body)
-        if body != draft.body and body.strip():
-            return draft.model_copy(update={"body": body})
+        title = normalize_draft_letters(draft.title)
+        body = normalize_draft_letters(_EMPTY_FOOTER.sub("", draft.body))
+        if title != draft.title or body != draft.body:
+            return draft.model_copy(update={
+                "title": title, "body": body if body.strip() else draft.body,
+            })
         return draft
 
     def run(

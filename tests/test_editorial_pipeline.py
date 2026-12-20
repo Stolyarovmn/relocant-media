@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 from typing import Any
 
+import pytest
 from pydantic import BaseModel
 from test_bgsaobracaj_notices import PUBLISHED, SCHEDULE, ZONE
 
@@ -115,6 +116,17 @@ def test_verified_medium_risk_item_is_ready_at_high_confidence() -> None:
 
     assert result.status is PublicationStatus.READY
     assert result.draft is not None
+    assert provider.calls == ["rank", "claims", "verify", "draft"]
+
+
+def test_mixed_letters_fixed_before_review_without_another_model_call() -> None:
+    draft = _draft().model_copy(update={"title": "В Белграде появились мурaлы",
+                                        "body": "На шести стенах появились мурaлы."})
+    provider = FakeProvider({"rank": _ranking(), "claims": _claims(),
+                             "verify": _verification(), "draft": draft})
+    result = _run(provider)
+    assert result.draft == draft.model_copy(update={"title": "В Белграде появились муралы",
+                                                     "body": "На шести стенах появились муралы."})
     assert provider.calls == ["rank", "claims", "verify", "draft"]
 
 
@@ -303,10 +315,14 @@ def test_draft_gets_overnight_schedule_without_changing_verified_claims() -> Non
     assert "напечатанный интервал" in provider.draft_instruction
 
 
-def test_serbian_draft_is_regenerated_once_in_russian() -> None:
+@pytest.mark.parametrize("body", [
+    "Градоначелник је изјавио да ће радови крену током године.",
+    "Кошаркаши Партизана победили су екипу Меге резултатом 94:79. Матч прошёл в Белграде.",
+])
+def test_serbian_draft_is_regenerated_once_in_russian(body: str) -> None:
     serbian = RussianDraft(
-        title="Забрана пловидбе Савом",
-        body="Градоначелник је изјавио да ће радови крену током године.",
+        title="Новости Белграда",
+        body=body,
         claim_ids=("c1",),
     )
 
