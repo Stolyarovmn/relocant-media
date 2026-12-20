@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from relocant_media.ai.jev import jev_enabled
 from relocant_media.ai.jev_media import MAX_ITEMS, _excerpt, evaluate
+from relocant_media.domain.media_copies import PUBLIC_MEDIA_HOSTS as _HOSTS
 from relocant_media.domain.media_copies import article_text
 from relocant_media.domain.media_triage import (
     MediaItem,
@@ -27,10 +28,6 @@ from relocant_media.services.material_lifecycle import _owner_reviews
 from relocant_media.services.media_queue import close_screened
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 
-_HOSTS = {
-    "media_danas": "danas.rs", "media_n1_srbija": "n1info.rs",
-    "media_nova": "nova.rs", "media_rts": "rts.rs",
-}
 _VERSION = 4
 
 

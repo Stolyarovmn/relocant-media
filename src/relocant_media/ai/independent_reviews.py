@@ -19,6 +19,7 @@ from relocant_media.ai.channel_style import (
     writing_context,
     writing_instruction,
 )
+from relocant_media.ai.citation_guidance import bind_citation_source, public_article
 from relocant_media.ai.diagnostics import REVIEW_FORMAT_CODES, ReviewEvidenceChanged
 from relocant_media.ai.draft_coverage import (
     FACTS_COVERAGE_INSTRUCTION,
@@ -129,8 +130,11 @@ def _ask_review(
     provider: StructuredAIProvider, role: str, instructions: str, payload: dict[str, Any],
     response_model: type[_FactsResponse] | type[_UtilityResponse],
     *, retry_format: bool = False, audit: Callable[[dict[str, Any]], None] | None = None,
+    article: EvidenceDocument | None = None,
 ) -> _FactsResponse | _UtilityResponse:
     schema = response_model.model_json_schema()
+    if role == "facts" and article is not None:
+        bind_citation_source(schema, article)
 
     def request(note: str, data: dict[str, Any]) -> _FactsResponse | _UtilityResponse:
         raw = provider.generate_json(
@@ -228,6 +232,8 @@ def reviewed_package(
     draft_hash = draft_sha256(package.outcome.draft)
     assert package.event is not None
     documents = package.event.documents
+    article = (public_article(documents) if package.city == "belgrade"
+               and all(doc.ownership == "media" for doc in documents) else None)
     source_road_windows = road_work_context(documents, review_time, profile)
     matching_window = matching_live_road_window(package.outcome.draft.body, source_road_windows)
     verified_ids = set(package.outcome.draft.claim_ids) & {
@@ -390,10 +396,12 @@ def reviewed_package(
                     "точный фрагмент title с первым подтверждённым утверждением. "
                 )
             instructions += (
-                "Роль facts: проверь каждое утверждение, цитаты и полный комплект источников, "
+                "Роль facts. Проверь каждое утверждение, цитаты и полный комплект источников. "
                 "Сначала найди подтверждённый claim в package.outcome.claims.claims. "
-                "Для его фрагмента скопируй точную цитату именно из citations этого claim. "
-                "точность заголовка и отсутствие неподтверждённых выводов. "
+                "Для каждого указанного claim_id скопируй целиком хотя бы одну подходящую "
+                "запись из citations именно этого claim. Сохрани source_id, url и полный "
+                "quote со всеми пробелами и переносами. Проверь точность заголовка и "
+                "отсутствие неподтверждённых выводов. "
                 "Сверь номера линий (включая буквы), направления, остановки и даты с "
                 "профильным первоисточником. Проверь, к какому изменению относится каждый срок. "
                 "Проверь также существенные пропуски: ограничения участия по полу, возрасту, "
@@ -443,7 +451,7 @@ def reviewed_package(
         }
         response = _ask_review(
             provider, role, instructions, review_payload, response_model,
-            retry_format=True, audit=audit,
+            retry_format=True, audit=audit, article=article,
         )
         coverage_reason = coverage(response) if isinstance(response, _FactsResponse) else None
         correction: dict[str, Any] | None = None
@@ -482,7 +490,7 @@ def reviewed_package(
             field = "coverage_correction" if role == "facts" else "timing_correction"
             response = _ask_review(
                 provider, role, instructions + correction_note,
-                {**review_payload, field: correction}, response_model,
+                {**review_payload, field: correction}, response_model, article=article,
             )
             coverage_reason = coverage(response) if isinstance(response, _FactsResponse) else None
         score = response.score
