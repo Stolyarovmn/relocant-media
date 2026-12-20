@@ -141,12 +141,13 @@ def _danas_body(count: int) -> str:
             f"Danas . {count} komentara Komentari Odustani od odgovora Ostali komentari ({count})")
 
 
-def test_comment_counter_preserves_danas_rejection_and_exact_snapshot(local_batch):
+@pytest.mark.parametrize("credit", ["Foto:", "FOTO", "FOTO:"])
+def test_comment_counter_preserves_danas_rejection_and_exact_snapshot(local_batch, credit):
     session = local_batch
     source = load_source_file(Path("cities/belgrade/sources/media_danas.yaml"))
     sync_source(session, "belgrade", source)
     initial = CollectedRawItem("media_danas", "a", "https://www.danas.rs/a/", "Vest",
-                               _danas_body(0), None)
+                               _danas_body(0).replace("Foto:", credit), None)
     upsert_raw_items(session, [initial])
     saved = session.scalar(select(RawItem))
     original_hash = saved.content_sha256
@@ -154,17 +155,17 @@ def test_comment_counter_preserves_danas_rejection_and_exact_snapshot(local_batc
                        outcome={"status": "skipped", "reason": "ranking_rejected"})
     session.add(run)
     session.commit()
-    updated = replace(initial, body=_danas_body(12))
+    updated = replace(initial, body=_danas_body(12).replace("Foto:", credit))
     assert capture_collected_batch(session, [updated]) == (1, 0)
     session.commit()
     assert run.outcome == {"status": "skipped", "reason": "ranking_rejected"}
     assert saved.body == initial.body and saved.content_sha256 == original_hash
     assert session.scalar(select(func.count()).select_from(SourceRevision)) == 0
     bare = RawItem(source_id=source.id, title=initial.title, url=initial.url,
-                   body=initial.body.removeprefix("Foto: Primer / Danas "),
+                   body=initial.body.removeprefix(f"{credit} Primer / Danas "),
                    published_at_precision="unknown")
     assert not evidence_changed(bare, replace(
-        updated, body=updated.body.removeprefix("Foto: Primer / Danas ")))
+        updated, body=updated.body.removeprefix(f"{credit} Primer / Danas ")))
     for change in (
         replace(updated, title="Nova vest"), replace(updated, url="https://www.danas.rs/b/"),
         replace(updated, published_at_precision="instant"),
@@ -172,6 +173,8 @@ def test_comment_counter_preserves_danas_rejection_and_exact_snapshot(local_batc
         replace(updated, body=updated.body.replace("(12)", "(11)")),
         replace(updated, body=updated.body.replace("12 komentara", "11 komentara", 1)),
         replace(updated, body=updated.body.replace("Primer", "Novo")),
+        replace(updated, body=updated.body.replace("Linija", "Linije")),
+        replace(updated, body=updated.body.replace("17", "18")),
         replace(updated, body=updated.body + " Izmena"),
     ):
         assert evidence_changed(saved, change)

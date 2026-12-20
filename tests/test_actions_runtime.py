@@ -2303,7 +2303,9 @@ def test_mixed_pass_for_audits_after_small_recheck(tmp_path, failed, available):
     assert not schedule(ready)[0]
     assert not schedule(dict(state), quota={"retry_seconds": 20})[0]
     assert not schedule(dict(state), trace=calls[:1])[0]
-    for delta in ({"remaining_audit_count": 9}, {"remaining_due_count": 13},
+    # Девяти проверок недостаточно без новых тем или при сбое с резервом.
+    assert schedule(dict(state), remaining_audit_count=9)[0] == (not failed and available > 0)
+    for delta in ({"remaining_audit_count": 4}, {"remaining_due_count": 13},
                   {"remaining_audit_count": True}, {"remaining_media_30m_count": 1},
                   {"remaining_media_30m_count": None}, {"quota_deferred_count": 1},
                   {"extension_stop": "time"}, {"scheduled_audit_retry_ids": [1]},
@@ -2316,6 +2318,47 @@ def test_mixed_pass_for_audits_after_small_recheck(tmp_path, failed, available):
             del hosted["materials"][0][key]
             assert not schedule(dict(state), hosted_gpt_fallback=hosted)[0]
         assert not schedule(dict(state), trace=[calls[0], error, reserve])[0]
+
+
+def test_clean_recheck_combines_disjoint_fresh_and_pending_audits(tmp_path):
+    # №24978. Сравнены десять тем, запущены восемь, осталось 2 + 9.
+    report, _ = _recovered_http_report()
+    ids = list(range(1, 9))
+    report.update(queue_only=True, queue_first=True, scope_limited=True,
+                  processed_raw_item_ids=ids, processing_errors=[], fallback_required=False,
+                  first_attempts={"started": 8}, remaining_eligible_count=2,
+                  remaining_media_30m_count=0, remaining_due_count=9, remaining_audit_count=9,
+                  hosted_gpt_fallback={"status": "no_pending_candidates", "model_calls": 0},
+                  batch_preselection={"status": "ranked", "submitted_count": 10,
+                                      "full_review_ids": ids})
+    calls = [dict(provider="gemini", task=t, status="completed")
+             for t in ["batch_preselect", *(["rank"] * 8)]]
+    full = datetime.now(UTC)
+    finish = full + timedelta(minutes=16)
+
+    def schedule(*, trace=calls, end=finish, **changes):
+        state = {"last_editorial_at": full.isoformat(), "finished_at": end.isoformat(),
+                 "queue_series": {"kind": "recheck", "done": 0, "full": full.isoformat()}}
+        (tmp_path / "server-report.json").write_text(json.dumps({**report, **changes}))
+        result = runtime._schedule_queue(state, tmp_path, queue_only=True, calls=trace, quota=None)
+        if result[0]:
+            assert state["queue_series"]["kind"] == "after_recheck"
+            assert not runtime._schedule_queue(
+                state, tmp_path, queue_only=True, calls=trace, quota=None)[0]
+        return result
+
+    assert schedule() == (True, "queue_after_recovery")
+    assert schedule(remaining_audit_count=8)[0]
+    assert schedule(remaining_eligible_count=5, remaining_audit_count=5)[0]
+    assert schedule(end=full + timedelta(minutes=18)) == (False, "queue_window_closed")
+    for delta in ({"remaining_audit_count": 7}, {"remaining_due_count": 8},
+                  {"remaining_eligible_count": 0}, {"remaining_eligible_count": True},
+                  {"remaining_audit_count": 4, "remaining_eligible_count": 8},
+                  {"remaining_media_30m_count": 1}, {"gpt_deferred_count": 1},
+                  {"fallback_required": True}, {"hosted_gpt_fallback": {"status": "processed"}},
+                  {"trace": calls[:-1]}, {"trace": [*calls, dict(calls[-1], provider="openai")]},
+                  {"trace": [*calls[:-1], dict(calls[-1], quota={"retry_seconds": 60})]}):
+        assert not schedule(**delta)[0]
 
 
 def test_scheduled_audit_does_not_prevent_recheck_of_other_news(tmp_path):

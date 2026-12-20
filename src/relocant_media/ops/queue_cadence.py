@@ -1736,15 +1736,26 @@ def confirmed_owner_handoff(report: dict[str, Any], calls: list[Any], key: int) 
 
 
 def audit_backlog_after_recheck(report: dict[str, Any]) -> bool:
-    """№24937. Перепроверки исключены из числа свежих, но занимают смешанные места."""
+    """После восстановления Gemini учитываем обе части смешанной очереди."""
     available = available_events(report)
     audits = report.get("remaining_audit_count")
     due = report.get("remaining_due_count")
     urgent = report.get("remaining_media_30m_count")
+    if (available is None or not 0 <= available < LARGE_QUEUE
+            or type(audits) is not int or type(due) is not int or not SMALL_PASS <= audits <= due):
+        return False
+    # В №24978 две новые темы и девять проверок вместе заполняли проход.
+    # primary_cycle исключает due_tail из remaining_eligible_count. Суммировать
+    # их можно после чистой проверки, без недоделанных позиций резерва.
+    if audits < LARGE_QUEUE:
+        hosted = report.get("hosted_gpt_fallback")
+        if (available + audits < LARGE_QUEUE or report.get("processing_errors") != []
+                or report.get("fallback_required") or not isinstance(hosted, dict)
+                or hosted.get("status") not in ("no_pending_candidates", "not_configured")
+                or hosted.get("materials") or hosted.get("model_calls")):
+            return False
     return (report.get("queue_only") is True and report.get("queue_first") is True
             and report.get("scope_limited") is True
-            and available is not None and 0 <= available < LARGE_QUEUE
-            and type(audits) is int and type(due) is int and LARGE_QUEUE <= audits <= due
             and type(urgent) is int and urgent == 0
             and not any(report.get(k) for k in (
                 "gpt_deferred_count", "quota_fallback_ids", "quota_deferred_count",
