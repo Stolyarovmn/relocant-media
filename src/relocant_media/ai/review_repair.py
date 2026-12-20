@@ -50,6 +50,7 @@ def review_with_repairs(
     *,
     audit: Callable[[dict[str, Any]], None] | None = None,
     max_repairs: int = 2,
+    published_history: tuple[tuple[str, str, str], ...] = (),
 ) -> EditorialPackage:
     """Repair text only; never synthesize approvals or alter evidence and policy."""
     if type(max_repairs) is not int or not 0 <= max_repairs <= 2:
@@ -83,7 +84,10 @@ def review_with_repairs(
             require_unchanged_review_sources(current.event.documents, live_documents())
             review_time = datetime.now(UTC)
         else:
-            current = reviewed_package(current, provider, live_documents, audit=record)
+            current = reviewed_package(
+                current, provider, live_documents, audit=record,
+                published_history=published_history,
+            )
             if package_facts_scope(current) in {"sensitive_substance", "uncertain"}:
                 return current
             if any({AUDIENCE_MISMATCH_FLAG, PROFILE_AUDIENCE_MISMATCH_FLAG} & set(review.flags)

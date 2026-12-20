@@ -971,26 +971,29 @@ def run_cycle(
                 if offer_waiting_media:
                     quota_candidates = _reserve_candidates(
                         pool, batch, manifest["candidates"], deadlines)
-            # Сначала весь обычный отбор, включая срочные темы и исправления.
-            # Сначала используем все назначенные места СМИ. Перепроверки
-            # могут занять только свободный хвост, без вытеснения новостей.
+            # Перепроверки занимают только свободные места после обычного
+            # отбора, включая срочные темы, исправления и дополнительные СМИ.
+            extended_audits: set[int] = set()
             if (len(manifest["candidates"]) < MAX_PRIMARY_ITEMS
                     and rejection_audits and len(retry_ids) == lifecycle_retry_slots == 2
                     and limit == MIXED_PASS and extend_media and preselect is not None
                     and allowed is None and not submissions_only and (close_window or queue_only)
                     and heartbeat["batch_preselection"].get("status") in ("ranked", "not_needed")):
                 audits = rejection_audits().intersection(due)
-                capacity = limit
-                if (city == "belgrade" and len(audits) >= MAX_PRIMARY_ITEMS
+                # №25056. Две свежие темы и двадцать готовых перепроверок.
+                # При накоплении проверок отдаём им весь остаток пакета.
+                free = max(0, limit - len(manifest["candidates"]))
+                spare = min(free, SMALL_PASS - len(retry_ids))
+                if (city == "belgrade" and len(audits) >= MIXED_PASS
                         and not manifest.get("media_30m_count")
                         and not manifest.get("early_media_count")
                         and not extra_ids and not heartbeat.get("rejection_audit_deferred")):
-                    capacity = MAX_PRIMARY_ITEMS
-                spare = min(max(0, capacity - len(manifest["candidates"])),
-                            SMALL_PASS - len(retry_ids))
+                    capacity = MAX_PRIMARY_ITEMS if len(audits) >= MAX_PRIMARY_ITEMS else limit
+                    spare = max(0, capacity - len(manifest["candidates"]))
                 occupied = {c["raw_item_id"] for c in manifest["candidates"]}
                 extra_audits = [i for i in due if i in audits and i not in occupied][:spare]
                 if extra_audits:
+                    extended_audits.update(extra_audits[SMALL_PASS - len(retry_ids):])
                     retry_ids.extend(extra_audits)
                     manifest["candidates"].extend(
                         {"raw_item_id": i, "lifecycle_retry": True} for i in extra_audits)
@@ -1033,7 +1036,12 @@ def run_cycle(
                 if position >= SMALL_PASS:
                     if quota_deferred:
                         heartbeat["extension_stop"] = "quota"
-                    elif len(processing_errors) >= SMALL_PASS:
+                    # Сбой аудита может быть передан резерву без исключения.
+                    # Два таких сбоя оставляют дополнительные проверки в очереди.
+                    elif (len(processing_errors) >= SMALL_PASS or (
+                            candidate["raw_item_id"] in extended_audits
+                            and len(heartbeat.get("deferred_audit_ids", []))
+                            + len(heartbeat.get("scheduled_audit_retry_ids", [])) >= 2)):
                         heartbeat["extension_stop"] = "errors"
                     elif monotonic() - stage_started >= review_budget.total_seconds():
                         heartbeat["extension_stop"] = "time"

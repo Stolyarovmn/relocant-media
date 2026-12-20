@@ -39,6 +39,37 @@ def _history_row(
     return post
 
 
+def test_utility_comparisons_only_receive_recent_public_receipts():
+    from relocant_media.services.editorial_products import published_comparisons
+
+    now = datetime.now(UTC)
+    row = dict(published_at=now.isoformat(), status="published", telegram_message_id=40,
+               title="Событие", body="Опубликованный текст", internal="закрытые данные")
+    hidden = [
+        dict(row, status="ready"), dict(row, telegram_message_id=None),
+        dict(row, telegram_message_id=True), dict(row, telegram_message_id=0),
+        dict(row, published_at=(now - timedelta(hours=25)).isoformat()),
+        dict(row, published_at=(now + timedelta(minutes=1)).isoformat()),
+    ]
+    assert published_comparisons([*hidden, row], now=now) == (
+        (now.isoformat(), row["title"], row["body"]),)
+
+
+def test_shorter_retelling_is_a_hint_even_with_different_word_endings():
+    from relocant_media.domain.dedup import related_publications
+
+    heading = "Жители Озёрного и Горного попросили перенести производство"
+    old = ("Жители Озёрного и Горного вышли на протест с требованием перенести "
+           "производство из бывшего депо. Жители уже направили обращение в мэрию.")
+    new = ("Жители Озёрного и Горного провели протест с требованием переноса "
+           "производства из бывшего депо.")
+    title = "Жители Озёрного и Горного попросили перенести предприятие"
+    assert find_repeated_publication(title, new, [(1, heading, old)]) is None
+    related = related_publications(title, new, [("дата", heading, old)] * 3)
+    assert len(related) == 2 and related[0]["body"] == old
+    assert not related_publications(title, new, [("дата", heading, "Другой сюжет")])
+
+
 def test_forty_newer_held_drafts_do_not_hide_published_history(seeded):
     engine, raw_id, _ = seeded
     now = datetime.now(UTC)

@@ -63,6 +63,19 @@ def recent_publications(
     } for post, run in rows for effective in [effective_published_text(post, run)]]
 
 
+def published_comparisons(
+    history: list[dict[str, Any]], *, now: datetime,
+) -> tuple[tuple[str, str, str], ...]:
+    """Только недавние тексты с квитанцией канала, без черновиков и реквизитов."""
+    return tuple(
+        (row["published_at"], row["title"], row["body"])
+        for row in history[:20]
+        if row.get("status") == "published" and type(row.get("telegram_message_id")) is int
+        and row["telegram_message_id"] > 0
+        and now - timedelta(hours=24) <= _publication_time(row["published_at"]) <= now
+    )
+
+
 def published_transport_duplicate(
     history: list[dict[str, Any]], draft: RussianDraft, *, now: datetime,
 ) -> int | None:
