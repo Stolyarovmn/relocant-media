@@ -566,6 +566,39 @@ def test_political_idiom_does_not_mask_literal_impact_in_full_text(db, tail):
     assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
 
 
+@pytest.mark.parametrize(("politics", "title", "detail", "literal"), [
+    (True, "Predsednik kao most političkih promena",
+     "Donosio odluke u teškim situacijama.", " Most na reci je neprohodan."),
+    (False, "Празнична литургија у храму",
+     "Породица је школа вере. Темељи здравог друштва. Наредне недеље.", " Школски час."),
+])
+@pytest.mark.parametrize("tail", ["", "literal", " Pozivaju građane.", " Incident u gradu.",
+                                  " Lekar upozorava.", " U Beogradu.", " Rok ističe sutra.",
+                                  " Nova naredba.", " Prevoz ne radi.", " Otkazan je let."])
+def test_jev_context_requires_matching_label_and_checks_full_text(
+        db, politics, title, detail, literal, tail):
+    raw = news(2, title, detail + " " + LEAD * 9 + (literal if tail == "literal" else tail))
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = MediaPanel(assist=True, cached_only=True)
+    panel.include(MediaItem(2, title, raw.body[:500], NOW + timedelta(hours=5), False, True),
+                  raw, db.get(Source, raw.source_id))
+    digest = panel.items[2][0]
+    panel.confirmed[digest] = panel.fingerprints[2]
+    panel.flags[digest] = False
+    assert 2 not in panel.deferrable
+    if politics:
+        assert 2 not in panel.noise_only
+        panel.screening[digest] = None
+    else:
+        assert 2 not in panel.politics_only
+        panel.noise.add(digest)
+    assert not panel.decisions({2})
+    assert panel.decisions(set())
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
 def test_real_impact_beyond_excerpt_overrides_model(db):
     raw = news(2, body=LEAD * 10 + " Važna izmena saobraćaja.")
     db.add(raw)

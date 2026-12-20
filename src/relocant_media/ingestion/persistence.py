@@ -64,7 +64,8 @@ def _derived_metadata(item: CollectedRawItem) -> tuple[str, str]:
     return canonical_url, content_sha256(item.title, item.body)
 
 
-_DANAS_HEAD = re.compile(r"\A(?:(?:[Ff]oto:? |Izvor: ).{1,160}? )?([0-9]{1,8}) komentara ")
+_DANAS_HEAD = re.compile(
+    r"\A(?:(?:(?:[Ff]oto|FOTO):? |Izvor: ).{1,160}? )?([0-9]{1,8}) komentara ")
 _DANAS_FOOT = re.compile(
     r" ([0-9]{1,8}) komentara Komentari Odustani od odgovora Ostali komentari \(\1\)\Z")
 

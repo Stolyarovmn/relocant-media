@@ -137,6 +137,28 @@ _FILM_WORDS = re.compile(
     r"doneo (?:samo )?reditelj|ovako otvorenog)\b"
 )
 
+# Защитные корни «most», «škol» и «zdrav» многозначны. Уточняем
+# конкретное употребление только после метки Jev. Повторные упоминания
+# и опасные сочетания ниже по тексту проверяются независимо.
+_SPEECH = re.compile(
+    r"\b(?:most (?:ovih )?(?:naglih |politickih )?promena|"
+    r"donosio odluke u teskim situacijama)\b"
+)
+_WORSHIP = re.compile(r"\b(?:liturgij\w*|besed[aeui]|propoved\w*)\b")
+_SERMON = re.compile(r"\b(?:skola vere|temelji zdravog drustva)\b")
+_NEXT_WEEK = re.compile(r"\bnaredne nedelje\b")
+
+
+def _figurative_use(title: str, lead: str, *, speech: bool) -> str:
+    text = title + " " + lead
+    # «На следующей неделе» не является распоряжением (naredba).
+    if (any(r.search(text) for r in (_CIVIC_IMPACT, _CLINICAL, _DISTRICT))
+            or _POLL_ALERT.search(_NEXT_WEEK.sub(" ", text))):
+        return text
+    if speech:
+        return _SPEECH.sub(" ", title) + " " + _SPEECH.sub(" ", lead)
+    return title + " " + _SERMON.sub(" ", lead)
+
 
 def _poll_context(title: str, lead: str) -> str:
     context = _POLL_TERMS.sub(" ", title) + " " + _POLL_TERMS.sub(" ", lead)
@@ -164,6 +186,8 @@ def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = F
         return False
     if politics:
         text = _political_text(title, lead)
+        if _POLITICS.search(title) and _SPEECH.search(text):
+            text = _figurative_use(title, lead, speech=True)
     elif (noise and _POLL.search(title) and _TRUST.search(title)
           and re.search(r"\bbezbednosn\w* institucij", title)):
         text = _poll_context(title, lead)
@@ -181,6 +205,8 @@ def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = F
                 _CIVIC_IMPACT, _POLL_ALERT, _CLINICAL, _SCREENING, _DISTRICT)):
             return False
         text = _FILM_WORDS.sub(" ", title) + " " + _FILM_WORDS.sub(" ", lead)
+    elif noise and _WORSHIP.search(title) and _SERMON.search(lead):
+        text = _figurative_use(title, lead, speech=False)
     if _IMPACT.search(text):
         return False
     if not noise:
