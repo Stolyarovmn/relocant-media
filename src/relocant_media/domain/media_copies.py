@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from datetime import timedelta
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from relocant_media.domain.dedup import EventCandidate
@@ -107,6 +108,77 @@ def same_media_copy(left: EventCandidate, right: EventCandidate, *, jev: bool = 
         return _overlap(_roots(lb), _roots(rb), 6, 0.65)
     return (_overlap(_roots(lb), _roots(rb), 6, 0.85)
             and _shared_passage(lb, rb))
+
+
+def _public_wire_source(row: EventCandidate) -> bool:
+    domain = PUBLIC_MEDIA_HOSTS.get(row.source_id)
+    if not domain:
+        return False
+    try:
+        url = urlsplit(row.url)
+        return (url.scheme == "https" and url.netloc.lower() in (domain, "www." + domain)
+                and not row._is_source_revision)
+    except ValueError:
+        return False
+
+
+def _wire_words(text: str) -> list[str]:
+    # Две подтверждённые опечатки в перепечатках. Только для сравнения,
+    # без приблизительного исправления имён, сумм или исходных цитат.
+    typos = {"ljuidi": "ljudi", "uputsva": "uputstva"}
+    text = re.sub("[„“”«»]", '"', text.casefold())
+    return [typos.get(word, word) for word in re.findall(r"\w+|[^\w\s]", text)]
+
+
+def reviewed_wire_copy(incoming: EventCandidate, previous: EventCandidate) -> bool:
+    """Вся новая заметка уже есть у другого издания. Одного общего абзаца мало."""
+    first, second = incoming.published_at, previous.published_at
+    if (incoming.source_id == previous.source_id or first is None or second is None
+            or first.tzinfo is None or second.tzinfo is None
+            or abs(first - second) > timedelta(hours=6)
+            or not _public_wire_source(incoming) or not _public_wire_source(previous)):
+        return False
+    zone = ZoneInfo("Europe/Belgrade")
+    if first.astimezone(zone).date() != second.astimezone(zone).date():
+        return False
+    new = article_text(incoming.source_id, incoming.body)
+    old = article_text(previous.source_id, previous.body)
+    words, known = _wire_words(new), _wire_words(old)
+    if sum(w.isalpha() for w in words) < 65 or len(set(words)) < 35:
+        return False
+    # В ранее проверенной статье допускаем одну вставку с рекомендациями.
+    # По обе стороны от неё текст новой статьи должен совпасть полностью.
+    if previous.source_id == "media_nova" and "pročitajte" in known:
+        start = known.index("pročitajte")
+        if (known[start:start+3] == ["pročitajte", "još", ":"]
+                and 25 <= start <= len(words) - 15 and words[:start] == known[:start]):
+            for end in range(start + 10, min(start + 120, len(known))):
+                if (known[end-2] in {"hronika", "društvo", "politika", "biznis", "sport",
+                                     "svet", "kultura", "showbiz", "fudbal"}
+                        and known[end-1].isdigit()
+                        and known[end:end+len(words)-start] == words[start:]):
+                    known = known[:start] + known[end:]
+                    break
+    if words != known[:len(words)]:
+        return False
+    # У Nova после последней точки могут остаться короткие теги рубрик.
+    tags = known[len(words):]
+    if tags and (previous.source_id != "media_nova" or len(tags) > 5 or words[-1] != "."
+                 or not all(t.isalpha() and len(t) >= 3 for t in tags)):
+        return False
+    title = incoming.title
+    if incoming.source_id == "media_danas":
+        title = re.sub(r" - (?:Društvo|Ekonomija|Kultura|Sport|Politika|Svet|Beograd)"
+                       r" - Dnevni(?: list Danas)?$", "", title)
+    # Заголовок должен повторять цельную фразу статьи, иногда после имени спикера.
+    speaker, separator, quote = title.partition(":")
+    if separator and (not 1 <= len(speaker.split()) <= 3 or _CHANGE.search(_clean(speaker))
+                      or not set(speaker.casefold().split()) <= set(words)):
+        return False
+    phrase = re.findall(r"\w+", (quote if separator else title).casefold())
+    body = re.findall(r"\w+", new.casefold())
+    return (len(phrase) >= 5 and not _facts(title) and not re.search(r"[?!%€$]", title)
+            and " " + " ".join(phrase) + " " in " " + " ".join(body) + " ")
 
 
 def media_copies(items: Iterable[EventCandidate]) -> dict[int, int]:

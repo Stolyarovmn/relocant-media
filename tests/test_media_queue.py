@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from test_jev_queue import NOW, article, source
 
 from relocant_media.ai import jev_media
-from relocant_media.domain.media_copies import article_text, same_media_copy
+from relocant_media.domain.media_copies import article_text, reviewed_wire_copy, same_media_copy
 from relocant_media.domain.media_triage import MediaItem
 from relocant_media.ops import jev_queue
 from relocant_media.ops.candidates_cli import select_candidates
@@ -51,6 +51,118 @@ def sweep(db, now=NOW):
     result = life.sweep_materials(db, city="belgrade", now=now)
     db.commit()
     return result
+
+
+def wire_pair():
+    title = "Petrović: Posetioci mogu obići novu izložbu u gradskoj biblioteci"
+    lead = ("Direktor Marko Petrović je rekao da posetioci mogu obići novu izložbu "
+            "u gradskoj biblioteci. U velikoj čitaonici deca mogu videti izdanja starih "
+            "knjiga, rukopise i crteže iz privatnih zbirki, uključujući i zbirku muzeja. ")
+    tail = ("Organizatori su pripremili poseban program za najmlađe članove biblioteke. "
+            "Na ulazu u galeriju ljudi mogu dobiti uputstva za obilazak postavke. "
+            "Tokom otvaranja učestvuju učenici srednjih škola i studenti, a o književnosti "
+            "razgovaraju sa gostima poznati novinari i pisci iz raznih gradova.")
+    old = news(2, "Knjige u gradu i radionice za školarce",
+               lead + "Pročitajte još: Najbolje knjige ove godine Kultura 8 "
+               "Najbolji strelci u ligi Fudbal 0 "
+               + tail.replace("ljudi", "ljuidi").replace("uputstva", "uputsva")
+               + " biblioteka pisci")
+    return news(1, title + " - Društvo - Dnevni", lead + tail), old
+
+
+@pytest.mark.parametrize("change", [
+    "extra", "time", "number", "negative", "new_title", "different", "revision",
+    "new_day", "short", "missing_time", "wrong_host", "same_source", "question",
+])
+def test_wire_copy_preserves_new_conditions_and_requires_whole_article(change):
+    new, old = wire_pair()
+    if change == "extra":
+        new.body += " Ulaz je besplatan."
+    elif change == "time":
+        new.title = "Sutra: " + new.title
+    elif change == "number":
+        new.body = new.body.replace("galeriju", "galeriju 2")
+    elif change == "negative":
+        new.body = new.body.replace("ljudi mogu", "ljudi ne mogu")
+    elif change == "new_title":
+        new.title = "Posetioci mogu obići novu izložbu u gradskoj biblioteci do petka"
+    elif change == "different":
+        new.body = new.body.replace("učenici", "roditelji")
+    elif change == "revision":
+        new.url += "?__source_revision=2"
+    elif change == "new_day":
+        new.published_at += timedelta(days=1)
+    elif change == "short":
+        old.body = new.body = new.body[:200]
+    elif change == "missing_time":
+        new.published_at = None
+    elif change == "wrong_host":
+        new.url = "https://private.example/article"
+    elif change == "same_source":
+        old.source_id, old.url = new.source_id, new.url
+    elif change == "question":
+        new.title = new.title.partition(" - ")[0] + "?"
+    assert not reviewed_wire_copy(_candidate(new), _candidate(old))
+
+
+@pytest.mark.parametrize("state", [
+    "sent", "pending", "stale", "unverified", "uncertain", "not_sent", "other_version",
+    "different_post", "tampered", "review_uncertain",
+])
+def test_wire_copy_requires_saved_event_proof_before_first_attempt(db, state):
+    import hashlib
+
+    from test_material_duplicate_review import outcome
+
+    from relocant_media.ai.package import canonical_json
+    from relocant_media.services.editorial import _document, _snapshot_member, reviewed_event_proof
+    from relocant_media.storage.models import Post, Submission
+
+    new, old = wire_pair()
+    assert reviewed_wire_copy(_candidate(new), _candidate(old))
+    assert not reviewed_wire_copy(_candidate(old), _candidate(new))
+    db.add_all([new, old])
+    db.flush()
+    source = db.get(Source, old.source_id)
+    snapshot = _snapshot_member(old, source)
+    result = outcome(_document(old))
+    post = Post(city="belgrade", category="transport", status="human_review",
+                title=result.draft.title, body=result.draft.body, confidence=.95,
+                telegram_message_id=123 if state == "sent" else None)
+    db.add(post)
+    db.flush()
+    payload = result.model_dump(mode="json")
+    payload.update(status="human_review", reason="policy_requires_human_review")
+    if state == "unverified":
+        payload["verification"]["claims"][0]["supported"] = False
+    package = {"raw_item_id": old.id, "outcome": dict(payload)}
+    digest = hashlib.sha256(canonical_json(package).encode()).hexdigest()
+    payload.update(_package=package, _package_sha256=digest)
+    if state == "tampered":
+        package["version"] = 3
+    if state != "not_sent":
+        reviewed_digest = "0" * 64 if state == "other_version" else digest
+        db.add(Submission(kind="owner_editorial_review", status="pending",
+                          telegram_message_id=None if state == "review_uncertain" else 12,
+                          payload={"raw_item_id": old.id,
+                                   "post_id": post.id + int(state == "different_post"),
+                                   "package_sha256": reviewed_digest}))
+    db.add(EditorialRun(raw_item_id=old.id, post_id=post.id, created_at=NOW,
+                        delivery_status=state if state in {"sent", "uncertain"} else "pending",
+                        outcome=payload, evidence={**snapshot, "city": "belgrade",
+                                                   "documents": [snapshot]}))
+    if state == "stale":
+        old.body += " Изменение источника."
+    db.flush()
+    proof = reviewed_event_proof(db, anchor=new, anchor_source=db.get(Source, new.source_id),
+                                 target=old, now=NOW)
+    if state in {"pending", "sent"}:
+        assert proof and proof.kind == ("reviewed" if state == "pending" else "published")
+        data = life.lifecycle_state(db, new.id, now=NOW)
+        assert data["reason"] == "event_duplicate_confirmed" and data["attempts"] == 0
+        assert data["rejection_review"]["duplicate_of_raw_item"] == old.id
+    else:
+        assert proof is None
 
 
 def test_one_queue_slot_and_two_sources_across_retries(db):

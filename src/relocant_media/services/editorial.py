@@ -31,6 +31,7 @@ from relocant_media.domain.dedup import (
     title_similarity,
 )
 from relocant_media.domain.event_facts import conflicting_facts
+from relocant_media.domain.media_copies import reviewed_wire_copy
 from relocant_media.domain.originality import copies_source_text
 from relocant_media.domain.policy import (
     CURRENT_EDITORIAL_RULE_VERSION,
@@ -240,6 +241,23 @@ def _possible_saved_package_match(
         return False
 
 
+def _wire_sent_for_review(session: Session, run: EditorialRun) -> bool:
+    """Неподготовленный черновик не может закрыть новую статью другого издания."""
+    from relocant_media.ai.package import canonical_json
+    from relocant_media.services.material_lifecycle import _owner_reviews
+
+    package, digest = run.outcome.get("_package"), run.outcome.get("_package_sha256")
+    if (not isinstance(package, dict) or package.get("raw_item_id") != run.raw_item_id
+            or not isinstance(package.get("outcome"), dict)
+            or package["outcome"].get("draft") != run.outcome.get("draft")
+            or hashlib.sha256(canonical_json(package).encode()).hexdigest() != digest):
+        return False
+    return any(row.status in ("pending", "approved") and type(row.telegram_message_id) is int
+               and row.telegram_message_id > 0 and row.payload.get("post_id") == run.post_id
+               and row.payload.get("raw_item_id") == run.raw_item_id
+               and row.payload.get("package_sha256") == digest for row in _owner_reviews(session))
+
+
 def reviewed_event_proof(
     session: Session, *, anchor: RawItem, anchor_source: Source, target: RawItem,
     target_source: Source | None = None, run: EditorialRun | None = None,
@@ -283,6 +301,14 @@ def reviewed_event_proof(
     saved_candidates = (tuple(candidate_for(doc, raw_id) for raw_id, doc, _ in documents)
                         if run.evidence.get("city") == anchor_source.city else ())
     saved_match = any(_same_proven_event(anchor_candidate, saved) for saved in saved_candidates)
+    if (not saved_match and (confirmed_send or not transport)
+            and all(policy.city == "belgrade" and policy.source_type == "news_media"
+                    and policy.ownership == "media" and policy.enabled and policy.auto_publish
+                    and not policy.high_risk for policy in (anchor_source, target_source))
+            and len(saved_candidates) == 1 and saved_candidates[0].raw_item_id == target.id
+            and saved_candidates[0].source_id == target_source.id):
+        saved_match = (reviewed_wire_copy(anchor_candidate, saved_candidates[0])
+                       and (confirmed_send or _wire_sent_for_review(session, run)))
     late_place = None
     late_claims_confirmed = False
     if (not saved_match and confirmed_send and post is not None
