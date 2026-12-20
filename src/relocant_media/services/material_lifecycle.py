@@ -35,7 +35,7 @@ from relocant_media.domain.policy import (
     OWNER_DECISION_REASONS,
     SOURCE_REPLACED_REASON,
 )
-from relocant_media.domain.sensitivity import SENSITIVE_TOPIC_REASON
+from relocant_media.domain.sensitivity import SENSITIVE_TOPIC_REASON, sensitive_topic_reason
 from relocant_media.domain.water_bulletin import is_city_water_bulletin
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.sources.registry import load_source_file
@@ -406,6 +406,53 @@ def _wait_for_owner(record: SchedulerRun, *, now: datetime) -> None:
     if record.details.get("next_action") != "owner_approval":
         _set(record, now=now, state="waiting", action="owner_approval",
              reason="waiting_for_owner_approval", next_at=_stamp(record.details["deadline_at"]))
+
+
+def _media_owner_route(
+    session: Session, record: SchedulerRun, raw: RawItem, source: Source,
+    run: EditorialRun, post: Post, *, category: str, now: datetime, fresh: FreshnessDecision,
+) -> bool:
+    """Отдельное решение владельца для городских услуг, школ и экономики из СМИ."""
+    if (category not in {"utilities", "schools", "economy"} or category in HIGH_RISK_CATEGORIES
+            or source.ownership != "media" or source.source_type != "news_media"
+            or not source.auto_publish or source.high_risk or fresh.action != "keep"
+            or run.delivery_status != "pending" or post.category != category
+            or run.outcome.get("status") != "human_review" or post.status != "human_review"
+            or "_rich_delivery" in run.outcome or "_media_delivery" in run.outcome):
+        return False
+    from relocant_media.services.editorial import _snapshot_member
+
+    draft = run.outcome.get("draft")
+    documents = run.evidence.get("documents")
+    if (not isinstance(draft, dict) or (draft.get("title"), draft.get("body"))
+            != (post.title, post.body) or not isinstance(documents, list)
+            or _snapshot_member(raw, source) not in documents
+            or not all(isinstance(doc, dict) and isinstance(doc.get("title"), str)
+                       and isinstance(doc.get("body"), str) for doc in documents)):
+        return False
+    texts = [doc[key] for doc in documents for key in ("title", "body")]
+    if sensitive_topic_reason([*texts, post.title, post.body]):
+        return False
+    if "_package" not in run.outcome:
+        return (run.outcome.get("reason") == "policy_requires_human_review"
+                and _manual_draft_route(session, record, run, post, now=now, fresh=fresh))
+    if run.outcome.get("reason") != "package_requires_review":
+        return False
+    # Используем ту же проверку точной версии, что и перед отправкой владельцу.
+    # Она не отправляет карточку и не создаёт решение.
+    from relocant_media.ai.package import package_facts_scope
+    from relocant_media.services.owner_review import _validated_pending_package
+
+    try:
+        *_, package = _validated_pending_package(session, raw.id, now=now)
+    except ValueError:
+        return False
+    if (package_facts_scope(package) != "ordinary_local"
+            or package.outcome.ranking.category != category or package.event is None
+            or [doc.model_dump(mode="json") for doc in package.event.documents] != documents):
+        return False
+    _wait_for_owner(record, now=now)
+    return True
 
 
 def _manual_draft_route(
@@ -962,6 +1009,10 @@ def _refresh(session: Session, raw_id: int, now: datetime) -> SchedulerRun:
     owner_approved = _owner_approved(session, raw_id, run)
     ranking = (run.outcome if run else {}).get("ranking")
     category = str(ranking.get("category", "")).strip().lower() if isinstance(ranking, dict) else ""
+    if (not owner_approved and run is not None and post is not None
+            and _media_owner_route(session, record, raw, source, run, post,
+                                   category=category, now=now, fresh=fresh)):
+        return record
     if (not owner_approved and run is not None and post is not None
             and run.outcome.get("status") == post.status == "human_review"
             and _reviewable_utility(source, run, post, run.outcome.get("reason"))):
