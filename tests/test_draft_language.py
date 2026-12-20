@@ -1,6 +1,14 @@
 import pytest
 
-from relocant_media.domain.draft_language import draft_language_reason
+from relocant_media.domain.draft_language import draft_language_reason, normalize_draft_letters
+
+
+def test_letter_cleanup_keeps_links_codes_names_and_ambiguous_spellings():
+    keep = ("На Bulevar kralja Aleksandra, у Barič. СУ-27 мурaлы-2 мурaлы.rs "
+            "https://primer.rs/мурaлы @мурaлы #мурaлы дoм Мурaлы мурaлx мурaлoм.")
+    assert normalize_draft_letters(keep) == keep
+    result = normalize_draft_letters("На стене мурaлы, рядом цвeты.")
+    assert result == "На стене муралы, рядом цветы."
 
 
 @pytest.mark.parametrize("body", [

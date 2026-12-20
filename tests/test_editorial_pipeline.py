@@ -119,6 +119,17 @@ def test_verified_medium_risk_item_is_ready_at_high_confidence() -> None:
     assert provider.calls == ["rank", "claims", "verify", "draft"]
 
 
+def test_mixed_letters_fixed_before_review_without_another_model_call() -> None:
+    draft = _draft().model_copy(update={"title": "В Белграде появились мурaлы",
+                                        "body": "На шести стенах появились мурaлы."})
+    provider = FakeProvider({"rank": _ranking(), "claims": _claims(),
+                             "verify": _verification(), "draft": draft})
+    result = _run(provider)
+    assert result.draft == draft.model_copy(update={"title": "В Белграде появились муралы",
+                                                     "body": "На шести стенах появились муралы."})
+    assert provider.calls == ["rank", "claims", "verify", "draft"]
+
+
 def test_only_empty_final_label_is_removed_before_review() -> None:
     for tail in ("\n\nОбъезд: 🚧", "\r\nГде: 📍\r\n", "\nКогда:   ",
                  "\nОбъезд: 🚧 через мост", "\nГде:\nУлица у моста", "\nЦена: 0",

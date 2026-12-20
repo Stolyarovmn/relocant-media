@@ -27,6 +27,16 @@ SERBIAN_ONLY_CYRILLIC = re.compile(r"[јљњћђџЈЉЊЋЂЏ]")
 _SERBIAN_PERFECT = re.compile(
     r"\b(?:[А-Яа-я][а-я]+л[иеа]\s+су|су\s+(?:се\s+)?[а-я]{2,}л[иеа])\b"
 )
+_LOOKALIKES = str.maketrans("aceopxy", "асеорху")
+_MIXED_WORD = re.compile(r"(?<!\S)([а-яё]+)[aceopxy]([а-яё]+)(?=[,.!?…]?(?:\s|$))")
+
+
+def normalize_draft_letters(text: str) -> str:
+    """Один латинский двойник в середине строчного слова до проверки черновика."""
+    # Границы по пробелам сохраняют адреса, ссылки, имена аккаунтов и коды.
+    return _MIXED_WORD.sub(
+        lambda m: m[0].translate(_LOOKALIKES) if len(m[0]) >= 5 else m[0], text,
+    )
 
 
 def serbian_cyrillic_words(text: str) -> list[str]:
