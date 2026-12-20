@@ -216,8 +216,13 @@ def test_jev_does_not_drop_ice_alert_in_lifestyle_section(db, hazard):
     ("Urednik je predstavio nalaze.", False), ("Nove avio-karte.", True),
     ("Објавио је цене авио карата.", True), ("Objavio je da avion kasni.", True),
     ("Sleteo je hidroavion.", True), ("Хидроавион је полетео.", True),
+    ("Aleksej Kišjuhas piše.", False), ("Кишјухас, колумниста.", False),
+    ("Omiljeni slatkiš.", False), ("Деца воле слаткише.", False),
+    ("Kiša u svim krajevima.", True), ("Кишовито јутро.", True),
+    ("Prokišnjava krov.", True), ("Прокишњавање крова.", True),
+    ("Kišjuhas piše o kiši.", True), ("Кишјухас о кишним данима.", True),
 ])
-def test_air_travel_not_confused_with_reporting_verbs(db, lead, protected):
+def test_practical_air_and_weather_context(db, lead, protected):
     raw = news(2, "Istraživanje: kome građani veruju", lead)
     db.add(raw)
     state = sweep(db)
@@ -259,6 +264,47 @@ def test_jev_checks_entire_trust_poll_and_requires_noise_signal(db, tail):
     assert panel.decisions(set()) == {2: ("jev_noise", None, False)}
     assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
     assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
+@pytest.mark.parametrize("tail", [
+    "", " Zatvorena ulica.", " Затворена пијаца.", " Povlačenje proizvoda.",
+    " Kontaminacija hrane.", " Otkriven je alergen.", " Trovanje hranom.",
+    " Povećan rizik.", " Ministarstvo upozorava.", " Lek se izdaje na recept.",
+    " Повучена серија.", " Не ради продавница.", " Nestašica vode.",
+    " Koncert je otkazan.", " Nove dozvole za rad.", " Potvrđena salmonela.",
+])
+def test_jev_cooking_phrases_only_for_noise_and_not_alerts(db, tail):
+    title = "Recept dana za čorbu od povrća"
+    lead = "Sipajte u šerpu i nemojte dozvoliti da provri. " + LEAD * 8
+    raw = news(2, title, lead + " Чувајте два дана у добро затвореној посуди." + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = MediaPanel(assist=True, cached_only=True)
+    panel.include(MediaItem(2, title, lead[:500], NOW + timedelta(hours=4), False, True),
+                  raw, db.get(Source, raw.source_id))
+    digest = panel.items[2][0]
+    panel.confirmed[digest] = panel.fingerprints[2]
+    panel.flags[digest] = False
+    panel.screening[digest] = None
+    assert not panel.decisions(set())
+    panel.screening.clear()
+    panel.noise.add(digest)
+    assert not panel.decisions({2})
+    assert panel.decisions(set()) == {2: ("jev_noise", None, False)}
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
+
+
+@pytest.mark.parametrize(("title", "body"), [
+    ("Recept na papiru", "Držati u zatvorenoj tegli."),
+    ("Uputstvo za stanare", "Vodu iz šerpe držati u zatvorenoj posudi."),
+    ("Recept za ručak", "Rerna je vruća. Ulaz je zatvoren."),
+])
+def test_jev_does_not_assume_a_recipe_from_one_word(db, title, body):
+    raw = news(2, title, body + " " + LEAD)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    assert not evaluated(db, raw).decisions(set())
 
 
 def test_jev_removed_for_all_passes_and_record_preserved(db):

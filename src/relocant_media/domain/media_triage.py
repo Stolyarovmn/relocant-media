@@ -90,6 +90,19 @@ _PERSONAL = re.compile(
 )
 _ICE = re.compile(r"\b(?:poledic|zaledjen|zbog leda\b|na ledu\b|klizav\w* (?:kolovoz|trotoar))")
 
+# В рецепте крышка на банке не означает закрытия объекта. Отступление
+# от проверки возможно лишь для самих оборотов и только при пометке Jev.
+_RECIPE = re.compile(r"\b(?:recept\w*|corba|corbu|supa|supu|kolac\w*|tort[aeu])\b")
+_COOKING = re.compile(r"\b(?:rern\w*|serp\w*|sastojc\w*|provr[ie]\w*|peci)\b")
+_KITCHEN = re.compile(
+    r"\b(?:zatvoren(?:oj|u|e) (?:posud[iue]|tegl[iue]|boc[iue]|kutij[iue])|"
+    r"dozvol(?:iti|ite) da provri)\b"
+)
+_FOOD_ALERT = re.compile(
+    r"\b(?:trovanj|otrov|zaraz|alergen|bakterij|salmonel|listerij|kontamin|"
+    r"opoziv|povlac|povuk|inspekcij|neispravn|zabran|sanitarn|lek\b|lek[aou]\b)"
+)
+
 # Опубликованный опрос доверия и предупреждение об угрозе могут упоминать
 # одни и те же учреждения. Исключаем только выражения из описания опроса.
 _POLL = re.compile(r"\b(?:anketa|istrazivanje|istrazivanja|barometar)\b")
@@ -139,6 +152,12 @@ def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = F
     elif (noise and _ADVICE.search(title) and _WELLBEING.search(title)
           and not _CLINICAL.search(text)):
         text = title + " " + _PERSONAL.sub(" ", lead)
+    elif noise and _RECIPE.search(title) and _COOKING.search(lead):
+        if (_FOOD_ALERT.search(text) or _POLL_ALERT.search(text) or _CLINICAL.search(text)
+                or any(not m.group().startswith(("dana", "noci", "mesec"))
+                       for m in _CIVIC_IMPACT.finditer(text))):
+            return False
+        text = title + " " + _KITCHEN.sub(" ", lead)
     if _IMPACT.search(text):
         return False
     if not noise:

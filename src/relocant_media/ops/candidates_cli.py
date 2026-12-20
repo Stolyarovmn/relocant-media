@@ -229,14 +229,15 @@ def select_candidates(
             r"(?<!\w)(?:" + "|".join(re.escape(alias.casefold()) for alias in locality_names)
             + r")\w*", re.I,
         ) if locality_names else None
-        # В глаголах «objavio», «најавио» сочетание avio не означает авиацию.
-        # Составные названия самолётов вроде hidroavion остаются защищёнными.
+        # «Objavio» не относится к авиации, «slatkiš» и «Kišjuhas» к дождю.
+        # Составные слова hidroavion и prokišnjavanje остаются защищёнными.
         practical = re.compile(
             r"saobrać|prevoz|isklju|bez vode|bez struje|grejanj|letov|otkaz|"
-            r"\bavio|avion|aerodrom|kašnjen|poremećaj|poplav|kiš|vremensk|nevrem|"
+            r"\bavio|avion|aerodrom|kašnjen|poremećaj|poplav|(?:\b|pro)kiš(?!j)|vremensk|nevrem|"
             r"izložb|koncert|festival|vaučer|радов|превоз|искључ|грејањ|"
             r"изложб|концерт|фестивал|отключ|перекры|выставк|рейс|"
-            r"\bавио|авион|аеродром|кашњењ|поплав|киш|непогод|временск|затоп|погод", re.I,
+            r"\bавио|авион|аеродром|кашњењ|поплав|(?:\b|про)киш(?!ј)|непогод|временск|затоп|погод",
+            re.I,
         )
         if locality is not None:
             local_closure_ids = {
