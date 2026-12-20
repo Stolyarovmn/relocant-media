@@ -11,6 +11,7 @@ from relocant_media.ai import jev_media
 from relocant_media.domain.media_copies import article_text, same_media_copy
 from relocant_media.domain.media_triage import MediaItem
 from relocant_media.ops import jev_queue
+from relocant_media.ops.candidates_cli import select_candidates
 from relocant_media.ops.editorial_cycle_observation import _triage_counts
 from relocant_media.ops.jev_queue import MediaPanel
 from relocant_media.ops.primary_cycle import run_cycle
@@ -208,6 +209,56 @@ def test_jev_does_not_drop_ice_alert_in_lifestyle_section(db, hazard):
     assert not panel.decisions(set())
     assert not panel.apply(db, now=NOW, protected=set())
     assert 2 in sweep(db).first_attempt_deadlines
+
+
+@pytest.mark.parametrize(("lead", "protected"), [
+    ("Centar je objavio rezultate.", False), ("Покрет је најавио промену.", False),
+    ("Urednik je predstavio nalaze.", False), ("Nove avio-karte.", True),
+    ("Објавио је цене авио карата.", True), ("Objavio je da avion kasni.", True),
+    ("Sleteo je hidroavion.", True), ("Хидроавион је полетео.", True),
+])
+def test_air_travel_not_confused_with_reporting_verbs(db, lead, protected):
+    raw = news(2, "Istraživanje: kome građani veruju", lead)
+    db.add(raw)
+    state = sweep(db)
+    panel = MediaPanel(assist=True, cached_only=True)
+    select_candidates(db, city="belgrade", since=NOW-timedelta(days=1), until=NOW,
+                      limit=30, newest_first=True, prioritize_expiring=True, expanded_pass=True,
+                      freshness_timezone="Europe/Belgrade", media_panel=panel,
+                      first_attempt_deadlines=state.first_attempt_deadlines)
+    assert 2 in panel.items
+    assert (2 not in panel.movable) == protected
+
+
+@pytest.mark.parametrize("tail", [
+    "", " Pokrenuta je evakuacija.", " Danas je objavljena pretnja.",
+    " Полиција је упозорила грађане.", " Hitno saopštenje.", " Menja se red vožnje.",
+    " Na snazi su nove mere.", " Došlo je do napada.", " Vazdušna opasnost.",
+    " Promenjena je bezbednosna situacija.", " Prekid snabdevanja.",
+])
+def test_jev_checks_entire_trust_poll_and_requires_noise_signal(db, tail):
+    title = "Истраживање: Коме грађани верују у безбедносним институцијама"
+    lead = ("Najviše poverenja imaju u bezbednosne institucije. Rezultati bezbednosnog "
+            "barometra. Centar za bezbednosne studije. Bezbednosne snage i policija su "
+            "na vrhu liste. Percepcije ukupne bezbednosne situacije pre godinu dana. "
+            "Među pretnjama koje ih najviše brinu ispitanici navode korupciju. " + LEAD * 6)
+    raw = news(2, title, lead + tail)
+    db.add(raw)
+    assert 2 in sweep(db).first_attempt_deadlines
+    panel = MediaPanel(assist=True, cached_only=True)
+    panel.include(MediaItem(2, title, lead[:500], NOW + timedelta(hours=4), False, True),
+                  raw, db.get(Source, raw.source_id))
+    digest = panel.items[2][0]
+    panel.confirmed[digest] = panel.fingerprints[2]
+    panel.flags[digest] = False
+    panel.screening[digest] = None
+    assert not panel.decisions(set())
+    panel.screening.clear()
+    panel.noise.add(digest)
+    assert not panel.decisions({2})
+    assert panel.decisions(set()) == {2: ("jev_noise", None, False)}
+    assert panel.apply(db, now=NOW, protected=set()) == (set() if tail else {2})
+    assert (2 in sweep(db).first_attempt_deadlines) == bool(tail)
 
 
 def test_jev_removed_for_all_passes_and_record_preserved(db):
