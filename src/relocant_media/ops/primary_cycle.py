@@ -961,13 +961,22 @@ def run_cycle(
                     quota_candidates = _reserve_candidates(
                         pool, batch, manifest["candidates"], deadlines)
             # Сначала весь обычный отбор, включая срочные темы и исправления.
-            # Свободные места в конце не меняют первые пять и не расширяют пакет.
-            spare = min(limit - len(manifest["candidates"]), SMALL_PASS - len(retry_ids))
-            if (spare > 0 and rejection_audits and len(retry_ids) == lifecycle_retry_slots == 2
+            # Сначала используем все назначенные места СМИ. Перепроверки
+            # могут занять только свободный хвост, без вытеснения новостей.
+            if (len(manifest["candidates"]) < MAX_PRIMARY_ITEMS
+                    and rejection_audits and len(retry_ids) == lifecycle_retry_slots == 2
                     and limit == MIXED_PASS and extend_media and preselect is not None
                     and allowed is None and not submissions_only and (close_window or queue_only)
                     and heartbeat["batch_preselection"].get("status") in ("ranked", "not_needed")):
-                audits = rejection_audits()
+                audits = rejection_audits().intersection(due)
+                capacity = limit
+                if (city == "belgrade" and len(audits) >= MAX_PRIMARY_ITEMS
+                        and not manifest.get("media_30m_count")
+                        and not manifest.get("early_media_count")
+                        and not extra_ids and not heartbeat.get("rejection_audit_deferred")):
+                    capacity = MAX_PRIMARY_ITEMS
+                spare = min(max(0, capacity - len(manifest["candidates"])),
+                            SMALL_PASS - len(retry_ids))
                 occupied = {c["raw_item_id"] for c in manifest["candidates"]}
                 extra_audits = [i for i in due if i in audits and i not in occupied][:spare]
                 if extra_audits:

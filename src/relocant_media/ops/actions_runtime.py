@@ -1210,6 +1210,11 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
                   "isolated_format_error" if primary["scope"] == "material_format"
                   else "isolated_material_error")
     if available < SMALL_PASS:
+        # Решение об одном смешанном проходе принимает completed_recheck
+        # после дополнительной сверки состава, журнала и результата резерва.
+        if (series and recheck and reason in ("backlog", "recovered_gemini_5xx")
+                and queue_cadence.audit_backlog_after_recheck(report)):
+            return True, reason
         # Небольшая очередь сама по себе не требует ещё одного прохода.
         local_due = report.get("remaining_local_deadline_count")
         if (not claims_recovered and not audit_recovered and failed_id is None
