@@ -90,6 +90,29 @@ _PERSONAL = re.compile(
 )
 _ICE = re.compile(r"\b(?:poledic|zaledjen|zbog leda\b|na ledu\b|klizav\w* (?:kolovoz|trotoar))")
 
+# Опубликованный опрос доверия и предупреждение об угрозе могут упоминать
+# одни и те же учреждения. Исключаем только выражения из описания опроса.
+_POLL = re.compile(r"\b(?:anketa|istrazivanje|istrazivanja|barometar)\b")
+_TRUST = re.compile(r"\b(?:veruj\w*|poverenj\w*)\b")
+_POLL_TERMS = re.compile(
+    r"\b(?:bezbednosn\w* (?:institucij\w*|studij\w*|barometr\w*|barometar)|"
+    r"percepcij\w* (?:ukupne )?bezbednosne situacije|"
+    r"bezbednosne snage(?= (?:\w+ ){0,5}(?:su |je )?na vrhu liste)|"
+    r"policija(?= (?:su |je )?na vrhu liste)|"
+    r"pretnjama koje (?:ih|ispitanike|gradjane) najvise brinu|pre godinu dana)\b"
+)
+_POLL_ALERT = re.compile(
+    r"\b(?:alarm|hitn|pucnj|eksploz|hapse|uhapse|sukob|izbod|stradal|ubij|"
+    r"zabran|nared|operacij|pozivaju|pozvala|pozvao|mere\b|merama\b|red voznje|radno vreme)"
+)
+
+
+def _poll_context(title: str, lead: str) -> str:
+    context = _POLL_TERMS.sub(" ", title) + " " + _POLL_TERMS.sub(" ", lead)
+    if _CIVIC_IMPACT.search(context) or _POLL_ALERT.search(context) or _CLINICAL.search(context):
+        return title + " " + lead
+    return context
+
 
 def _political_text(title: str, lead: str) -> str:
     # Не образуем оборот на границе заголовка и статьи. Новое употребление
@@ -110,6 +133,9 @@ def can_defer_media(row: "MediaItem", *, noise: bool = False, politics: bool = F
         return False
     if politics:
         text = _political_text(title, lead)
+    elif (noise and _POLL.search(title) and _TRUST.search(title)
+          and re.search(r"\bbezbednosn\w* institucij", title)):
+        text = _poll_context(title, lead)
     elif (noise and _ADVICE.search(title) and _WELLBEING.search(title)
           and not _CLINICAL.search(text)):
         text = title + " " + _PERSONAL.sub(" ", lead)
