@@ -1378,7 +1378,7 @@ def test_retry_tail_stays_out_of_first_attempts_and_counts_once(queue, tmp_path,
 
 @pytest.mark.parametrize(("extra", "fresh", "status", "spare"), [
     (False, 4, "ranked", 2), (True, 4, "not_needed", 2),
-    (False, 0, "not_needed", 3), (True, 6, "ranked", 0),
+    (False, 0, "not_needed", 8), (True, 6, "ranked", 0),
     (True, 3, "fallback", 0),
 ])
 def test_spare_slots_only_take_live_audits_after_regular_selection(
@@ -1417,7 +1417,7 @@ def test_spare_slots_only_take_live_audits_after_regular_selection(
 
 
 @pytest.mark.parametrize(("count", "fresh", "extra"), [
-    (9, 6, 0), (10, 6, 2), (14, 5, 3), (14, 4, 3),
+    (9, 6, 0), (10, 6, 2), (14, 5, 3), (14, 4, 4), (10, 2, 6), (9, 3, 3),
 ])
 def test_audits_use_only_spare_space_at_end_of_mixed_pass(
     queue, tmp_path, count, fresh, extra,
@@ -1450,6 +1450,53 @@ def test_audits_use_only_spare_space_at_end_of_mixed_pass(
     assert result.get("spare_audit_count", 0) == extra
     assert result["remaining_audit_count"] == count - 2 - extra
     assert len(seen) <= 10
+
+
+@pytest.mark.parametrize("stop,expected", [
+    ("none", 10), ("one_error", 10), ("two_errors", 7), ("time", 7), ("quota", 7),
+])
+def test_mixed_pass_fills_audit_backlog_without_claiming_stopped_tail(
+    queue, tmp_path, monkeypatch, stop, expected,
+):
+    # №25056. Заняты два места повторов и два места СМИ. Остальные шесть
+    # доступны только проверкам отказов и только пока хватает времени.
+    engine, process = queue
+    with Session(engine) as session:
+        ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
+    due, fresh = ids[:10], ids[10:]
+    seen = []
+    elapsed = [0]
+    monkeypatch.setattr("relocant_media.ops.primary_cycle.monotonic", lambda: elapsed[0])
+
+    def handle(key):
+        seen.append(key)
+        if stop == "time" and len(seen) == 7:
+            elapsed[0] = 600
+        if stop == "quota" and len(seen) == 7:
+            return {"status": "quota_deferred"}
+        if (stop == "one_error" and len(seen) == 5
+                or stop == "two_errors" and len(seen) in (5, 6)):
+            return {"status": "waiting_fallback", "reason": "rejection_audit_model_unavailable"}
+        return process(key)
+
+    result = run_cycle(
+        engine, city="belgrade", output=tmp_path / "mixed", now=NOW,
+        ingest=lambda: {**ingest_ok(), "queue_only": True}, close_window=False,
+        process=handle, limit=8, extend_media=True,
+        lifecycle_due=lambda: ([k for k in due if k not in seen], set(due)),
+        rejection_audits=lambda: set(due),
+        preselect=lambda pool, n: (pool[:n], {"status": "not_needed"}),
+    )
+    assert len(seen) == len(set(seen)) == expected
+    assert seen[:2] == due[:2] and set(seen[2:4]) == set(fresh)
+    assert seen[4:] == due[2:expected-2]
+    assert result["spare_audit_count"] == 6
+    assert result["remaining_audit_count"] == len(ids) - expected
+    if expected < 10:
+        assert result["extension_stop"] == ("errors" if stop == "two_errors" else stop)
+        assert result["extension_deferred_count"] == 10 - expected
+    else:
+        assert "extension_stop" not in result
 
 
 def test_correction_cannot_escape_allowed_scope(queue, tmp_path):
