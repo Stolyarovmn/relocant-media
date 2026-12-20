@@ -1833,9 +1833,11 @@ def _short_quota(quota: dict[str, Any]) -> bool:
 
 def _format_then_quota_settled(report: dict[str, Any], calls: list[Any],
                                hosted: dict[str, Any], tasks: dict[int, list[str]]) -> bool:
-    """Короткий 429 после локальной ошибки. Допускается только проба по другим темам."""
+    """После короткого 429 проверяем только другие темы, без нового резерва."""
+    limited = hosted.get("status") == "budget_or_provider_unavailable"
+    deferred = verified_deferred_media(report, paused=False)
     if (not tasks or report.get("extension_stop") != "quota"
-            or len(verified_deferred_media(report, paused=False)) < LARGE_QUEUE
+            or len(deferred) < (2 if limited else LARGE_QUEUE)
             or any(report.get(k) for k in ("lifecycle_fallback_ids", "flight_review_ids",
                                            "error_media_tail_ids", "deferred_audit_ids",
                                            "scheduled_audit_retry_ids", "quota_spare_ids"))):
@@ -1850,15 +1852,44 @@ def _format_then_quota_settled(report: dict[str, Any], calls: list[Any],
             or report["quota_deferred_count"] != len(offered)):
         return False
     full = report["batch_preselection"]["full_review_ids"]
-    # Пропуск возможен только до обращения к резерву и только среди тем,
-    # до которых ещё не дошёл Gemini. Обе ошибки должны получить решение.
+    # Пропуск возможен только среди тем, до которых ещё не дошёл Gemini.
+    # У каждой ошибки основного прохода должно быть подтверждённое решение.
     missing = set(offered) - tasks.keys()
     if (len(done + failed + offered) != len(full) or set(done + failed + offered) != set(full)
-            or len(missing) > 1 or tasks.keys() != set(failed + offered) - missing
-            or not _complete_reserve(hosted, tasks, invalid=next(iter(missing), None))):
+            or tasks.keys() != set(failed + offered) - missing):
+        return False
+    if limited:
+        # №24943. Часть очереди числится за остановленным пакетом. Проверяем
+        # точное разделение, но всю прежнюю группу исключаем из нового отбора.
+        count = len(failed + offered)
+        sizes = hosted.get("packet_sizes")
+        available = available_events(report)
+        if (not missing or hosted.get("stop_reason") != "call_budget"
+                or hosted["model_calls"] + MIN_CALLS_TO_START <= MAX_CALLS
+                or type(hosted.get("not_started_count")) is not int
+                or hosted["not_started_count"] != len(missing)
+                or hosted.get("omitted") != {str(k): "reserve_stopped" for k in missing}
+                or sizes != [min(5, count - i) for i in range(0, count, 5)]
+                or any(type(n) is not int for n in sizes)
+                or available is None or available < len(deferred)
+                or len(deferred) + len(missing) < SMALL_PASS
+                or report.get("outage_media_ids") or report.get("recheck_spare_ids")):
+            return False
+    elif (len(missing) > 1
+          or not _complete_reserve(hosted, tasks, invalid=next(iter(missing), None))):
         return False
     for row in hosted["materials"]:
         sequence = tasks[row["raw_item_id"]]
+        if limited:
+            if row.get("failure_step") or row.get("error_type") or row.get("retry_released"):
+                return False
+            if (row.get("status") == row.get("lifecycle_state") == "ready"
+                    and row.get("lifecycle_reason") == "reviewed_ready"
+                    and row.get("reason") == "package_independently_reviewed"
+                    and sequence[0] == "rank"
+                    and {"claims", "verify", "draft"} <= set(sequence)
+                    and sequence[-2:] == ["independent_facts", "independent_utility"]):
+                continue
         repair = (row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting"
                   and row.get("reason") == row.get("lifecycle_reason")
                   and row.get("reason") in (
@@ -1873,8 +1904,33 @@ def _format_then_quota_settled(report: dict[str, Any], calls: list[Any],
             and sum(c["task"] == "batch_preselect" for c in primary) == 1
             and all(c.get("status") == "completed" and not c.get("error_phase")
                     for c in primary[:-1])
-            and primary[-1]["task"] == "rank" and primary[-1].get("status") == "failed"
+            and primary[-1]["task"] in (("rank", "claims", "verify", "draft")
+                                        if limited else ("rank",))
+            and primary[-1].get("status") == "failed"
             and primary[-1].get("error_phase") == "http_error_429")
+
+
+def _short_quota_after_limit(report: dict[str, Any], calls: list[Any],
+                              quota: dict[str, Any] | None) -> bool:
+    """Одна короткая пауза при разборе, возможно после одной ошибки формата."""
+    hosted = report.get("hosted_gpt_fallback")
+    errors = report.get("processing_errors")
+    if (not isinstance(hosted, dict) or hosted.get("status") != "budget_or_provider_unavailable"
+            or not isinstance(quota, dict) or not _short_quota(quota)
+            or not 0 < len(calls) < 200 or not isinstance(hosted.get("materials"), list)
+            or not all(isinstance(r, dict) for r in hosted["materials"])
+            or not isinstance(errors, list) or len(errors) not in (1, 2)
+            or not all(isinstance(e, dict) and type(e.get("raw_item_id")) is int
+                       and e["raw_item_id"] > 0 for e in errors)
+            or errors[-1].get("error_type") != "GeminiWorkerError"
+            or errors[-1].get("error_phase") != "http_error_429"
+            or errors[-1].get("scope") is not None):
+        return False
+    if len(errors) == 2 and (errors[0].get("scope") != "material_format"
+                             or errors[0].get("error_type") != "StructuredOutputError"
+                             or errors[0].get("error_phase")):
+        return False
+    return _format_then_quota_settled(report, calls, hosted, _reserve_tasks(hosted, calls))
 
 
 def recheck_gate(report: dict[str, Any], calls: list[Any],
@@ -1885,6 +1941,8 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
     if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
             or report.get("scope_limited") or report.get("submissions_only")):
         return "scope"
+    if _short_quota_after_limit(report, calls, quota):
+        return "quota_tail_settled"
     if (available_events(report) or 0) < LARGE_QUEUE:
         return "small_queue"
     if not 0 < len(calls) < 200:

@@ -144,7 +144,11 @@ def test_wait_and_restart_follow_a_new_main_after_verification(monkeypatch):
     assert dispatch.call_count == 1
 
 
-def test_pending_ci_exhausts_a_single_budget(monkeypatch):
+@pytest.mark.parametrize("mode,limit", [
+    ("editorial", 540), ("auto", 540), ("intake", 360), ("digest", 360),
+    ("fallback-preview", 360),
+])
+def test_pending_ci_exhausts_a_single_budget(monkeypatch, mode, limit):
     clock = [0.0]
 
     def sleep(seconds):
@@ -156,9 +160,24 @@ def test_pending_ci_exhausts_a_single_budget(monkeypatch):
     monkeypatch.setattr(start, "ci_status", Mock(return_value="ci_pending"))
     dispatch = Mock()
     monkeypatch.setattr(start.subprocess, "run", dispatch)
-    assert start.restart(REPO, mode="auto", source_run="456") == "ci_pending"
-    assert clock[0] == 360
+    assert start.restart(REPO, mode=mode, source_run="456") == "ci_pending"
+    assert clock[0] == limit
     dispatch.assert_not_called()
+
+
+def test_editorial_waits_for_exact_ci_after_sixth_minute_and_dispatches_once(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(start.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(start.time, "sleep", lambda n: clock.__setitem__(0, clock[0] + n))
+    monkeypatch.setattr(start, "main_sha", Mock(return_value=NEW))
+    monkeypatch.setattr(start, "ci_status", lambda repo, sha: (
+        "ready" if sha == NEW and clock[0] >= 450 else "ci_pending"))
+    monkeypatch.setattr(start, "already_scheduled", Mock(return_value=False))
+    dispatch = Mock()
+    monkeypatch.setattr(start.subprocess, "run", dispatch)
+    assert start.restart(REPO, mode="editorial", source_run="456") == "dispatched"
+    assert clock[0] == 450
+    dispatch.assert_called_once()
 
 
 @pytest.mark.parametrize(("mode", "blob", "cycle", "expected"), [

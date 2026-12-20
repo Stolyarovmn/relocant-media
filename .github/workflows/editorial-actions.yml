@@ -323,7 +323,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 11
     permissions:
       actions: write
       contents: read

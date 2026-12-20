@@ -1858,6 +1858,104 @@ def _busy_report(count=30):
             "remaining_eligible_count": count, "gpt_deferred_count": 0}
 
 
+def _small_quota_group():
+    # №24943. Два отказа проверены, один новый материал разобран. Формат
+    # фактов и 429 на черновике, после них четыре решения GPT и три пропуска.
+    report = _busy_report(4)
+    batch = dict(status="ranked", full_review_ids=list(range(1, 11)),
+                 selected_ids=[4, 5, 6, 7, 8], protected_ids=[3], media_extension_ids=[9, 10],
+                 submitted_count=11, deferred_ids=[11, 12, 13, 14])
+    errors = [dict(raw_item_id=4, error_type="StructuredOutputError", scope="material_format"),
+              dict(raw_item_id=5, error_type="GeminiWorkerError", error_phase="http_error_429")]
+    calls = [dict(provider="gemini", status="completed", task=task)
+             for task in ("batch_preselect", "audit_rejection", "audit_rejection", "rank", "rank",
+                          "claims", "verify", "draft", "independent_facts", "independent_facts",
+                          "rank", "rank", "claims", "verify", "draft")]
+    calls[-1].update(status="failed", error_phase="http_error_429")
+    rows = []
+    hosted = dict(status="budget_or_provider_unavailable", packet_sizes=[5, 2], model_calls=19,
+                  stop_reason="call_budget", not_started_count=3,
+                  omitted={str(i): "reserve_stopped" for i in (7, 8, 9)}, materials=rows)
+    base = ["rank", "claims", "verify", "draft"]
+    reviews = ["independent_facts", "independent_utility"]
+    repair = ["repair_draft", *reviews]
+    offset = 0
+    for key, status, reason, state, why, tasks in (
+        (4, "human_review", "package_requires_review", "waiting", "package_requires_review",
+         base + repair * 2),
+        (5, "ready", "package_independently_reviewed", "ready", "reviewed_ready", base + reviews),
+        (6, "skipped", "ranking_rejected", "blocked", "fallback_editorial_rejection", ["rank"]),
+        (10, "human_review", "selection_brief_missing", "blocked",
+         "separate_publication_approval_required", ["rank", "rank"]),
+    ):
+        rows.append(dict(raw_item_id=key, status=status, reason=reason, lifecycle_state=state,
+                         lifecycle_reason=why, call_count=len(tasks), call_offset=offset,
+                         settled_for_queue=state != "ready"))
+        offset += len(tasks)
+        calls.extend(dict(provider="openai", status="completed", task=task) for task in tasks)
+    report.update(batch_preselection=batch, processing_errors=errors,
+                  processed_raw_item_ids=[1, 2, 3], extension_stop="quota",
+                  quota_fallback_count=5, quota_deferred_count=5,
+                  quota_fallback_ids=[6, 10, 8, 7, 9], hosted_gpt_fallback=hosted)
+    return report, calls, {"reports": [{"retry_seconds": 56.0}]}
+
+
+def test_probe_only_new_media_after_short_quota_and_call_limit(tmp_path):
+    report, calls, quota = _small_quota_group()
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    now = datetime.now(UTC)
+    ready = {"last_editorial_at": now.isoformat(), "finished_at": now.isoformat()}
+    assert runtime._schedule_queue(ready, tmp_path, queue_only=False, calls=calls,
+                                   quota=quota) == (True, "primary_probe_after_decisions")
+    series = ready["queue_series"]
+    assert series == dict(kind="primary_probe", full=now.isoformat(), last=now.isoformat(),
+                          done=0, isolated=False)
+    intake = now + timedelta(minutes=5)
+    due = runtime.queue_cadence.series_due
+    assert not due(series, now, intake, now + timedelta(minutes=9))
+    assert due(series, now, intake, now + timedelta(minutes=10))
+    assert not due(series, now, intake, now + timedelta(minutes=22))
+    assert not due({**series, "done": 1}, now, intake, now + timedelta(minutes=15))
+    assert not runtime.queue_cadence.reserve_target(report, calls)
+
+
+def test_probe_refuses_uncertain_quota_or_budget_or_unfinished_material():
+    report, calls, quota = _small_quota_group()
+    gate = runtime.queue_cadence.recheck_gate
+    batch = report["batch_preselection"]
+    hosted = report["hosted_gpt_fallback"]
+    rows = hosted["materials"]
+    for bad in (None, {}, {"reports": []}, {"reports": [{"retry_seconds": 601}]},
+                {"reports": [{"retry_seconds": 1, "limits": [{"period": "day"}]}]}):
+        assert gate(report, calls, bad) == "small_queue"
+    for obj, key, value in (
+        (report, "queue_only", True), (report, "remaining_eligible_count", 3),
+        (report, "quota_fallback_ids", [6, 7, 8, 9, 9]), (report, "deferred_audit_ids", [2]),
+        (batch, "deferred_ids", [10, 11, 12, 13]), (report, "processed_raw_item_ids", [1, 2, 4]),
+        (hosted, "omitted", {"7": "reserve_stopped"}), (hosted, "not_started_count", 2),
+        (hosted, "packet_sizes", [5, 1]), (hosted, "stop_reason", "time_budget"),
+        (rows[0], "settled_for_queue", False), (rows[1], "lifecycle_reason", "processing_error"),
+        (rows[1], "call_offset", 9), (rows[-1], "raw_item_id", 5),
+        (calls[14], "task", "repair_draft"), (calls[14], "error_phase", "http_error_5xx"),
+        (calls[-1], "status", "failed"), (calls[7], "status", "failed"),
+        (report["processing_errors"][0], "scope", "other"),
+    ):
+        old = obj.get(key)
+        obj[key] = value
+        assert gate(report, calls, quota) != "quota_tail_settled", key
+        obj[key] = old
+
+
+def test_short_quota_only_accepts_accounted_unclaimed_positions():
+    report, calls, quota = _small_quota_group()
+    report["processing_errors"] = report["processing_errors"][1:]
+    report["quota_fallback_ids"].append(4)
+    report["quota_fallback_count"] = report["quota_deferred_count"] = 6
+    assert runtime.queue_cadence.recheck_gate(report, calls, quota) == "quota_tail_settled"
+    report["hosted_gpt_fallback"]["omitted"]["8"] = "candidate_invalid"
+    assert runtime.queue_cadence.recheck_gate(report, calls, quota) == "small_queue"
+
+
 def test_fresh_probe_after_format_and_short_quota_with_skipped_candidate(tmp_path):
     # №24745. Одна не взятая в резерв тема не отменяет проверку следующих двадцати.
     report = _busy_report(20)
