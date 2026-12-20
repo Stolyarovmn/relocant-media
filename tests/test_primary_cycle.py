@@ -1816,9 +1816,11 @@ def test_primary_records_exhausted_attempts_without_requesting_gpt_again(queue, 
         assert _fallback_required({**report, **change})
 
 
-@pytest.mark.parametrize("quota,probe", [
-    (False, False), (True, False), (True, True), (False, True)])
-def test_first_only_probe_excludes_previous_errors_and_quota_tail(queue, tmp_path, quota, probe):
+@pytest.mark.parametrize("quota,probe,ranked", [
+    (False, False, False), (True, False, False), (True, True, False),
+    (False, True, False), (False, True, True)])
+def test_first_only_probe_excludes_previous_errors_and_quota_tail(
+        queue, tmp_path, quota, probe, ranked):
     engine, process = queue
     with Session(engine) as session:
         ids = list(session.scalars(select(RawItem.id).order_by(RawItem.id)))
@@ -1834,6 +1836,11 @@ def test_first_only_probe_excludes_previous_errors_and_quota_tail(queue, tmp_pat
                              "processing_errors": errors[1:] if probe else errors,
                              "quota_fallback_ids": [ids[2]],
                              "batch_preselection": {"full_review_ids": ids[:3]}}
+        elif ranked:
+            prior.details = {**prior.details, "queue_first": False, "queue_only": False,
+                             "processing_errors": [{"raw_item_id": ids[1]}],
+                             "batch_preselection": {"status": "ranked",
+                                                    "full_review_ids": ids[:3]}}
         elif probe:
             prior.details = {**prior.details, "queue_first": False, "queue_only": False,
                              "processing_errors": [{"raw_item_id": ids[1]}],
