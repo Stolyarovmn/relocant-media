@@ -103,6 +103,8 @@ def test_profile_selection_passes_verified_warning_and_recent_history() -> None:
     assert "совпадение одного счёта" in rank["system_instruction"]
     assert "предполагаемого низкого охвата" in rank["system_instruction"]
     draft = json.loads(provider.requests[-1]["prompt"])
+    fields = provider.requests[-1]["response_schema"]["properties"]
+    assert "Продолжи заголовок" in fields["body"]["description"]
     assert draft["selection"] == {"rubric_id": "city_changes", "locality": "city",
                                   "value_kind": "action"}
     assert draft["claims"] == [_claims().claims[0].model_dump(mode="json")]

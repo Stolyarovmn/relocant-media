@@ -33,6 +33,9 @@ BUREAUCRATESE: dict[str, re.Pattern[str]] = {
     "в целях": re.compile(r"\bв\s+целях\b", re.IGNORECASE),
     "является": re.compile(r"\bявля(?:ется|ются)\b", re.IGNORECASE),
     "будет приостановлен": re.compile(r"\bбуд(?:ет|ут)\s+приостановлен\w*", re.IGNORECASE),
+    "будет прекращено движение": re.compile(
+        r"\bбуд(?:ет|ут)\s+прекращен[оы]\s+движение\b", re.IGNORECASE),
+    "центр притяжения": re.compile(r"\bцентр(?:ом|а|у|е)?\s+притяжения\b", re.IGNORECASE),
 }
 
 
@@ -40,6 +43,19 @@ def opening_code(body: str) -> str | None:
     """Возвращает только фиксированный код начала. Сам текст не копируем."""
     opening = _OPENING.match(body)
     return opening.lastgroup if opening else None
+
+
+def _headline_overlap(title: str, body: str) -> bool:
+    """Подсказка по совпадению слов. Повтор названий и условий бывает необходим."""
+    first = re.split(r"[\n!?…]|\.(?!\d)", body.strip(), maxsplit=1)[0]
+
+    def words(text: str) -> set[str]:
+        return {word for word in _WORD.findall(_URL.sub(" ", text.casefold().replace("ё", "е")))
+                if len(word) >= 3 and not word.isdigit()}
+
+    headline, lead = words(title), words(first)
+    common = len(headline & lead)
+    return common >= 3 and 2 * common >= len(headline)
 
 
 def count_words(text: str) -> int:
@@ -65,9 +81,10 @@ class StyleFlags:
     long_paragraphs: int
     bureaucratese: dict[str, int] = field(default_factory=dict)
     opening: str | None = None
+    headline_overlap: bool = False
 
 
-def lint(body: str, word_range: tuple[int, int]) -> StyleFlags:
+def lint(body: str, word_range: tuple[int, int], *, title: str = "") -> StyleFlags:
     """Flags for one post body. Short accurate posts are allowed by the matrix:
     ``under_range`` is a hint to look, not a defect."""
     low, high = word_range
@@ -80,4 +97,5 @@ def lint(body: str, word_range: tuple[int, int]) -> StyleFlags:
     return StyleFlags(words=words, word_range=word_range, over_range=words > high,
                       under_range=words < low, long_paragraphs=long_paragraphs,
                       opening=opening_code(body),
+                      headline_overlap=bool(title) and _headline_overlap(title, body),
                       bureaucratese={name: count for name, count in found.items() if count})
