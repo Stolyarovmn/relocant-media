@@ -134,7 +134,7 @@ class _ReferenceResponse(_Response):
         )
 
 
-def _retry_with_references(
+def _review_with_references(
     provider: StructuredAIProvider, instructions: str, payload: dict[str, Any],
     article: EvidenceDocument, quotes: tuple[str, ...],
 ) -> _FactsResponse:
@@ -149,14 +149,16 @@ def _retry_with_references(
     raw = provider.generate_json(
         task="independent_facts",
         system_instruction=instructions + REFERENCE_COVERAGE_INSTRUCTION + (
-            " Для этого повтора действует короткая форма ответа. Вместо копирования "
+            " Для этой проверки действует короткая форма ответа. Вместо копирования "
             "citations выбери для каждого сегмента quote_ids из quote_catalog. "
             "Коды Q1, Q2 и далее обозначают дословные цитаты единственной статьи. "
             "У каждого указанного claim_id должна быть своя подтверждающая цитата "
             "именно из этого claim. Сверь её со статьёй. Если доказательств нет, "
             "верни пустой quote_ids, unsupported и не одобряй текст. Не добавляй "
             "citations, policy_version и linked_update_check. Точный текст каждого "
-            "фрагмента, оценка, область риска, причины и флаги по-прежнему обязательны."
+            "фрагмента, оценка, область риска, причины и флаги по-прежнему обязательны. "
+            "Сохрани коды из схемы без перевода. В field укажи title или body, "
+            "в assessment — supported, unsupported или uncertain."
         ),
         prompt=canonical_json({**payload, "quote_catalog": {
             key: citation.quote for key, citation in catalog.items()}}),
@@ -254,14 +256,25 @@ def _ask_review(
         )
         return response_model.model_validate_json(raw)
 
+    package = payload.get("package", {})
+    can_reference = (role == "facts" and bool(quotes) and not package.get("linked_update")
+                     and "coverage_correction" not in payload)
+    # На подготовке к согласованию сначала просим указатели на проверенные
+    # цитаты. При ошибке формата остаётся один повтор по полной схеме.
+    compact_first = (can_reference and article is not None
+                     and package.get("outcome", {}).get("reason") == "owner_review_candidate")
     try:
+        if compact_first and article is not None:
+            return _review_with_references(provider, instructions, payload, article, quotes), False
         return request("", payload), False
     except ValidationError as error:
         if not retry_format:
             raise StructuredOutputError(
                 f"invalid independent {role} review", stage=f"independent_{role}",
             ) from error
-        problems = _format_problems(error, schema)
+        problems = _format_problems(
+            error, _ReferenceResponse.model_json_schema() if compact_first else schema,
+        )
         fields = sorted({
             location[0] for issue in error.errors(
                 include_url=False, include_context=False, include_input=False,
@@ -282,12 +295,15 @@ def _ask_review(
         "перечисления и вложенные поля. Если фактов не хватает, верни корректный "
         "hold или reject с препятствиями, сохранив обязательные поля."
     )
+    if compact_first:
+        note += (
+            " Ошибки относятся к короткой форме. Теперь используй полные citations "
+            "из соответствующих claims, без quote_ids. Заново сверь все доказательства."
+        )
     corrected = {**payload, "response_format_correction": {**correction, "problems": problems}}
     try:
-        if (role == "facts" and article is not None and quotes
-                and not payload["package"].get("linked_update")
-                and "coverage_correction" not in payload):
-            return _retry_with_references(
+        if can_reference and article is not None and not compact_first:
+            return _review_with_references(
                 provider, instructions + note + " ", corrected, article, quotes,
             ), True
         return request(note, corrected), True

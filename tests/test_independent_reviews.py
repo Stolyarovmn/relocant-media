@@ -142,6 +142,94 @@ def test_explicit_invalid_review_version_is_never_replaced(version):
     assert raised.value.stage == "independent_facts" and len(provider.calls) == 2
 
 
+def owner_media_package():
+    original = media_package()
+    return original.model_copy(update={
+        "outcome": original.outcome.model_copy(update={"reason": "owner_review_candidate"}),
+    })
+
+
+@pytest.mark.parametrize("verdict", ["approve", "hold", "reject"])
+def test_owner_preparation_expands_only_chosen_quotes_before_coverage(verdict):
+    original = owner_media_package()
+    provider = Provider()
+    facts = referenced_facts(original, provider.responses[0])
+    facts.update(verdict=verdict, score=90 if verdict == "approve" else 20)
+    provider.responses[0] = facts
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    first, utility = provider.calls
+    assert json.loads(first["prompt"])["quote_catalog"] == {"Q1": original.evidence.body}
+    assert "quote_catalog" not in utility["prompt"]
+    assert result.reviews[0].verdict == verdict
+    assert result.reviews[0].facts_check.model_dump(mode="json") == facts_check_for(
+        original.model_dump(mode="json"))
+    assert context_sha256(result) == context_sha256(original)
+
+
+def test_owner_official_source_stays_on_full_coverage():
+    original = package()
+    original = original.model_copy(update={
+        "outcome": original.outcome.model_copy(update={"reason": "owner_review_candidate"}),
+    })
+    provider = Provider()
+    reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    facts, utility = provider.calls
+    assert "CoverageCitation" in facts["response_schema"]["$defs"]
+    assert all("quote_catalog" not in request["prompt"] for request in (facts, utility))
+
+
+def test_owner_coverage_correction_checks_against_full_citations():
+    original = owner_media_package()
+    provider = Provider()
+    bad = referenced_facts(original, provider.responses[0])
+    bad["facts_check"]["segments"][0]["claim_ids"] = ["not_verified"]
+    provider.responses.insert(0, bad)
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    first, retry, utility = provider.calls
+    assert "quote_catalog" in first["prompt"]
+    assert "quote_catalog" not in retry["prompt"]
+    assert "coverage_correction" in retry["prompt"]
+    assert "CoverageCitation" in retry["response_schema"]["$defs"]
+    assert result.reviews[0].facts_check.model_dump(mode="json") == facts_check_for(
+        original.model_dump(mode="json"))
+
+
+def test_bad_owner_reference_requires_fresh_full_answer_and_has_one_retry():
+    original = owner_media_package()
+    provider = Provider()
+    bad = referenced_facts(original, provider.responses[0])
+    bad["facts_check"]["segments"][0]["quote_ids"] = ["PRIVATE"]
+    provider.responses.insert(0, bad)
+    audit = []
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW,
+                              audit=audit.append)
+    first, retry, utility = provider.calls
+    assert "quote_catalog" in first["prompt"] and "quote_catalog" not in retry["prompt"]
+    assert "PRIVATE" not in retry["prompt"]
+    assert "CoverageCitation" in retry["response_schema"]["$defs"]
+    assert [r["role"] for r in audit] == ["facts_format_retry", "facts", "utility"]
+    assert utility["task"] == "independent_utility"
+    assert result.reviews[0].facts_check.model_dump(mode="json") == facts_check_for(
+        original.model_dump(mode="json"))
+    provider = Provider()
+    provider.responses = [bad, bad]
+    with pytest.raises(StructuredOutputError):
+        reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert len(provider.calls) == 2
+
+
+def test_owner_references_fail_coverage_on_missing_evidence():
+    original = owner_media_package()
+    provider = Provider()
+    bad = referenced_facts(original, provider.responses[0])
+    bad["facts_check"]["segments"][0]["quote_ids"] = []
+    bad["facts_check"]["segments"][0]["assessment"] = "unsupported"
+    provider.responses[0] = bad
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    assert result.reviews[0].verdict == "hold"
+    assert "draft_coverage_unsupported" in result.reviews[0].flags
+
+
 def test_media_retry_restores_only_references_chosen_by_independent_reviewer():
     original = media_package()
     provider = Provider()
