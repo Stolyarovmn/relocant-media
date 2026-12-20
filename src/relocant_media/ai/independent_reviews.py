@@ -222,7 +222,7 @@ def _ask_review(
 ) -> tuple[_FactsResponse | _UtilityResponse, bool]:
     """Второй результат показывает, израсходован ли единственный повтор формата."""
     schema = response_model.model_json_schema()
-    if role == "facts" and not payload["package"].get("linked_update"):
+    if role == "facts" and not payload.get("package", {}).get("linked_update"):
         del schema["$defs"]["_RequestedFactsCheck"]["properties"]["linked_update_check"]
         del schema["$defs"]["LinkedUpdateFactsCheck"]
     if role == "facts" and article is not None:
