@@ -1238,6 +1238,8 @@ def _queue_eligibility(report: dict[str, Any], *, calls: list[Any] | None,
             and queue_cadence.small_queue_recovered(report, calls, primary_error_id=failed_id))
         clean = (failed_id is None and available >= 0 and not report.get("fallback_required")
                  and hosted.get("status") in ("no_pending_candidates", "not_configured"))
+        if not series and failed_id is None and not clean and not recovered and calls:
+            clean = queue_cadence.completed_audit_reserve(report, calls)
         if (not series and not claims_recovered and (clean or recovered)
                 and type(audits) is int and type(due) is int and SMALL_PASS <= audits <= due
                 and not report.get("submissions_only") and not report.get("scope_limited")
@@ -1370,6 +1372,9 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
     rank_only = recovered is not None and not _failed_calls(calls)
     pending, reason = _queue_eligibility(
         report, calls=calls if rank_only else original, series=queue_only)
+    if (not queue_only and quota is None and reason == "preselection_unavailable"
+            and recovered is None and queue_cadence.audit_backlog_after_outage(report, original)):
+        return True, "recovered_audit_backlog"
     # №25035. После первого прохода по свежим темам может остаться одна
     # новая тема, но целый пакет готовых перепроверок отказов. Как после
     # восстановления, разрешаем один смешанный проход после приёма.

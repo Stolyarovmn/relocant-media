@@ -1311,6 +1311,109 @@ def test_small_queue_with_audits_gets_one_mixed_pass_after_clean_full_cycle(
             assert not runtime._queue_decision(tmp_path, calls=bad)[0]
 
 
+def test_mixed_pass_after_successful_audits_with_closed_rank_reserve(tmp_path):
+    done = list(range(1, 10))
+    batch = dict(status="ranked", submitted_count=6, full_review_ids=done,
+                 protected_ids=[3], selected_ids=done[3:8], media_extension_ids=[9],
+                 deferred_ids=[])
+    row = dict(raw_item_id=1, status="human_review", reason="selection_ungrounded_evidence",
+               lifecycle_state="blocked", lifecycle_reason="attempt_budget_exhausted",
+               call_offset=0, call_count=2, settled_for_queue=True)
+    hosted = dict(status="processed", materials=[row], model_calls=2, packet_sizes=[1])
+    report = dict(status="PRIMARY_PARTIAL", processing_errors=[], processed_raw_item_ids=done,
+                  remaining_eligible_count=0, remaining_audit_count=20, remaining_due_count=20,
+                  gpt_deferred_count=0, fallback_required=True, lifecycle_fallback_ids=[1],
+                  first_attempts={"started": 7}, hosted_gpt_fallback=hosted,
+                  batch_preselection=batch)
+    rank = dict(provider="gemini", task="rank", status="completed")
+    calls = [dict(rank, task="batch_preselect"), *[dict(rank, task="audit_rejection")] * 2,
+             *[rank] * 9, *[dict(rank, provider="openai")] * 2]
+
+    def schedule(data=report, log=calls, quota=None):
+        (tmp_path / "server-report.json").write_text(json.dumps(data))
+        ready = {}
+        result = runtime._schedule_queue(
+            ready, tmp_path, queue_only=False, calls=log, quota=quota)
+        assert "queue_series" not in ready
+        return result
+
+    assert schedule() == (True, "rejection_audit_backlog")
+    assert schedule(dict(report, remaining_eligible_count=1, batch_preselection=dict(
+        batch, submitted_count=7, deferred_ids=[10]))) == (True, "rejection_audit_backlog")
+    assert not schedule(quota={"retry_after_seconds": 30})[0]
+    for change in (
+        {"remaining_audit_count": 4}, {"remaining_due_count": 19}, {"remaining_eligible_count": 1},
+        {"first_attempts": {"started": 6}}, {"processed_raw_item_ids": done[:-1]},
+        {"lifecycle_fallback_ids": [2]}, {"deferred_audit_ids": [2]},
+        {"scheduled_audit_retry_ids": [2]}, {"extension_stop": "time"}, {"queue_only": True},
+        {"batch_preselection": dict(batch, protected_ids=[1])},
+        {"batch_preselection": dict(batch, deferred_ids=None)},
+        {"batch_preselection": dict(batch, submitted_count=7)},
+    ):
+        assert not schedule({**report, **change})[0], change
+    for bad in ({"settled_for_queue": False}, {"lifecycle_state": "waiting"}, {"raw_item_id": 4},
+                {"call_count": 1}, {"reason": "selection_brief_missing"}):
+        assert not schedule(dict(report, hosted_gpt_fallback=dict(
+            hosted, materials=[dict(row, **bad)])))[0]
+    stopped = dict(hosted, stop_reason="call_budget")
+    assert not schedule(dict(report, hosted_gpt_fallback=stopped))[0]
+    assert not schedule(log=calls[:1]+calls[2:])[0]
+    assert not schedule(log=calls[:-1]+[dict(calls[-1], task="claims")])[0]
+
+
+def test_audits_after_outage_require_all_reserve_decisions_and_live_ranking(tmp_path):
+    report, (failed, good, gpt) = _recovered_http_report()
+    report["processing_errors"][0]["excluded_from_queue"] = True
+    full = [1, 2, 3, 4, 7, 5, 6, 8]
+    batch = dict(status="fallback", error_stage="provider", error_type="GeminiWorkerError",
+                 error_phase="http_error_5xx", submitted_count=7, full_review_ids=full,
+                 protected_ids=[3], selected_ids=full[3:], deferred_ids=[9, 10])
+    hosted = report["hosted_gpt_fallback"]
+    row = hosted["materials"][0]
+    row.update(call_offset=1, call_count=2, settled_for_queue=True,
+               reason="selection_brief_missing")
+    audit = dict(row, raw_item_id=1, call_offset=0, call_count=1,
+                 status="skipped", reason="ranking_rejected")
+    hosted.update(materials=[audit, row], packet_sizes=[2], model_calls=3)
+    report.update(processed_raw_item_ids=[i for i in full if i != 7], first_attempts={"started": 6},
+                  remaining_eligible_count=2, remaining_audit_count=22, remaining_due_count=22,
+                  fallback_required=True, lifecycle_fallback_ids=[1], batch_preselection=batch)
+    order = dict(failed, task="batch_preselect", occurred_at="2026-12-13T09:20:55+00:00")
+    before = [order, dict(good, task="audit_rejection"), dict(good, task="audit_rejection")]
+    claims = dict(failed, task="claims")
+    calls = [*before, good, good, good, claims, good, good, good, gpt, gpt, gpt]
+
+    def schedule(data=report, log=calls, quota=None):
+        (tmp_path / "server-report.json").write_text(json.dumps(data))
+        ready = {}
+        decision = runtime._schedule_queue(
+            ready, tmp_path, queue_only=False, calls=log, quota=quota)
+        assert "queue_series" not in ready
+        return decision
+
+    assert schedule() == (True, "recovered_audit_backlog")
+    assert not schedule(quota={"retry_after_seconds": 30})[0]
+    for change in (
+        {"remaining_eligible_count": 3}, {"remaining_audit_count": 4}, {"remaining_due_count": 21},
+        {"processed_raw_item_ids": full}, {"lifecycle_fallback_ids": [2]},
+        {"deferred_audit_ids": [1]}, {"scheduled_audit_retry_ids": [1]}, {"gpt_deferred_count": 1},
+        {"scope_limited": True}, {"queue_only": True}, {"extension_stop": "errors"},
+        {"processing_errors": [dict(report["processing_errors"][0], excluded_from_queue=False)]},
+        {"batch_preselection": dict(batch, retry_block="server_delay")},
+        {"batch_preselection": dict(batch, error_phase="http_error_429")},
+        {"batch_preselection": dict(batch, protected_ids=[1])},
+        {"hosted_gpt_fallback": dict(hosted, stop_reason="call_budget")},
+        {"hosted_gpt_fallback": dict(
+            hosted, materials=[audit, dict(row, settled_for_queue=False)])},
+        {"hosted_gpt_fallback": dict(hosted, materials=[dict(audit, call_offset=1), row])},
+    ):
+        assert not schedule({**report, **change})[0], change
+    for log in (calls[:-1], [*before, *[good]*6, claims, gpt, gpt, gpt],
+                [*calls[:6], dict(claims, occurred_at="другая попытка"), *calls[7:]],
+                [*calls[:5], failed, *calls[6:]], [*calls[:-1], dict(gpt, task="verify")]):
+        assert not schedule(log=log)[0]
+
+
 def test_audit_pass_after_recovered_5xx_requires_same_task_and_closed_reserve(tmp_path):
     done = list(range(1, 9))
     row = dict(raw_item_id=1, status="skipped", reason="ranking_rejected",
