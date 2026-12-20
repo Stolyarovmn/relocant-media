@@ -1522,7 +1522,7 @@ async def test_card_opens_with_the_reason_and_keeps_it_out_of_the_published_text
     assert "Почему" not in _publication_text(package)
 
 
-def _store_reviewed_story(engine, *, category="events", ownership="media"):
+def _store_reviewed_story(engine, *, category="events", ownership="media", news_media=False):
     """A fully reviewed story from a verified media source on the normal (auto) path."""
     with Session(engine) as session:
         _, _, raw_id = prepare_service(session, category=category)
@@ -1533,6 +1533,9 @@ def _store_reviewed_story(engine, *, category="events", ownership="media"):
         source.auto_publish = True
         session.commit()
         payload = package_payload()
+        if news_media:
+            source.source_type = "news_media"
+            session.commit()
         payload.update(version=2, policy_version="subscription-editorial-v2", raw_item_id=raw_id)
         payload["outcome"]["ranking"]["category"] = category
         payload["evidence"]["published_at"] = NOW.isoformat()
@@ -1548,6 +1551,147 @@ def _store_reviewed_story(engine, *, category="events", ownership="media"):
         bind_context(payload)
         run = import_package(session, parse(payload), now=NOW)
         return raw_id, run.outcome["status"], run.outcome.get("reason")
+
+
+def _service_draft(engine, category):
+    with Session(engine) as session:
+        service, _, raw_id = prepare_service(session, category=category)
+        item = session.get(RawItem, raw_id)
+        item.published_at = NOW
+        source = session.get(Source, item.source_id)
+        source.ownership = "media"
+        source.source_type = "news_media"
+        source.auto_publish = True
+        session.commit()
+        run = service.prepare(raw_id)
+        run.outcome = {**run.outcome, "status": "human_review",
+                       "reason": "policy_requires_human_review"}
+        session.get(Post, run.post_id).status = "human_review"
+        session.commit()
+        return raw_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", ["utilities", "schools", "economy"])
+@pytest.mark.parametrize("prepared", [True, False])
+async def test_media_service_draft_goes_only_to_exact_owner_decision(engine, category, prepared):
+    if prepared:
+        raw_id, status, reason = _store_reviewed_story(engine, category=category, news_media=True)
+        assert (status, reason) == ("human_review", "package_requires_review")
+    else:
+        raw_id = _service_draft(engine, category)
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=NOW)
+        assert state["next_action"] == ("owner_approval" if prepared else "owner_prepare"), state
+        assert not before_delivery_attempt(session, raw_id, now=NOW)
+        session.commit()
+    provider = ReviewProvider()
+    result = prepare_owner_decision_holds(engine, provider, _live, now=NOW)
+    assert result == {"prepared": int(not prepared), "blocked": 0}
+    assert provider.calls == ([] if prepared else ["independent_facts", "independent_utility"])
+    with Session(engine) as session:
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_approval"
+        sweep = sweep_materials(session, city="belgrade", now=NOW)
+        assert raw_id in sweep.excluded_ids
+        assert not (sweep.due_ids or sweep.fallback_ids or sweep.rejection_audit_ids)
+        assert not before_delivery_attempt(session, raw_id, now=NOW, channel="owner")
+        assert not before_delivery_attempt(session, raw_id, now=NOW)
+        session.commit()
+    bot = ReviewBot()
+    args = dict(owner_user_id=OWNER, owner_chat_id=OWNER_CHAT, enabled=True)
+    assert (await queue_owner_reviews(engine, bot, **args))["queued"] == 1
+    assert (await queue_owner_reviews(engine, bot, **args))["queued"] == 0
+    with Session(engine) as session:
+        review = session.scalar(select(Submission).where(Submission.kind == OWNER_REVIEW_KIND))
+        run = session.get(EditorialRun, raw_id)
+        assert review.status == "pending"
+        assert review.payload["package_sha256"] == run.outcome["_package_sha256"]
+        assert run.delivery_status == "pending"
+        assert lifecycle_state(session, raw_id, now=NOW)["deadline_at"] == state["deadline_at"]
+        publisher = Publisher()
+        package = _stored_package(run)
+        with pytest.raises(DeliveryBlockedError):
+            await deliver_owner_approved(
+                session, review, publisher, live_documents=_live(package),
+                target_channel_id=APPROVED_CHANNEL_ID, enabled=True)
+        assert not publisher.calls
+        assert _press(session, review.id, "publish").accepted
+        session.commit()
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_delivery"
+        assert not before_delivery_attempt(session, raw_id, now=NOW)
+        result = await deliver_owner_approved(
+            session, review, publisher, live_documents=_live(package),
+            target_channel_id=APPROVED_CHANNEL_ID, enabled=True)
+        assert result.message_id == 777 and len(publisher.calls) == 1
+
+
+@pytest.mark.parametrize("issue", [
+    "hash", "changed_draft", "unapproved", "evidence", "wrong_category", "receipt",
+    "high_risk", "source_disabled", "sensitive", "changed_source", "expired", "sensitive_scope",
+])
+def test_service_review_never_overrides_other_blocks(engine, issue):
+    if issue == "sensitive":
+        raw_id = _service_draft(engine, "schools")
+    else:
+        raw_id, _, _ = _store_reviewed_story(engine, category="utilities", news_media=True)
+    with Session(engine) as session:
+        run = session.get(EditorialRun, raw_id)
+        post = session.get(Post, run.post_id)
+        source = session.get(Source, session.get(RawItem, raw_id).source_id)
+        if issue == "hash":
+            run.outcome = {**run.outcome, "_package_sha256": "0" * 64}
+        elif issue == "unapproved":
+            package = _stored_package(run)
+            held = package.reviews[0].model_copy(update={"verdict": "hold"})
+            package = package.model_copy(update={"reviews": (held, package.reviews[1])})
+            run.outcome = {**run.outcome, "_package": package.model_dump(mode="json"),
+                           "_package_sha256": _package_hash(package)}
+        elif issue == "sensitive_scope":
+            package = _stored_package(run)
+            reviews = tuple(r.model_copy(update={"facts_check": r.facts_check.model_copy(
+                update={"publication_scope": "sensitive_substance"})})
+                if r.role == "facts" else r for r in package.reviews)
+            package = package.model_copy(update={"reviews": reviews})
+            run.outcome = {**run.outcome, "_package": package.model_dump(mode="json"),
+                           "_package_sha256": _package_hash(package)}
+        elif issue == "changed_draft":
+            post.title += " Изменение"
+        elif issue == "evidence":
+            run.evidence = {**run.evidence, "documents": []}
+        elif issue == "wrong_category":
+            post.category = "politics"
+        elif issue == "receipt":
+            run.staging_message_id = 44
+        elif issue == "high_risk":
+            source.high_risk = True
+        elif issue == "source_disabled":
+            source.auto_publish = False
+        elif issue == "sensitive":
+            post.title = "Пропал школьник"
+            run.outcome = {**run.outcome, "draft": {**run.outcome["draft"], "title": post.title}}
+        elif issue == "changed_source":
+            run.outcome = {**run.outcome, "reason": "source_changed_requires_review"}
+        session.commit()
+        now = NOW
+        if issue == "expired":
+            state = lifecycle_state(session, raw_id, now=NOW)
+            now = datetime.fromisoformat(state["deadline_at"])
+        state = lifecycle_state(session, raw_id, now=now)
+        assert state["state"] == "blocked"
+        assert not before_delivery_attempt(session, raw_id, now=now, channel="owner")
+        assert not before_delivery_attempt(session, raw_id, now=now)
+        session.commit()
+    assert not pending_owner_decision_holds(engine, now=now)
+
+
+@pytest.mark.parametrize("category", ["politics", "crime", "law", "medicine", "unknown"])
+def test_other_media_holds_keep_their_block(engine, category):
+    raw_id = _service_draft(engine, category)
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=NOW)
+        assert state["reason"] == "separate_publication_approval_required"
+        session.commit()
+    assert not pending_owner_decision_holds(engine, now=NOW)
 
 
 @pytest.mark.asyncio
