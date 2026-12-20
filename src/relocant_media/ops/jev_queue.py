@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -116,7 +117,15 @@ class MediaPanel:
             if can_defer_media(row):
                 self.deferrable.add(row.key)
             else:
-                if can_defer_media(row, noise=True):
+                # В №24853 граница 500 символов пришлась на «se vodi rasp…».
+                # Дочитываем только последнее слово для проверки в Python.
+                # Выдержка для Jev и проверка полной статьи остаются прежними.
+                context = row
+                if (len(row.lead) == 500 and item.body.startswith(row.lead)
+                        and row.lead[-1].isalpha()
+                        and (end := re.match(r"[^\W\d_]{1,40}\b", item.body[500:542]))):
+                    context = replace(row, lead=row.lead + end.group())
+                if can_defer_media(context, noise=True):
                     self.noise_only.add(row.key)
                 if can_defer_media(row, politics=True):
                     self.politics_only.add(row.key)
