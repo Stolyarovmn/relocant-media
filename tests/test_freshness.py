@@ -11,6 +11,37 @@ from relocant_media.domain.freshness import (
 NOW = datetime(2026, 10, 20, 12, tzinfo=UTC)
 
 
+@pytest.mark.parametrize("body", [
+    "Od 23. do 29. novembra serija je zabeležila milion minuta gledanja.",
+    "Istraživanje u 38 opština obavljeno je od 24. septembra do 2. oktobra.",
+    "Анкета је спроведена од 1. до 7. октобра.",
+    "Cena je 65 evra od 1. novembra do 31. marta, dok od 1. aprila do 31. oktobra iznosi 79 evra.",
+    "Цена је 65 евра од 1. новембра до 31. марта, а од 1. априла до 31. октобра 79 евра.",
+])
+def test_reported_period_does_not_end_or_extend_current_news(body):
+    at = datetime(2026, 12, 19, 19, tzinfo=UTC)
+    current = freshness_decision("Novost", body, at, at + timedelta(hours=8))
+    assert current.action == "keep" and current.event_expires_at is None
+    old = datetime(2026, 10, 1, 19, tzinfo=UTC)
+    assert freshness_decision("Novost", body, old, old+timedelta(days=3)).reason == (
+        "publication_outside_news_window")
+
+
+@pytest.mark.parametrize("body", [
+    "Za isplatu je dat rok do 15. decembra.",
+    "Istraživanje je obavljeno od 1. do 2. decembra. Prijave do 15. decembra.",
+    "Anketa sprovedena u gradu, rok za prijave od 10. do 15. decembra.",
+    "Festival traje od 10. do 15. decembra uz hiljade minuta gledanja.",
+    "Od 10. do 15. decembra bez vode, prema istraživanju obavljenom u centru.",
+    "Cena karte je 65 evra od 1. septembra do 31. oktobra.",
+    "Cena je 10 evra od 1. jula do 31. jula, a 20 evra od 1. avgusta do 31. avgusta.",
+    "Cena je 10 evra od 1. maja do 31. maja 2026, a 20 evra od 1. juna do 30. juna 2026.",
+])
+def test_specific_end_date_remains_binding_next_to_statistics_or_price(body):
+    at = datetime(2026, 12, 19, 19, tzinfo=UTC)
+    assert freshness_decision("Novost", body, at, at).reason == "event_expired"
+
+
 @pytest.mark.parametrize("relative", ["sutra", "сутра", "завтра"])
 def test_expired_relative_water_notice_is_discarded_before_ai(relative):
     published = datetime(2026, 10, 19, 12, tzinfo=UTC)
