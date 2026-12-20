@@ -479,9 +479,11 @@ def test_sensitive_draft_from_media_cannot_reach_owner_without_official_source(e
         assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
         session.commit()
     provider = ReviewProvider()
-    assert prepare_owner_decision_holds(engine, provider, _live, now=NOW) == {
+    audit = []
+    assert prepare_owner_decision_holds(engine, provider, _live, now=NOW, audit=audit.append) == {
         "prepared": 0, "blocked": 1,
     }
+    assert audit[-1]["error_detail"] == "official_evidence_required"
     assert provider.calls == []
     with Session(engine) as session:
         assert "_package" not in session.get(EditorialRun, raw_id).outcome
@@ -1446,6 +1448,21 @@ async def test_owner_publish_rejects_expired_or_future_reviews(engine, age):
         session.refresh(run)
         assert run.delivery_status == "pending"
         assert session.get(Post, run.post_id).telegram_message_id is None
+
+
+def test_block_without_calls_does_not_inherit_reviews_from_previous_prepared_draft(engine):
+    from relocant_media.services.owner_review_prepare import summarize_preparation_audit
+
+    first, second = _two_owner_drafts(engine)
+    audit = []
+    result = prepare_owner_decision_holds(
+        engine, ReviewProvider(), _live, now=NOW, audit=audit.append)
+    assert result == {"prepared": 1, "blocked": 1}
+    assert any(e["role"] == "utility" and e["verdict"] == "approve" for e in audit)
+    assert [e["raw_item_id"] for e in audit if e.get("status") == "started"] == [first, second]
+    details = summarize_preparation_audit(audit)
+    assert len(details) == 1 and details[0]["raw_item_id"] == second
+    assert details[0]["reviews"] == []
 
 
 def test_preparation_audit_is_summarised_per_blocked_candidate_without_any_text():

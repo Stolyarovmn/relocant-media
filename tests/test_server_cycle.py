@@ -50,7 +50,8 @@ def test_configured_limit_enters_real_cycle_without_ai_or_telegram(
         engine.dispose()
 
 
-def test_server_roles_receive_russian_policy_without_rewriting_evidence():
+@pytest.mark.parametrize("task", ["rank", "claims", "independent_facts"])
+def test_server_roles_receive_russian_policy_without_rewriting_evidence(task):
     calls = []
 
     class Provider:
@@ -59,12 +60,15 @@ def test_server_roles_receive_russian_policy_without_rewriting_evidence():
             return '{"result":"готово"}'
 
     result = server_cycle.ServerAI(Provider()).generate_json(
-        task="rank", system_instruction="Исходная инструкция", prompt='{"evidence":"точно"}',
+        task=task, system_instruction="Исходная инструкция", prompt='{"evidence":"точно"}',
         response_schema={"type": "object"})
     assert result == '{"result":"готово"}'
     assert calls[0]["prompt"] == '{"evidence":"точно"}'
     assert calls[0]["response_schema"] == {"type": "object"}
     assert "по-русски" in calls[0]["system_instruction"]
+    if task != "rank":
+        assert "В citations поле quote копируй дословно" in calls[0]["system_instruction"]
+        assert "В тексте для читателей" in calls[0]["system_instruction"]
     assert "Текущий момент UTC:" in calls[0]["system_instruction"]
     assert calls[0]["system_instruction"].endswith("Исходная инструкция")
 
