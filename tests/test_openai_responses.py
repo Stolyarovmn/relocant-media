@@ -10,6 +10,51 @@ from relocant_media.ai.openai_responses import MODEL, OpenAIReserveError, OpenAI
 from relocant_media.ai.package import PackageDraft
 
 
+@pytest.mark.parametrize("changed", ["url", "source_id", "quote"])
+def test_claims_request_pins_public_article_through_retry_and_checks_result(changed):
+    from test_citation_guidance import ARTICLE, claims
+    from test_editorial_pipeline import _ranking
+
+    from relocant_media.ai.models import ClaimSet
+    from relocant_media.ai.pipeline import EditorialPipeline
+
+    tasks = []
+    wrong = claims(ARTICLE.body).model_dump(mode="json")
+    wrong["claims"][0]["citations"][0][changed] = "changed"
+
+    def handle(request):
+        contract = json.loads(request.content)["text"]["format"]
+        tasks.append(contract["name"])
+        if contract["name"] == "rank":
+            text = _ranking().model_dump_json()
+        else:
+            assert contract["name"] == "claims" and contract["strict"] is True
+            schema = contract["schema"]
+            for obj in (schema, *schema["$defs"].values()):
+                assert obj["additionalProperties"] is False
+                assert set(obj["required"]) == set(obj["properties"])
+            fields = schema["$defs"]["ExtractedClaim"]["properties"]
+            assert "default" not in fields["material"]
+            refs = schema["$defs"]["EvidenceCitation"]["properties"]
+            assert refs["url"]["enum"] == [ARTICLE.url]
+            assert refs["source_id"]["enum"] == [ARTICLE.source_id]
+            assert "enum" not in refs["quote"]
+            # Даже если поставщик нарушил схему, подмена источника не разрешена.
+            text = json.dumps(wrong)
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": text}]},
+        ]})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAIResponsesProvider(client, "test-key")
+        result = EditorialPipeline(provider).run(city="belgrade", documents=(ARTICLE,))
+    assert tasks == ["rank", "claims", "claims"]
+    assert result.reason == "ungrounded_citation" and result.draft is None
+    original = ClaimSet.model_json_schema()["$defs"]
+    assert original["ExtractedClaim"]["properties"]["material"]["default"] is True
+    assert "enum" not in original["EvidenceCitation"]["properties"]["url"]
+
+
 @pytest.mark.parametrize("used,remaining,limit", [
     (7, 3, 41), (7, 1, 30), (23, 3, 25), (24, 3, 24), (True, 3, 24),
     (0, 3, 24), (-1, 5, 24), (7, 6, 24), (1, 5, 47),
