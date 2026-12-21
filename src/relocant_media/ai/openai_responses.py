@@ -28,8 +28,8 @@ class OpenAIQuotaUnavailable(OpenAIReserveError):
     """Лимит провайдера приостановил автоматический резерв."""
 
 
-def _strict_ranking_schema(response_schema: dict[str, Any]) -> dict[str, Any]:
-    """Замкнуть все объекты RankingResult, сохранив nullable-описание отбора."""
+def _strict_extraction_schema(response_schema: dict[str, Any]) -> dict[str, Any]:
+    """Схемы RankingResult и ClaimSet с обязательными полями и исходными enum ссылок."""
     schema = deepcopy(response_schema)
     for obj in (schema, *schema.get("$defs", {}).values()):
         properties = obj.setdefault("properties", {})
@@ -114,14 +114,17 @@ class OpenAIResponsesProvider:
         if self.calls >= self.call_limit:
             self.stop_reason = "call_budget"
             raise OpenAICycleBudgetExceeded(self.stop_reason)
-        if task == "rank":
-            response_schema = _strict_ranking_schema(response_schema)
+        # При извлечении фактов из одной открытой статьи схема уже привязана к
+        # её source_id и URL. Дословность цитат отдельно проверяет конвейер.
+        strict_extraction = task in {"rank", "claims"}
+        if strict_extraction:
+            response_schema = _strict_extraction_schema(response_schema)
         payload = {
             "model": MODEL, "instructions": system_instruction, "input": prompt,
             "store": False, "max_output_tokens": MAX_OUTPUT_TOKENS,
             "text": {"format": {"type": "json_schema", "name": task,
                                 "schema": response_schema,
-                                "strict": task in {"rank", "repair_draft"}}},
+                                "strict": strict_extraction or task == "repair_draft"}},
         }
         if len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_INPUT_BYTES:
             raise OpenAIReserveError("Слишком большой вход GPT")
