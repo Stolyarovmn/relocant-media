@@ -1960,10 +1960,33 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
     return result
 
 
+def _finish_public_owner_draft(
+    engine: Engine, provider: ServerAI, row: dict[str, Any],
+) -> None:
+    from relocant_media.services.material_lifecycle import lifecycle_state
+    from relocant_media.services.owner_review_prepare import prepare_owner_decision_holds
+
+    raw_id = row["raw_item_id"]
+    summary = prepare_owner_decision_holds(
+        engine, provider, fetch_documents, limit=1, reserve_raw_id=raw_id,
+    )
+    if not (summary["prepared"] or summary["blocked"]):
+        return
+    with Session(engine) as session, session.begin():
+        state = lifecycle_state(session, raw_id, now=datetime.now(UTC))
+    row.update(lifecycle_state=state["state"], lifecycle_reason=state["reason"])
+    if summary["prepared"]:
+        row["reason"] = "package_requires_review"
+    if state["state"] != "waiting" or state["next_action"] not in (
+            "owner_approval", "owner_prepare"):
+        row.pop("settled_for_queue", None)
+
+
 def _process_hosted_gpt(
     engine: Engine, cycle_id: int, output: Path, key: str, *, skip_raw_id: int | None = None,
     current_only: bool = False, resume_ids: frozenset[int] | None = None,
     prior_calls: int = 0, ranked_ids: tuple[int, ...] = (),
+    owner_cooldown: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     from relocant_media.ai.openai_responses import MAX_CALLS, MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
@@ -2001,6 +2024,31 @@ def _process_hosted_gpt(
             result["omitted"] = omitted
         if result["status"] == "budget_or_provider_unavailable":
             result["stop_reason"] = reserve.stop_reason
+        # Последняя статья сохраняет непрерывную нумерацию вызовов. Не отнимаем
+        # бюджет у остальных тем и не открываем новый резерв или дополнительный проход.
+        rows = result.get("materials") or []
+        if (owner_cooldown is not None and not current_only and not prior_calls
+                and resume_ids is None and skip_raw_id is None and not ranked_ids
+                and result["status"] == "processed" and not omitted and rows
+                and all(r.get("settled_for_queue") is True for r in rows)):
+            last = rows[-1]
+            before = reserve.calls
+            if (last.get("status") == "human_review"
+                    and last.get("reason") == "policy_requires_human_review"
+                    and last.get("lifecycle_state") == "waiting"
+                    and last.get("lifecycle_reason") == "waiting_for_owner_review_preparation"
+                    and type(last.get("raw_item_id")) is int and last["raw_item_id"] > 0
+                    and type(last.get("call_offset")) is int and type(last.get("call_count")) is int
+                    and 0 < last["call_count"] <= before
+                    and last["call_offset"] + last["call_count"] == before
+                    and owner_cooldown() > 1800 and reserve.can_start()):
+                try:
+                    _finish_public_owner_draft(engine, provider, last)
+                except Exception as error:
+                    last.pop("settled_for_queue", None)
+                    last.update(error_site="owner_prepare", error_type=type(error).__name__)
+                last["call_count"] += reserve.calls - before
+                result["owner_review_calls"] = reserve.calls - before
     return {**result, "model_calls": reserve.calls}
 
 
@@ -2544,6 +2592,9 @@ def main() -> None:
                         prior_calls=args.queue_prior_calls if args.queue_check or ranked_ids else 0,
                         ranked_ids=ranked_ids,
                         resume_ids=frozenset(resume_origin[1:]) if resume_origin else None,
+                        # Согласование использует базовую GEMINI_MODEL, как и аудит отказов.
+                        owner_cooldown=None if args.queue_only or args.submissions_only else
+                        lambda: routed.cooldown_remaining("audit_rejection"),
                     )
                 except Exception as error:
                     hosted_report = {"status": "failed", "error_type": type(error).__name__}
