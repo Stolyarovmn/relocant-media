@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 from relocant_media.collectors.base import RawItem
 from relocant_media.collectors.kolarac_gallery import (
     calendar_gallery_links,
+    check_gallery_calendar,
     gallery_url,
     parse_gallery_announcement,
 )
@@ -420,12 +421,18 @@ class VenueFeedCollector:
 
     async def _collect_article(
         self, url: str, entry: RawItem | None, *, require_page: bool = False,
+        gallery_calendar: str | None = None,
     ) -> RawItem:
         use_feed = bool(entry and entry.body and not self._needs_page())
         keep_html = self._source.ownership == "official" and "events" in self._source.categories
-        if self._source.extraction.gallery_calendar_url and gallery_url(url):
+        calendar_url = self._source.extraction.gallery_calendar_url
+        if calendar_url and gallery_url(url):
             html = await self._fetch(url)
             announcement = parse_gallery_announcement(html, url)
+            if announcement.requires_calendar:
+                if gallery_calendar is None:
+                    gallery_calendar = await self._fetch(calendar_url)
+                check_gallery_calendar(gallery_calendar, url, announcement)
             if announcement.published_at > datetime.now(UTC):
                 raise ValueError("Kolarac gallery publication date is in the future")
             return RawItem(
@@ -477,9 +484,11 @@ class VenueFeedCollector:
             self._record_failure(self._source.extraction.feed_url or str(self._source.url), error)
             feed = []
         entries: dict[str, RawItem | None] = {}
+        calendar_html = None
         if calendar_url:
             try:
-                gallery = calendar_gallery_links(await self._fetch(calendar_url), now)
+                calendar_html = await self._fetch(calendar_url)
+                gallery = calendar_gallery_links(calendar_html, now)
             except (ValueError, httpx.HTTPError) as error:
                 self._record_failure(calendar_url, error)
             else:
@@ -493,7 +502,11 @@ class VenueFeedCollector:
         self.beyond_limit = len(entries) - len(window)
         for url, entry_hint in window:
             try:
-                item = await self._collect_article(url, entry_hint)
+                if calendar_url and gallery_url(url):
+                    item = await self._collect_article(url, entry_hint,
+                                                       gallery_calendar=calendar_html)
+                else:
+                    item = await self._collect_article(url, entry_hint)
                 if item.published_at and now - timedelta(days=7) <= item.published_at <= now:
                     items.append(item)
             except OutsideArticleScope:
