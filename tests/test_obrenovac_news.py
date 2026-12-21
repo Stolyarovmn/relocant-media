@@ -4,7 +4,11 @@ from email.utils import format_datetime
 import httpx
 import pytest
 
-from relocant_media.collectors.obrenovac_news import ObrenovacNewsCollector, parse_notice
+from relocant_media.collectors.obrenovac_news import (
+    ObrenovacNewsCollector,
+    _publication_date,
+    parse_notice,
+)
 from relocant_media.ops.server_cycle import fetch_public_article, municipal_feeds
 
 BASE = "https://obrenovac.rs/"
@@ -49,6 +53,24 @@ def test_article_date_must_match_feed_and_full_text_excludes_navigation():
         parse_notice(page(), URL, feed_time=PUBLISHED + timedelta(seconds=1))
     with pytest.raises(ValueError):
         parse_notice(page(datetime.now(UTC) + timedelta(days=1)), URL)
+
+
+@pytest.mark.parametrize("value,day", [
+    ("Сун, 20 Дец 2026 20:32:49 +0000", 20),
+    ("Сат, 19 Дец 2026 21:32:49 +0100", 19),
+    ("Фри, 18 Дец 2026 20:32:49 +0000", 18),
+    ("Sun, 20 Dec 2026 20:32:49 +0000", 20),
+])
+def test_transliterated_rss_dates_keep_the_exact_instant(value, day):
+    assert _publication_date(value) == datetime(2026, 12, day, 20, 32, 49, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("value", [
+    "Сат, 20 Дец 2026 20:32:49 +0000", "Сун, 20 Дец 2026 20:32:49",
+    "Сун, 20 ХХХ 2026 20:32:49 +0000", "Sun, 32 Dec 2026 20:32:49 +0000",
+])
+def test_inconsistent_or_unzoned_rss_date_is_not_guessed(value):
+    assert _publication_date(value) is None
 
 
 @pytest.mark.asyncio
@@ -128,3 +150,24 @@ async def test_timed_out_page_keeps_prior_article_and_recheck_has_its_own_deadli
         assert [f["url"] for f in collector.item_failures] == [other]
         assert collector._deadline is None
         assert await collector.collect_url(URL) == notices[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["", "<html>Недоступно</html>", "<rss><channel/></rss>"])
+async def test_no_usable_feed_is_a_source_failure(body):
+    source = municipal_feeds()["obrenovac_news"]
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(ValueError):
+            await ObrenovacNewsCollector(source, client).collect()
+
+
+@pytest.mark.asyncio
+async def test_past_announcements_confirm_access_without_queuing_stale_news():
+    source = municipal_feeds()["obrenovac_news"]
+    stamp = format_datetime(datetime.now(UTC) - timedelta(days=10))
+    xml = (f"<rss><channel><item><title>{TITLE}</title><pubDate>{stamp}</pubDate>"
+           f"<link>{URL}</link></item></channel></rss>")
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    async with httpx.AsyncClient(transport=transport) as client:
+        assert await ObrenovacNewsCollector(source, client).collect() == []

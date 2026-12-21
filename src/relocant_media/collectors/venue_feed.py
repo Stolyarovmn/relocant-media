@@ -3,6 +3,7 @@ import asyncio
 import ipaddress
 import json
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -149,6 +150,7 @@ def _balkan_foreign_only(tags: list[dict[str, object]], context: str) -> bool:
 
 def parse_venue_feed(
     html_xml: str, source: SourceConfig, *, discover: bool = True,
+    publication_date: Callable[[str | None], datetime | None] = _date,
 ) -> list[RawItem]:
     """Only explicit content:encoded is full feed evidence; never use teasers."""
     if len(html_xml.encode("utf-8")) > MAX_BYTES or any(
@@ -165,7 +167,7 @@ def parse_venue_feed(
         title, link = entry.get("title", "").strip(), entry.get("link", "").strip()
         # FeedParserDict may provide compatibility aliases. Read only a real
         # publication field; updated/discovered timestamps are never substitutes.
-        published = _date(dict.get(entry, "published"))
+        published = publication_date(dict.get(entry, "published"))
         if not title or not link or published is None or published > datetime.now(UTC):
             continue
         if (discover and source.extraction.feed_title_pattern

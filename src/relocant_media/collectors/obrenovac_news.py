@@ -5,11 +5,37 @@ from datetime import UTC, datetime
 
 from bs4 import BeautifulSoup, Tag
 
-from relocant_media.collectors.base import RawItem
-from relocant_media.collectors.venue_feed import VenueFeedCollector
+from relocant_media.collectors.base import ArticleBatchError, RawItem
+from relocant_media.collectors.venue_feed import VenueFeedCollector, parse_venue_feed
 
 SOURCE_ID = "obrenovac_news"
 ARTICLE = re.compile(r"https://obrenovac\.rs/[a-z0-9]+(?:-[a-z0-9]+)+/")
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_RSS_NAMES = {
+    "Мон": "Mon", "Туе": "Tue", "Wед": "Wed", "Вед": "Wed", "Тху": "Thu", "Фри": "Fri",
+    "Сат": "Sat", "Сун": "Sun", "Јан": "Jan", "Феб": "Feb", "Мар": "Mar", "Апр": "Apr",
+    "Маy": "May", "Мај": "May", "Јун": "Jun", "Јул": "Jul", "Ауг": "Aug", "Сеп": "Sep",
+    "Оцт": "Oct", "Нов": "Nov", "Дец": "Dec",
+}
+
+
+def _publication_date(value: str | None) -> datetime | None:
+    # Сайт иногда транслитерирует даже английские сокращения в pubDate.
+    # Меняем только два имени внутри даты, не текст, адрес или часовой пояс.
+    if not value or not (match := re.fullmatch(
+        r"(\w{3}), (\d{1,2}) (\w{3}) (\d{4} \d{2}:\d{2}:\d{2} [+-]\d{4})", value,
+    )):
+        return None
+    weekday, day, month, rest = match.groups()
+    try:
+        number = _MONTHS.index(_RSS_NAMES.get(month, month)) + 1
+        stamp = datetime.strptime(f"{day} {number:02d} {rest}", "%d %m %Y %H:%M:%S %z")
+    except ValueError:
+        return None
+    if _WEEKDAYS[stamp.weekday()] != _RSS_NAMES.get(weekday, weekday):
+        return None
+    return stamp.astimezone(UTC)
 
 
 def _one(page: BeautifulSoup, selector: str) -> Tag:
@@ -53,11 +79,38 @@ def parse_notice(html: str, url: str, *, feed_time: datetime | None = None) -> R
 
 class ObrenovacNewsCollector(VenueFeedCollector):
     _deadline: float | None = None
+    empty_reason = "no_recent_announcements"
+
+    async def _entries(self, *, discover: bool = True) -> list[RawItem]:
+        # Лента WordPress сохраняет прошлые объявления даже в дни без новостей.
+        # Пустой или посторонний ответ не подтверждает отсутствие свежих записей.
+        feed = self._source.extraction.feed_url
+        if feed != "https://obrenovac.rs/feed/":
+            raise ValueError("Неизвестный адрес ленты Обреноваца")
+        xml = await self._fetch(feed)
+        if not re.search(r"<rss(?:\s|>)", xml):
+            raise ValueError("Обреновац не вернул ленту RSS")
+        def date(value: str | None) -> datetime | None:
+            stamp = _publication_date(value)
+            if stamp is None:
+                self._record_failure(feed, ValueError("Неизвестная дата в ленте Обреноваца"))
+            return stamp
+
+        entries = parse_venue_feed(xml, self._source, discover=discover, publication_date=date)
+        if not entries:
+            raise ValueError("Нет записей Обреноваца с подтверждёнными ссылкой и датой")
+        return entries
 
     async def collect(self) -> list[RawItem]:
         self._deadline = asyncio.get_running_loop().time() + 25
         try:
             return await super().collect()
+        except ValueError as error:
+            if self.item_failures:
+                raise ArticleBatchError(
+                    "Не удалось прочитать объявления Обреноваца", self.item_failures,
+                ) from error
+            raise
         finally:
             self._deadline = None
 
