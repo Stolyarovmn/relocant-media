@@ -195,6 +195,44 @@ def _media_first_attempts(db: sqlite3.Connection, bounds: tuple[str, str]) -> di
                 for key, _ in windows if key in by_window]}
 
 
+def _media_owner_backlog(db: sqlite3.Connection, now: str) -> dict[str, int]:
+    """Остаток всех дней. Ожидание решения и отсутствие попыток считаем отдельно."""
+    from relocant_media.services.material_lifecycle import _OWNER_RETRY_PHASES
+
+    rows = db.execute(
+        """SELECT json_extract(l.details, '$.next_action'),
+                  json_extract(l.details, '$.owner_prepare_attempts'),
+                  json_extract(l.details, '$.owner_prepare_interrupted'),
+                  julianday(json_extract(l.details, '$.deadline_at')) <= julianday(?),
+                  julianday(json_extract(l.details, '$.owner_gemini_until')) > julianday(?),
+                  julianday(json_extract(l.details, '$.owner_prepare_after')) > julianday(?)
+           FROM scheduler_run l
+           JOIN raw_item r ON r.id = json_extract(l.details, '$.raw_item_id')
+           JOIN source s ON s.id = r.source_id
+           WHERE l.city = 'belgrade' AND l.task_type = 'material_lifecycle'
+             AND l.status = 'waiting' AND json_extract(l.details, '$.state') = 'waiting'
+             AND json_extract(l.details, '$.next_action') IN ('owner_prepare', 'owner_approval')
+             AND json_extract(l.details, '$.lifecycle_root_raw_id') IS NULL
+             AND json_extract(l.details, '$.replacement_raw_item_id') IS NULL
+             AND s.city = 'belgrade' AND s.ownership = 'media' AND s.source_type = 'news_media'""",
+        (now, now, now),
+    )
+    counts = dict.fromkeys(("past_deadline", "owner_approval", "attempts_exhausted",
+                            "gemini_paused", "retry_later", "awaiting_check"), 0)
+    for action, attempts, phase, expired, paused, later in rows:
+        if expired:
+            counts["past_deadline"] += 1
+        elif action == "owner_approval":
+            counts["owner_approval"] += 1
+        elif type(attempts) is int and attempts >= (3 if phase in _OWNER_RETRY_PHASES else 2):
+            counts["attempts_exhausted"] += 1
+        elif paused:
+            counts["gemini_paused"] += 1
+        else:
+            counts["retry_later" if later else "awaiting_check"] += 1
+    return counts
+
+
 def _waiting_audits(db: sqlite3.Connection, now: str) -> dict[str, int]:
     """Все ожидающие перепроверки на момент снимка, включая отложенные до срока."""
     rows = db.execute(
@@ -436,6 +474,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         ).fetchall()
         flow = _daily_queue_flow(db, bounds)
         media = _media_first_attempts(db, bounds)
+        media_owner = _media_owner_backlog(db, bounds[1])
         audits = _waiting_audits(db, bounds[1])
         cycle = db.execute(
             """SELECT status, details FROM scheduler_run
@@ -520,6 +559,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         ],
         "daily_queue_flow": flow,
         "media_first_attempts": media,
+        "media_owner_backlog": media_owner,
         "rejection_audit_backlog": audits,
         "latest_cycle_status": _token(cycle[0]) if cycle else None,
         "gpt_deferred_count": details.get("gpt_deferred_count", 0),

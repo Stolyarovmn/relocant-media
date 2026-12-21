@@ -926,6 +926,68 @@ def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, m
         assert not reviewer.calls
 
 
+@pytest.mark.parametrize("case", [
+    "facts", "utility", "changed", "unconfirmed", "no_delay", "first_rejected",
+    "second_rejected", "no_time", "tamper", "resumed", "last_error",
+])
+def test_only_two_matching_server_delays_can_move_the_last_review_to_gpt(engine, case):
+    from relocant_media.services.material_lifecycle import _read_record
+    from relocant_media.services.owner_review_prepare import paused_owner_draft
+
+    raw_id = _reserve_draft(engine)
+    second = NOW + timedelta(minutes=30)
+    if case == "no_time":
+        with Session(engine) as session, session.begin():
+            record = _read_record(session, raw_id)
+            end = (second + timedelta(minutes=29)).isoformat()
+            record.details = {**record.details, "deadline_at": end, "next_attempt_at": end}
+    for i, when in enumerate([NOW, second]):
+        error = GeminiWorkerError("PRIVATE")
+        error.phase = "http_error_5xx"
+        error.server_delay = not (case == "no_delay" and i == 0)
+        error.transient_http = not error.server_delay
+        error.delay_within_30m = not (case == "unconfirmed" and i == 1)
+        rejected = case == ("first_rejected", "second_rejected")[i]
+        task = "independent_utility" if rejected or case == "utility" else "independent_facts"
+        assert prepare_owner_decision_holds(
+            engine, InterruptedReview(task, error, reject=rejected), _live, now=when,
+        ) == {"prepared": 0, "blocked": 1}
+        if not i:
+            assert paused_owner_draft(engine, when + timedelta(minutes=10)) is None
+            if case == "changed":
+                with Session(engine) as session, session.begin():
+                    run = session.get(EditorialRun, raw_id)
+                    run.outcome = {**run.outcome, "_extra": "new"}
+    if case == "tamper":
+        with Session(engine) as session, session.begin():
+            record = _read_record(session, raw_id)
+            record.details = {**record.details, "owner_first_5xx_version": "changed"}
+    now = second + timedelta(minutes=5)
+    assert not pending_owner_decision_holds(engine, now=now)
+    if case == "resumed":
+        now = second + timedelta(minutes=30)
+        assert pending_owner_decision_holds(engine, now=now) == [raw_id]
+    allowed = case in ("facts", "utility", "last_error")
+    assert paused_owner_draft(engine, now) == (raw_id if allowed else None)
+    provider = (InterruptedReview("independent_facts", ValueError("PRIVATE"))
+                if case == "last_error" else ReviewProvider())
+    result = prepare_owner_decision_holds(
+        engine, provider, _live, now=now, reserve_raw_id=raw_id, quota_reserve=True,
+    )
+    assert result == {"prepared": int(allowed and case != "last_error"),
+                      "blocked": int(case == "last_error")}
+    assert bool(provider.calls) == allowed
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=now)
+        assert state["owner_prepare_attempts"] == (3 if allowed else 2)
+        assert not session.scalar(select(func.count()).select_from(Submission))
+        if result["prepared"]:
+            assert state["next_action"] == "owner_approval"
+    if allowed:
+        assert paused_owner_draft(engine, now) is None
+        assert not pending_owner_decision_holds(engine, now=second + timedelta(hours=1))
+
+
 @pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])
 @pytest.mark.parametrize("pause", [False, True])
 def test_owner_review_preserves_next_draft_only_on_explicit_5xx_delay(engine, task, pause):
