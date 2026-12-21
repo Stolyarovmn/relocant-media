@@ -1962,7 +1962,7 @@ def _reserve_window(engine: Engine, output: Path, origin: int, *,
 
 def _finish_public_owner_draft(
     engine: Engine, provider: ServerAI, row: dict[str, Any],
-) -> None:
+) -> bool:
     from relocant_media.services.material_lifecycle import lifecycle_state
     from relocant_media.services.owner_review_prepare import prepare_owner_decision_holds
 
@@ -1971,7 +1971,7 @@ def _finish_public_owner_draft(
         engine, provider, fetch_documents, limit=1, reserve_raw_id=raw_id,
     )
     if not (summary["prepared"] or summary["blocked"]):
-        return
+        return False
     with Session(engine) as session, session.begin():
         state = lifecycle_state(session, raw_id, now=datetime.now(UTC))
     row.update(lifecycle_state=state["state"], lifecycle_reason=state["reason"])
@@ -1980,6 +1980,29 @@ def _finish_public_owner_draft(
     if state["state"] != "waiting" or state["next_action"] not in (
             "owner_approval", "owner_prepare"):
         row.pop("settled_for_queue", None)
+    return True
+
+
+def _public_owner_candidates(rows: list[dict[str, Any]], calls: int) -> list[dict[str, Any]]:
+    """Порядок пакета сохраняется. Неполный журнал не разрешает новую проверку."""
+    seen: set[int] = set()
+    offset = 0
+    candidates = []
+    for row in rows:
+        key, count = row.get("raw_item_id"), row.get("call_count")
+        if (type(key) is not int or key <= 0 or key in seen
+                or row.get("settled_for_queue") is not True
+                or type(row.get("call_offset")) is not int or row["call_offset"] != offset
+                or type(count) is not int or count <= 0):
+            return []
+        seen.add(key)
+        offset += count
+        if (row.get("status") == "human_review"
+                and row.get("reason") == "policy_requires_human_review"
+                and row.get("lifecycle_state") == "waiting"
+                and row.get("lifecycle_reason") == "waiting_for_owner_review_preparation"):
+            candidates.append(row)
+    return candidates if offset == calls else []
 
 
 def _process_hosted_gpt(
@@ -2024,31 +2047,26 @@ def _process_hosted_gpt(
             result["omitted"] = omitted
         if result["status"] == "budget_or_provider_unavailable":
             result["stop_reason"] = reserve.stop_reason
-        # Последняя статья сохраняет непрерывную нумерацию вызовов. Не отнимаем
-        # бюджет у остальных тем и не открываем новый резерв или дополнительный проход.
+        # №25113. Сначала все решения пакета, затем одна проверка из остатка.
+        # Позицию дополнительных вызовов записываем отдельно от исходных решений.
         rows = result.get("materials") or []
         if (owner_cooldown is not None and not current_only and not prior_calls
                 and resume_ids is None and skip_raw_id is None and not ranked_ids
-                and result["status"] == "processed" and not omitted and rows
-                and all(r.get("settled_for_queue") is True for r in rows)):
-            last = rows[-1]
+                and result["status"] == "processed" and not omitted and rows):
             before = reserve.calls
-            if (last.get("status") == "human_review"
-                    and last.get("reason") == "policy_requires_human_review"
-                    and last.get("lifecycle_state") == "waiting"
-                    and last.get("lifecycle_reason") == "waiting_for_owner_review_preparation"
-                    and type(last.get("raw_item_id")) is int and last["raw_item_id"] > 0
-                    and type(last.get("call_offset")) is int and type(last.get("call_count")) is int
-                    and 0 < last["call_count"] <= before
-                    and last["call_offset"] + last["call_count"] == before
-                    and owner_cooldown() > 1800 and reserve.can_start()):
+            for row in _public_owner_candidates(rows, before):
+                if not (owner_cooldown() > 1800 and reserve.can_start()):
+                    break
                 try:
-                    _finish_public_owner_draft(engine, provider, last)
+                    if not _finish_public_owner_draft(engine, provider, row):
+                        continue
                 except Exception as error:
-                    last.pop("settled_for_queue", None)
-                    last.update(error_site="owner_prepare", error_type=type(error).__name__)
-                last["call_count"] += reserve.calls - before
-                result["owner_review_calls"] = reserve.calls - before
+                    row.pop("settled_for_queue", None)
+                    row.update(error_site="owner_prepare", error_type=type(error).__name__)
+                if reserve.calls > before:
+                    row["owner_review_offset"] = before
+                    result["owner_review_calls"] = reserve.calls - before
+                break
     return {**result, "model_calls": reserve.calls}
 
 

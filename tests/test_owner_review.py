@@ -461,6 +461,7 @@ def test_ineligible_draft_does_not_consume_an_owner_attempt_or_reserve(engine, c
 
 @pytest.mark.parametrize("case", [
     "available", "short_pause", "spent", "queue", "resumed", "unfinished", "missing", "error",
+    "middle", "overlap", "gap", "duplicate", "unfinished_tail",
 ])
 def test_only_full_completed_reserve_with_spare_calls_can_prepare_a_draft(
     engine, tmp_path, monkeypatch, case,
@@ -478,13 +479,26 @@ def test_only_full_completed_reserve_with_spare_calls_can_prepare_a_draft(
         reserve.calls = initial
         if case == "missing":
             kwargs["selection"].decisions[raw_id + 1] = "deadline"
-        return {"status": "processed", "materials": [{
+        candidate = {
             "raw_item_id": raw_id, "status": "human_review",
             "reason": "policy_requires_human_review", "call_offset": 0, "call_count": initial,
             "lifecycle_state": "waiting",
             "lifecycle_reason": "waiting_for_owner_review_preparation",
             "settled_for_queue": case != "unfinished",
-        }]}
+        }
+        if case not in ("middle", "overlap", "gap", "duplicate", "unfinished_tail"):
+            return {"status": "processed", "materials": [candidate]}
+        # №25113. После черновика остаётся решение о четвёртой теме.
+        done = {"status": "skipped", "reason": "ranking_rejected", "lifecycle_state": "blocked",
+                "settled_for_queue": True, "call_count": 1}
+        candidate.update(call_offset=2, call_count=initial-3)
+        return {"status": "processed", "materials": [
+            {**done, "raw_item_id": raw_id+1, "call_offset": 0},
+            {**done, "raw_item_id": raw_id+2, "call_offset": 1}, candidate,
+            {**done, "raw_item_id": raw_id if case == "duplicate" else raw_id+3,
+             "call_offset": initial-1 + {"overlap": -1, "gap": 1}.get(case, 0),
+             "settled_for_queue": case != "unfinished_tail"},
+        ]}
 
     def generate(self, **kwargs):
         self.calls += 1
@@ -501,14 +515,36 @@ def test_only_full_completed_reserve_with_spare_calls_can_prepare_a_draft(
         resume_ids=frozenset({raw_id}) if case == "resumed" else None,
         owner_cooldown=lambda: 1800 if case == "short_pause" else 26005,
     )
-    row, = report["materials"]
+    row = next(r for r in report["materials"] if r["raw_item_id"] == raw_id)
     assert report["status"] == "processed" and row["status"] == "human_review"
-    assert row["call_count"] == report["model_calls"]
+    assert sum(r["call_count"] for r in report["materials"]) == initial
     assert report["model_calls"] == initial + report.get("owner_review_calls", 0)
-    if case == "available":
+    if case in ("available", "middle"):
+        from relocant_media.ops.queue_cadence import _reserve_tasks, settled_reserve
+
+        assert row["owner_review_offset"] == initial
         assert report["owner_review_calls"] == len(reviewer.calls) >= 2
         assert row["lifecycle_reason"] == "waiting_for_owner_approval"
         assert row["reason"] == "package_requires_review"
+        tasks = ["rank"] * initial
+        end = row["call_offset"] + row["call_count"]
+        tasks[end-3:end] = ["claims", "verify", "draft"]
+        calls = [{"provider": "openai", "status": "completed", "task": task}
+                 for task in tasks + reviewer.calls]
+        grouped = _reserve_tasks(report, calls)
+        assert grouped[raw_id][row["call_count"]:] == reviewer.calls
+        for other in report["materials"]:
+            if other is not row:
+                other["lifecycle_reason"] = "fallback_editorial_rejection"
+        full = {"run_id": 1, "hosted_gpt_fallback": report}
+        assert settled_reserve(full, calls) == [1, len(calls)]
+        if case == "middle":
+            assert grouped[raw_id+3] == ["rank"]
+        assert not _reserve_tasks({**report, "owner_review_calls": 1}, calls)
+        assert not _reserve_tasks(report, calls[:-1] + [{**calls[-1], "task": "rank"}])
+        row["owner_review_offset"] -= 1
+        assert not _reserve_tasks(report, calls)
+        assert settled_reserve(full, calls) is None
     else:
         assert row["lifecycle_reason"] == "waiting_for_owner_review_preparation"
         assert report.get("owner_review_calls", 0) == int(case == "error")

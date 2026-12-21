@@ -118,6 +118,7 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
         return {}
     offset = 0
     result: dict[int, list[str]] = {}
+    owner: dict[str, Any] | None = None
     for row in hosted.get("materials", []):
         key, start, size = row.get("raw_item_id"), row.get("call_offset"), row.get("call_count")
         if (type(key) is not int or key <= 0 or key in result or type(start) is not int
@@ -125,6 +126,30 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
             return {}
         offset += size
         result[key] = [item["task"] for item in reserve[start:offset]]
+        if "owner_review_offset" in row:
+            if owner is not None:
+                return {}
+            owner = row
+    if owner is not None:
+        size = hosted.get("owner_review_calls")
+        extra = [item["task"] for item in reserve[offset:]]
+        if (type(size) is not int or size < 1 or size != len(extra)
+                or type(owner["owner_review_offset"]) is not int
+                or owner["owner_review_offset"] != offset or hosted.get("omitted")
+                or hosted.get("status") != "processed" or owner.get("status") != "human_review"
+                or owner.get("settled_for_queue") is not True
+                or owner.get("lifecycle_state") != "waiting"
+                or result[owner["raw_item_id"]][-1] != "draft"
+                or (owner.get("reason") == "package_requires_review"
+                    and (not extra or extra[-1] != "independent_utility"))
+                or (owner.get("reason"), owner.get("lifecycle_reason")) not in (
+                    ("policy_requires_human_review", "waiting_for_owner_review_preparation"),
+                    ("package_requires_review", "waiting_for_owner_approval"))
+                or extra[0] != "independent_facts"
+                or set(extra) - {"independent_facts", "independent_utility", "repair_draft"}):
+            return {}
+        result[owner["raw_item_id"]].extend(extra)
+        offset += size
     return result if offset == count and len(result) <= MAX_PRIMARY_ITEMS else {}
 
 
@@ -1265,6 +1290,16 @@ def _assigned_decision(row: dict[str, Any], tasks: dict[int, list[str]], *,
     if (outcome[0] == "human_review"
             and outcome[2:] == ("blocked", "separate_publication_approval_required")):
         return sequence[:1] == ["rank"]
+    if outcome == ("human_review", "package_requires_review", "waiting",
+                   "waiting_for_owner_approval"):
+        # Согласование всё ещё обязательно. Отдельная проверка текущего пакета
+        # сохраняет возможность разбора других тем с учётом всех вызовов.
+        size = row.get("call_count")
+        return (type(row.get("owner_review_offset")) is int and type(size) is int
+                and 0 < size < len(sequence) and row.get("settled_for_queue") is True
+                and sequence[0] == "rank" and "verify" in sequence[:size]
+                and sequence[size-1:size+1] == ["draft", "independent_facts"]
+                and sequence[-1] == "independent_utility")
     return (outcome == ("human_review", "policy_requires_human_review", "waiting",
                         "waiting_for_owner_review_preparation")
             and sequence[:1] == ["rank"] and "verify" in sequence and sequence[-1] == "draft")
