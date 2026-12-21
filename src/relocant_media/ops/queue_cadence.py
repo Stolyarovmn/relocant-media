@@ -768,12 +768,22 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
     return bool(tasks) and all(_assigned_decision(r, tasks) for r in rows)
 
 
-def _venue_review_held(row: dict[str, Any], sequence: list[str]) -> bool:
+def _reviewed_hold(row: dict[str, Any], sequence: list[str]) -> bool:
     """Учет завершённой работы GPT только для запуска других тем после 429."""
     if (row.get("status") != "human_review" or row.get("lifecycle_state") != "waiting"
-            or row.get("reason") != "event_place_requires_verification"
-            or row.get("lifecycle_reason") != row["reason"]
             or sequence[:4] != ["rank", "claims", "verify", "draft"]):
+        return False
+    if row.get("reason") == "package_requires_review":
+        # Пакет может быть проверен в рамках одной темы, без отдельного
+        # owner_review_offset. Он остаётся на согласовании у владельца.
+        if (row.get("lifecycle_reason") != "waiting_for_owner_approval"
+                or row.get("settled_for_queue") is not True or row.get("failure_step")
+                or row.get("retry_released") or "owner_review_offset" in row
+                or row.get("call_count") != len(sequence)
+                or sequence[-2:] != ["independent_facts", "independent_utility"]):
+            return False
+    elif (row.get("reason") != "event_place_requires_verification"
+          or row.get("lifecycle_reason") != row["reason"]):
         return False
     # Обе проверки должны относиться к последней редакции текста.
     reviews: set[str] = set()
@@ -831,7 +841,7 @@ def _ranked_quota_verified(report: dict[str, Any], calls: list[Any],
         # нему разрешает только разбор нетронутых тем в отдельном проходе.
         if sequence[:1] != ["rank"] or not (
                 ready or closed or _assigned_decision(row, tasks)
-                or _venue_review_held(row, sequence) or _translation_held(row, tasks)):
+                or _reviewed_hold(row, sequence) or _translation_held(row, tasks)):
             return False
     errors = report["processing_errors"]
     pending = {error["raw_item_id"] for error in errors}
