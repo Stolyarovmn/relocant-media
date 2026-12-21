@@ -175,6 +175,78 @@ def test_gpt_rank_requires_all_fields_but_accepts_null_selection():
     assert "selection" not in schema["required"]
 
 
+@pytest.mark.parametrize("mode", [
+    "process", "reject", "no_proof", "mixed", "wrong_quote", "wrong_category", "wrong_url",
+])
+def test_gpt_public_rank_repair_requires_explicit_choice_and_real_evidence(mode):
+    from test_citation_guidance import ARTICLE, claims
+    from test_editorial_pipeline import _draft, _ranking, _verification
+    from test_selection_quality import brief
+
+    from relocant_media.ai.pipeline import EditorialPipeline
+    from relocant_media.domain.city_profile import load_city_profile
+
+    profile = load_city_profile("belgrade")
+    tasks = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        fmt = body["text"]["format"]
+        tasks.append(fmt["name"])
+        schema = fmt["schema"]
+        if len(tasks) == 1:
+            assert "selection" in schema["properties"]
+            value = {**_ranking().model_dump(mode="json"), "selection": None}
+        elif len(tasks) == 2:
+            assert fmt["name"] == "rank" and fmt["strict"]
+            assert "correction" in json.loads(body["input"])
+            assert set(schema["required"]) == set(schema["properties"]) == {
+                "relevance", "category", "confidence", "rationale", "decision",
+            }
+            yes, no = schema["properties"]["decision"]["anyOf"]
+            assert yes["required"] == ["process"] and yes["additionalProperties"] is False
+            assert yes["properties"]["process"] == {"$ref": "#/$defs/SelectionBrief"}
+            assert no == {"type": "string", "enum": ["reject"]}
+            refs = schema["$defs"]["SelectionCitation"]["properties"]
+            assert refs["url"]["enum"] == [ARTICLE.url]
+            assert refs["source_id"]["enum"] == [ARTICLE.source_id]
+            proof = brief(profile, ARTICLE).model_dump(mode="json")
+            if mode == "wrong_quote":
+                proof["evidence_refs"][0]["quote"] = "совсем другая цитата"
+            if mode == "wrong_url":
+                proof["evidence_refs"][0]["url"] += "changed"
+            value = _ranking().model_dump(mode="json")
+            value.pop("should_process")
+            value["decision"] = {"process": proof}
+            if mode == "wrong_category":
+                value["category"] = "sport"
+            if mode == "reject":
+                value["decision"] = "reject"
+            if mode == "no_proof":
+                value["decision"] = {"process": None}
+            if mode == "mixed":
+                value["should_process"] = False
+        else:
+            assert mode == "process"
+            value = {"claims": claims(ARTICLE.body), "verify": _verification(),
+                     "draft": _draft()}[fmt["name"]].model_dump(mode="json")
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(value)}]},
+        ]})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAIResponsesProvider(client, "test-key")
+        result = EditorialPipeline(provider, city_profile=profile).run(
+            city="belgrade", documents=(ARTICLE,))
+    if mode == "process":
+        assert tasks == ["rank", "rank", "claims", "verify", "draft"]
+        assert result.draft and result.ranking.selection == brief(profile, ARTICLE)
+    else:
+        assert tasks == ["rank", "rank"]
+        assert result.draft is None and result.ranking.category == "utilities"
+        assert result.reason in ("selection_brief_missing", "selection_ungrounded_evidence")
+
+
 @pytest.mark.parametrize("status", [401, 403, 429, 503])
 def test_provider_failure_stops_extra_calls_and_omits_response_details(status):
     seen = []

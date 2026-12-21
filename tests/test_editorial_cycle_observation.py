@@ -106,6 +106,24 @@ def test_media_first_attempts_keep_only_known_reasons_and_recent_windows():
     }
 
 
+def test_audit_backlog_counts_paused_older_topics_without_changing_due_count():
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE scheduler_run(city, task_type, status, details)")
+        base = {"next_action": "audit_rejection", "reason": "primary_quota_cooldown",
+                "state": "waiting", "first_seen_at": "2026-12-20T23:59:00Z",
+                "deadline_at": "2026-12-21T03:00:00Z", "next_attempt_at": "2026-12-21T03:00:00Z"}
+        for change in ({}, {"deadline_at": "2026-12-21T05:00:00Z"},
+                       {"deadline_at": "2026-12-21T01:00:00Z", "reason": "untrusted"},
+                       {"state": "blocked"}, {"next_action": "owner_prepare"},
+                       {"lifecycle_root_raw_id": 5}):
+            data = {**base, **change}
+            db.execute("INSERT INTO scheduler_run VALUES ('belgrade','material_lifecycle',?,?)",
+                       (data["state"], json.dumps(data)))
+        assert observation._waiting_audits(db, "2026-12-21T02:00:00Z") == {
+            "waiting": 3, "quota_until_deadline": 1, "within_60m": 1, "past_deadline": 1,
+        }
+
+
 def test_daily_audit_uses_belgrade_day_and_keeps_only_sanitized_public_status(tmp_path):
     snapshot = tmp_path / "snapshot.sqlite3"
     with sqlite3.connect(snapshot) as db:
