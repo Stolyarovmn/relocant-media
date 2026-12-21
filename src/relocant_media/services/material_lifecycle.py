@@ -542,16 +542,21 @@ def owner_preparation_due(
     if type(attempts) is not int or not 0 <= attempts < (3 if retry else 2):
         return False
     if quota_reserve or "owner_gemini_until" in data:
-        # Лимит провайдера не переносится на независимую проверку другим
-        # провайдером. Используется только вторая штатная попытка.
+        # В паузу Gemini резерву доступна вторая проверка после долгой
+        # квоты или уже назначенная третья после двух серверных сбоев.
         try:
             until = _stamp(data.get("owner_gemini_until"))
             after = _stamp(data.get("owner_prepare_after"))
         except (TypeError, ValueError):
             return False
-        if (attempts != 1 or "owner_prepare_interrupted" in data
+        quota = attempts == 1 and "owner_prepare_interrupted" not in data and until > after
+        delayed = (attempts == 2 and until == after
+                   and data.get("owner_prepare_interrupted") == "http_error_5xx"
+                   and isinstance(data.get("owner_quota_version"), str)
+                   and data.get("owner_first_5xx_version") == data["owner_quota_version"])
+        if (not (quota or delayed)
                 or data.get("state") != "waiting" or data.get("raw_item_id") != raw_id
-                or not _validate(data) or until <= after
+                or not _validate(data) or (delayed and after >= _stamp(data["deadline_at"]))
                 or now < after - _OWNER_PREPARE_DELAY
                 or (now < until) != quota_reserve):
             return False
@@ -565,6 +570,8 @@ def owner_preparation_due(
         claimed = dict(data)
         claimed.pop("owner_gemini_until", None)
         claimed.pop("owner_quota_version", None)
+        if attempts != 1:
+            claimed.pop("owner_first_5xx_version", None)
         record.details = {**claimed, "owner_prepare_attempts": attempts+1,
                           "owner_prepare_after": (now + _OWNER_PREPARE_DELAY).isoformat()}
     return True

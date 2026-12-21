@@ -516,7 +516,7 @@ def _owner_version(run: EditorialRun) -> str:
 
 
 def _public_reserve_draft(
-    session: Session, raw_id: int, now: datetime, *, after_first: bool = False,
+    session: Session, raw_id: int, now: datetime, *, after_attempts: int = 0,
 ) -> bool:
     """Одна неизменная открытая статья, без доставки и ранее принятых решений."""
     from relocant_media.services.gpt_fallback import _registered_public, _registry
@@ -534,19 +534,22 @@ def _public_reserve_draft(
             or data.get("state") != "waiting" or data.get("next_action") != "owner_prepare"
             or data.get("reason") != "waiting_for_owner_review_preparation"
             or data.get("delivery_attempts") != 0
-            or any(key in data for key in ("owner_prepare_interrupted", "lifecycle_root_raw_id",
-                                           "replacement_raw_item_id"))
+            or any(key in data for key in ("lifecycle_root_raw_id", "replacement_raw_item_id"))
+            or (after_attempts != 2 and "owner_prepare_interrupted" in data)
             or _stamp(data["deadline_at"]) < now + RESERVE_MIN_REMAINING):
         return False
     fallback = data.get("attempt_kind") == "fallback" and data.get("fallback_attempts") == 1
-    if after_first:
+    if after_attempts:
         primary = (data.get("attempt_kind") == "primary" and data.get("attempts") == 1
                    and data.get("fallback_attempts") == 0)
-        if data.get("owner_prepare_attempts") != 1 or not (fallback or primary):
+        if (after_attempts not in (1, 2) or data.get("owner_prepare_attempts") != after_attempts
+                or not (fallback or primary)
+                or (after_attempts == 2
+                    and data.get("owner_prepare_interrupted") != "http_error_5xx")):
             return False
     elif not fallback or any(k in data for k in (
         "owner_prepare_attempts", "owner_prepare_after",
-        "owner_gemini_until", "owner_quota_version",
+        "owner_gemini_until", "owner_quota_version", "owner_first_5xx_version",
     )):
         return False
     run, post, item, source = _candidate_rows(session, raw_id)
@@ -569,29 +572,39 @@ def _public_reserve_draft(
             and _registered_public(item, source, _registry().get(source.id)))
 
 
-def _remember_owner_quota(
+def _remember_owner_pause(
     session: Session, raw_id: int, claimed_at: datetime, failed_at: datetime,
-    error: GeminiWorkerError, version: str,
+    error: GeminiWorkerError, version: str, *, delayed: bool,
 ) -> None:
     seconds = safe_quota(error.quota).get("retry_seconds", 0)
-    if (error.phase != "http_error_429" or seconds <= _OWNER_PREPARE_DELAY.total_seconds()
-            or failed_at < claimed_at):
+    quota = error.phase == "http_error_429" and seconds > _OWNER_PREPARE_DELAY.total_seconds()
+    if not (quota or delayed) or failed_at < claimed_at:
         return
     record = _read_record(session, raw_id)
-    after = (claimed_at + _OWNER_PREPARE_DELAY).isoformat()
+    after = (failed_at if delayed else claimed_at) + _OWNER_PREPARE_DELAY
     if (record is None or record.status != "waiting"
-            or record.details.get("owner_prepare_after") != after):
+            or record.details.get("owner_prepare_after") != after.isoformat()):
+        return
+    data = record.details
+    attempts = data.get("owner_prepare_attempts")
+    if (type(attempts) is not int or attempts not in (1, 2)
+            or attempts == 2 and (not delayed or data.get("owner_first_5xx_version") != version)):
         return
     try:
-        if not _public_reserve_draft(session, raw_id, failed_at, after_first=True):
+        if not _public_reserve_draft(session, raw_id, failed_at, after_attempts=attempts):
             return
     except (DeliveryBlockedError, ValueError):
         return
     run = session.get(EditorialRun, raw_id)
-    if run and _owner_version(run) == version:
-        until = failed_at + timedelta(seconds=seconds)
-        record.details = {**record.details, "owner_quota_version": version,
-                          "owner_gemini_until": until.isoformat()}
+    if not run or _owner_version(run) != version:
+        return
+    if delayed and attempts == 1:
+        # После одного 5xx Gemini повторяет сам, как прежде.
+        record.details = {**data, "owner_first_5xx_version": version}
+        return
+    until = after if delayed else failed_at + timedelta(seconds=seconds)
+    record.details = {**data, "owner_quota_version": version,
+                      "owner_gemini_until": until.isoformat()}
 
 
 def _paused_version_matches(session: Session, raw_id: int, now: datetime) -> bool:
@@ -599,11 +612,12 @@ def _paused_version_matches(session: Session, raw_id: int, now: datetime) -> boo
     run = session.get(EditorialRun, raw_id)
     return (record is not None and record.status == "waiting" and run is not None
             and record.details.get("owner_quota_version") == _owner_version(run)
-            and _public_reserve_draft(session, raw_id, now, after_first=True))
+            and _public_reserve_draft(session, raw_id, now,
+                                      after_attempts=record.details["owner_prepare_attempts"]))
 
 
 def paused_owner_draft(engine: Engine, now: datetime) -> int | None:
-    """Ближайший срок среди публичных черновиков, прерванных длинным ответом 429."""
+    """Ближайший срок среди открытых черновиков, прерванных паузой Gemini."""
     pending = pending_owner_decision_holds(engine, now=now, quota_reserve=True)
     choices = []
     with Session(engine) as session:
@@ -696,18 +710,20 @@ def prepare_owner_decision_holds(
                 phase = error.phase
             elif attempt.format_interrupted(error):
                 phase = "review_format_interrupted"
-            if (version and isinstance(error, GeminiWorkerError)
-                    and attempt.interruption is error and error.phase == "http_error_429"):
+            delayed = phase == "http_error_5xx" and attempt.server_delay
+            interruption = attempt.interruption if attempt.interruption is error else None
+            if (phase or interruption) and not quota_reserve:
+                failed_at = now or datetime.now(UTC)
                 with Session(engine) as session, session.begin():
-                    _remember_owner_quota(session, raw_item_id, claimed_at,
-                                          now or datetime.now(UTC), error, version)
-            if phase and not quota_reserve:
-                with Session(engine) as session, session.begin():
-                    defer_interrupted_owner_review(
-                        session, raw_item_id, claimed_at=claimed_at,
-                        failed_at=now or datetime.now(UTC), phase=phase,
-                        server_delay=attempt.server_delay,
-                    )
+                    if phase:
+                        defer_interrupted_owner_review(
+                            session, raw_item_id, claimed_at=claimed_at, failed_at=failed_at,
+                            phase=phase, server_delay=attempt.server_delay,
+                        )
+                    if (version and interruption
+                            and (interruption.phase == "http_error_429" or delayed)):
+                        _remember_owner_pause(session, raw_item_id, claimed_at, failed_at,
+                                              interruption, version, delayed=delayed)
             if audit is not None:
                 detail = _block_detail(error, phase)
                 audit(

@@ -106,6 +106,37 @@ def test_media_first_attempts_keep_only_known_reasons_and_recent_windows():
     }
 
 
+def test_media_owner_backlog_separates_waiting_and_exhausted_across_midnight():
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE scheduler_run(city, task_type, status, details);
+            CREATE TABLE raw_item(id, source_id);
+            CREATE TABLE source(id, city, ownership, source_type);
+            INSERT INTO source VALUES ('a', 'belgrade', 'media', 'news_media');
+            INSERT INTO source VALUES ('b', 'belgrade', 'reader', 'news_media');
+        """)
+        now, later = "2026-12-21T01:00:00Z", "2026-12-21T02:00:00Z"
+        base = {"state": "waiting", "next_action": "owner_prepare", "deadline_at": later,
+                "first_seen_at": "2026-12-20T23:59:00Z"}
+        for key, change in enumerate((
+            {}, {"owner_prepare_attempts": 2}, {"next_action": "owner_approval"},
+            {"deadline_at": now}, {"owner_prepare_after": later},
+            {"owner_prepare_attempts": 2, "owner_prepare_interrupted": "http_error_5xx",
+             "owner_prepare_after": later, "owner_gemini_until": later},
+            {"owner_prepare_attempts": 3, "owner_prepare_interrupted": "http_error_5xx"},
+            {"lifecycle_root_raw_id": 1}, {"next_action": "prepare"}, {"private": True},
+        ), start=1):
+            db.execute("INSERT INTO raw_item VALUES (?, ?)", (key, "b" if "private" in change
+                                                              else "a"))
+            row = {**base, **change, "raw_item_id": key}
+            db.execute("INSERT INTO scheduler_run VALUES ('belgrade','material_lifecycle',?,?)",
+                       (row["state"], json.dumps(row)))
+        assert observation._media_owner_backlog(db, now) == {
+            "past_deadline": 1, "attempts_exhausted": 2, "owner_approval": 1,
+            "gemini_paused": 1, "retry_later": 1, "awaiting_check": 1,
+        }
+
+
 def test_audit_backlog_counts_paused_older_topics_without_changing_due_count():
     with sqlite3.connect(":memory:") as db:
         db.execute("CREATE TABLE scheduler_run(city, task_type, status, details)")
