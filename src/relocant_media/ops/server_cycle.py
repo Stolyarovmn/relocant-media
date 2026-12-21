@@ -494,6 +494,19 @@ def guide_sources() -> dict[str, SourceConfig]:
     }
 
 
+def municipal_feeds() -> dict[str, SourceConfig]:
+    """Муниципальные ленты с обязательным чтением полного объявления."""
+    return {
+        source.id: source
+        for source in load_source_registry(SOURCES)
+        if source.id == source.extraction.strategy == "obrenovac_news"
+        and source.extraction.status == "active"
+        and source.source_type == "official_municipal_news"
+        and source.ownership == "official"
+        and not source.policy.high_risk
+    }
+
+
 def sports_sources() -> dict[str, SourceConfig]:
     return {
         source.id: source
@@ -721,7 +734,7 @@ def fetch_documents(package: EditorialPackage) -> tuple[EvidenceDocument, ...]:
     # Each source is re-read through the same parser used at intake.
     registered = {
         **venue_sources(), **review_only_venue_sources(), **media, **guide_sources(),
-        **sports_sources(),
+        **sports_sources(), **municipal_feeds(),
     }
     registered.update({
         key: load_source_file(SOURCES / f"{key}.yaml")
@@ -859,6 +872,7 @@ async def collect_sources(
     media = media_sources()
     guides = {} if submissions_only else guide_sources()
     sports = sports_sources()
+    municipal = {} if submissions_only else municipal_feeds()
     discovery_venues = discovery_venue_sources()
     news_feeds = () if submissions_only else load_verified_news_feeds(NEWS_DISCOVERY_REGISTRY)
     sources = {key: load_source_file(SOURCES / f"{key}.yaml")
@@ -868,6 +882,7 @@ async def collect_sources(
     sources.update(media)
     sources.update(guides)
     sources.update(sports)
+    sources.update(municipal)
     result["sources_synced"] = len(sources)
     result["media_sources"] = len(media)
     result["media_items"] = 0
@@ -1011,6 +1026,8 @@ async def collect_sources(
         collectors.update({key: build_collector(source, client) for key, source in media.items()})
         collectors.update({key: build_collector(source, client) for key, source in guides.items()})
         collectors.update({key: build_collector(source, client) for key, source in sports.items()})
+        collectors.update({key: build_collector(source, client)
+                           for key, source in municipal.items()})
 
         async def full_article(source_id: str, url: str) -> str:
             if url in fetched:
@@ -1201,6 +1218,7 @@ async def collect_sources(
         venue_results: list[_SourceResult] = []
         media_results: list[_SourceResult] = []
         sports_results: list[_SourceResult] = []
+        municipal_results: list[_SourceResult] = []
         transport_source = None
         if not submissions_only:
             transport_source = load_source_file(SOURCES / f"{TRANSPORT_MAP_SOURCE}.yaml")
@@ -1220,6 +1238,7 @@ async def collect_sources(
                     venue_results = await collect_feeds("venues", venues_to_collect)
                     sports_results = await collect_feeds("sports", sports)
                     media_results = await collect_feeds("media", media_to_collect)
+                    municipal_results = await collect_feeds("municipal_feeds", municipal)
 
             try:
                 water_notices = water_task.result()
@@ -1306,13 +1325,32 @@ async def collect_sources(
                         result["sports_deferred"] += 1
                         if fresh.action == "hold" and item.published_at_precision == "day":
                             metadata_holds.append(item)
-        for source_id, media_notices in zip(media_to_collect, media_results, strict=True):
+
+        def feed_counts(source_id: str) -> dict[str, int]:
             collector = collectors[source_id]
             counts = source_counts[source_id] = {
                 "articles": 0, "deferred": 0,
                 "article_errors": len(getattr(collector, "item_failures", [])),
                 "beyond_limit": getattr(collector, "beyond_limit", 0),
             }
+            return counts
+
+        for source_id, batch in zip(municipal, municipal_results, strict=True):
+            counts = feed_counts(source_id)
+            if isinstance(batch, Exception):
+                source_failure(source_id, "municipal_failed")
+                continue
+            for item in batch:
+                counts["articles"] += 1
+                if freshness_decision(
+                    item.title, item.body, item.published_at, now,
+                    published_at_precision=item.published_at_precision,
+                ).action == "keep":
+                    register_official(item)
+                else:
+                    counts["deferred"] += 1
+        for source_id, media_notices in zip(media_to_collect, media_results, strict=True):
+            counts = feed_counts(source_id)
             try:
                 if isinstance(media_notices, Exception):
                     raise media_notices

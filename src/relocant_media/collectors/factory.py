@@ -18,6 +18,7 @@ from relocant_media.collectors.linked_tour_map import STRATEGY as TOUR_MAP_STRAT
 from relocant_media.collectors.linked_tour_map import LinkedTourMapCollector
 from relocant_media.collectors.musicology_blog import MusicologyBlogCollector
 from relocant_media.collectors.natural_history_news import NaturalHistoryNewsCollector
+from relocant_media.collectors.obrenovac_news import ObrenovacNewsCollector
 from relocant_media.collectors.official_guide import OfficialGuideCollector
 from relocant_media.collectors.page_snapshot import PageSnapshotCollector
 from relocant_media.collectors.srbija_gov_article import SrbijaGovArticleCollector
@@ -43,6 +44,8 @@ def build_collector(source: SourceConfig, client: httpx.AsyncClient) -> Collecto
         return BelgradeNewsListCollector(source, client)
     if strategy == "cukarica_news":
         return CukaricaNewsCollector(source, client)
+    if strategy == "obrenovac_news":
+        return ObrenovacNewsCollector(source, client)
     if strategy == "venue_feed":
         return VenueFeedCollector(source, client)
     if strategy == "page_change_detection":

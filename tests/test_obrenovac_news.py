@@ -5,12 +5,12 @@ import httpx
 import pytest
 
 from relocant_media.collectors.obrenovac_news import ObrenovacNewsCollector, parse_notice
-from relocant_media.sources.registry import SourceConfig
+from relocant_media.ops.server_cycle import fetch_public_article, municipal_feeds
 
 BASE = "https://obrenovac.rs/"
 URL = BASE + "obavestenje-gradjanima/"
 FEED = BASE + "feed/"
-PUBLISHED = datetime(2026, 12, 20, 12, 30, tzinfo=UTC)
+PUBLISHED = datetime(2025, 12, 20, 12, 30, tzinfo=UTC)
 TITLE = "Обавештење за грађане"
 TEXT = "Радови на мрежи 10kV. " + "Тестни опис услуге за грађане. " * 5
 
@@ -53,12 +53,8 @@ def test_article_date_must_match_feed_and_full_text_excludes_navigation():
 
 @pytest.mark.asyncio
 async def test_municipality_collection_and_recheck_use_the_same_language_and_page():
-    source = SourceConfig.model_validate({
-        "id": "obrenovac_news", "url": BASE, "publisher": "Обреновац", "ownership": "official",
-        "name": "Обреновац", "language": "sr-Cyrl", "source_type": "official_municipal_news",
-        "categories": ["city"], "trust": 1.0, "check_every": "1h",
-        "extraction": {"strategy": "obrenovac_news", "feed_url": FEED, "page_text": True},
-    })
+    source = municipal_feeds()["obrenovac_news"]
+    assert source.policy.auto_publish and not source.policy.high_risk
     now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=20)
     calls = []
 
@@ -77,9 +73,58 @@ async def test_municipality_collection_and_recheck_use_the_same_language_and_pag
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         collector = ObrenovacNewsCollector(source, client)
         notices = await collector.collect()
-        assert notices == [await collector.collect_url(URL)]
+        assert notices == [await fetch_public_article(source, URL, client)]
         assert notices[0].body == TEXT.strip()
         for bad in (BASE, URL + "?preview=1", URL + "#more", URL.replace(".rs/", ".rs.evil/")):
             with pytest.raises(ValueError):
                 await collector.collect_url(bad)
     assert calls == [FEED, URL + "?rstr=cyr", URL, URL + "?rstr=cyr", URL]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_announcement_cannot_be_replaced_with_feed_text():
+    source = municipal_feeds()["obrenovac_news"]
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=20)
+
+    def respond(request):
+        if str(request.url) == FEED:
+            return httpx.Response(200, text=f"""
+                <rss version="2.0"><channel><item><title>{TITLE}</title>
+                <pubDate>{format_datetime(now)}</pubDate><link>{URL}</link>
+                <description>{TEXT}</description></item></channel></rss>""")
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        collector = ObrenovacNewsCollector(source, client)
+        with pytest.raises(ValueError):
+            await collector.collect()
+        assert len(collector.item_failures) == 1
+        with pytest.raises(httpx.HTTPStatusError):
+            await fetch_public_article(source, URL, client)
+
+
+@pytest.mark.asyncio
+async def test_timed_out_page_keeps_prior_article_and_recheck_has_its_own_deadline():
+    source = municipal_feeds()["obrenovac_news"]
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=20)
+    other = BASE + "izmena-saobracaja/"
+
+    def respond(request):
+        if str(request.url) == FEED:
+            items = "".join(
+                f"<item><title>{TITLE}</title><pubDate>{format_datetime(now)}</pubDate>"
+                f"<link>{link}</link><description>{TEXT}</description></item>"
+                for link in (URL, other)
+            )
+            return httpx.Response(200, text=f"<rss><channel>{items}</channel></rss>")
+        if str(request.url) == other + "?rstr=cyr":
+            raise TimeoutError
+        return httpx.Response(200, text=page(now))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        collector = ObrenovacNewsCollector(source, client)
+        notices = await collector.collect()
+        assert [n.url for n in notices] == [URL]
+        assert [f["url"] for f in collector.item_failures] == [other]
+        assert collector._deadline is None
+        assert await collector.collect_url(URL) == notices[0]

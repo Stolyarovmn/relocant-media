@@ -13,6 +13,7 @@ from relocant_media.collectors.cukarica_news import CukaricaExtractionError
 from relocant_media.collectors.news_discovery import NewsDiscoveryFeed, NewsLead
 from relocant_media.collectors.telegram_topics import TopicLead
 from relocant_media.ops import collection_timing, server_cycle
+from relocant_media.ops.server_cycle import municipal_feeds
 from relocant_media.storage.models import EditorialRun, RawItem
 from relocant_media.storage.sqlite_schema import initialize_sqlite
 
@@ -36,6 +37,7 @@ def collection(tmp_path, monkeypatch):
     monkeypatch.setattr(server_cycle, "datetime", Clock)
     monkeypatch.setattr(server_cycle, "venue_sources", lambda: {})
     monkeypatch.setattr(server_cycle, "sports_sources", lambda: {})
+    monkeypatch.setattr(server_cycle, "municipal_feeds", lambda: {})
     monkeypatch.setattr(server_cycle, "parse_beograd_news_list", lambda *_: cards)
     monkeypatch.setattr(server_cycle, "parse_cukarica_news_list", lambda *_: [])
     monkeypatch.setattr(server_cycle, "load_verified_news_feeds", lambda _: ())
@@ -88,6 +90,44 @@ def item(age, *, url=BEOGRAD, body="Самостоятельный первои�
 def rows(engine):
     with Session(engine) as session:
         return [(r.source_id, r.url, r.body) for r in session.scalars(select(RawItem))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["intake", "full", "timeout"])
+async def test_municipal_notices_only_enter_the_full_cycle_when_fresh(
+    collection, monkeypatch, mode,
+):
+    from relocant_media.collectors.obrenovac_news import ObrenovacNewsCollector
+
+    engine, _, _, _, _ = collection
+    monkeypatch.setattr(server_cycle, "municipal_feeds", municipal_feeds)
+    calls = []
+    url = "https://obrenovac.rs/obavestenje-gradjanima/"
+    fresh = CollectedItem(
+        "obrenovac_news", url, url, "Радови у Обреновцу", "Промена режима саобраћаја.",
+        NOW - timedelta(hours=1), published_at_precision="instant",
+    )
+
+    async def notices(self):
+        calls.append(self)
+        if mode == "timeout":
+            raise TimeoutError
+        self.item_failures = [{"error_type": "ValueError"}]
+        return [fresh, replace(fresh, url=url + "old/", external_id="old",
+                               published_at=NOW - timedelta(days=6))]
+
+    monkeypatch.setattr(ObrenovacNewsCollector, "collect", notices)
+    result = await server_cycle.collect_sources(engine, submissions_only=mode == "intake")
+    assert rows(engine) == ([(fresh.source_id, url, fresh.body)] if mode == "full" else [])
+    if mode == "intake":
+        assert not calls and "municipal_feeds" not in result["collection_seconds"]
+        return
+    assert len(calls) == 1 and "municipal_feeds" in result["collection_seconds"]
+    counts = result["source_counts"][fresh.source_id]
+    if mode == "timeout":
+        assert counts["municipal_failed"] == 1
+    else:
+        assert counts == {"articles": 2, "deferred": 1, "article_errors": 1, "beyond_limit": 0}
 
 
 @pytest.mark.asyncio

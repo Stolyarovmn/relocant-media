@@ -1,4 +1,5 @@
 """Объявления общины Обреновац. Лента нужна для поиска, доказательство даёт страница."""
+import asyncio
 import re
 from datetime import UTC, datetime
 
@@ -51,8 +52,31 @@ def parse_notice(html: str, url: str, *, feed_time: datetime | None = None) -> R
 
 
 class ObrenovacNewsCollector(VenueFeedCollector):
+    _deadline: float | None = None
+
+    async def collect(self) -> list[RawItem]:
+        self._deadline = asyncio.get_running_loop().time() + 25
+        try:
+            return await super().collect()
+        finally:
+            self._deadline = None
+
+    async def _fetch(self, url: str) -> str:
+        # Общий предел на ленту и все её страницы. Ошибка одной страницы
+        # остаётся в item_failures, уже проверенные объявления сохраняются.
+        loop = asyncio.get_running_loop()
+        deadline = self._deadline if self._deadline is not None else loop.time() + 25
+        try:
+            if loop.time() >= deadline:
+                raise TimeoutError
+            async with asyncio.timeout_at(deadline):
+                return await super()._fetch(url)
+        except TimeoutError as error:
+            raise ValueError("Истекло время чтения объявлений Обреноваца") from error
+
     async def _collect_article(
         self, url: str, entry: RawItem | None, *, require_page: bool = False,
+        gallery_calendar: str | None = None,
     ) -> RawItem:
         if self._source.id != SOURCE_ID or not ARTICLE.fullmatch(url):
             raise ValueError("Ожидается ссылка на новость Обреноваца")
