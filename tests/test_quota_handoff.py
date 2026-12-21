@@ -1894,6 +1894,34 @@ def test_full_cycle_can_export_paused_audits_without_consuming_an_attempt(
         assert requests
 
 
+@pytest.mark.parametrize(("minutes", "slots", "expected"), [
+    ((55, 55, 55, 55), 5, [2, 3, 4]),
+    ((60, 40, 10), 3, [4, 3, 2]),
+    ((61, 40, 10), 5, [4, 3]),
+    ((30, 30, 30), 2, [2, 3]),
+    ((4, 25, 25, 25), 3, [3, 4, 5]),
+])
+def test_reserve_third_paused_audit_only_when_all_three_due_within_an_hour(
+    database, minutes, slots, expected,
+):
+    from relocant_media.services.material_lifecycle import _read_record, reserve_quota_audits
+
+    _seed_paused_audits(database, count=len(minutes))
+    with Session(database) as session, session.begin():
+        ids = set(range(2, len(minutes) + 2))
+        for key, remaining in enumerate(minutes, 2):
+            row = _read_record(session, key)
+            deadline = (NOW + timedelta(minutes=remaining)).isoformat()
+            row.details = {**row.details, "deadline_at": deadline, "next_attempt_at": deadline}
+        session.flush()
+        assert reserve_quota_audits(session, now=NOW, slots=slots, eligible=ids) == expected
+        for key in ids:
+            state = _read_record(session, key).details
+            assert state["next_action"] == ("fallback" if key in expected else "audit_rejection")
+            assert state["fallback_attempts"] == state["audit_attempts"] == 0
+            assert state["deadline_at"] == (NOW + timedelta(minutes=minutes[key-2])).isoformat()
+
+
 @pytest.mark.parametrize("case", [
     "short", "changed", "host", "spent", "late", "outside", "none", "duplicate", "risk",
 ])

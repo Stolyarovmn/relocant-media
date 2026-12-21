@@ -1207,7 +1207,11 @@ def reserve_quota_audits(
         return []
     registry = _registry()
     reserved: list[int] = []
-    for _, key, record_id in sorted(candidates):
+    for deadline, key, record_id in sorted(candidates):
+        # При задержке Actions за два обычных интервала может состояться
+        # только один полный сбор. Третье место даём только срочным отказам.
+        if len(reserved) == 2 and deadline > now + timedelta(hours=1):
+            break
         record = _read_record(session, key)
         if (record is None or record.id != record_id
                 or record.details.get("next_action") != "audit_rejection"):
@@ -1230,7 +1234,7 @@ def reserve_quota_audits(
             session, record, run, post, now, reason="rejection_audit_model_unavailable",
         )
         reserved.append(key)
-        if len(reserved) >= min(slots, 2):
+        if len(reserved) >= min(slots, 3):
             break
     return reserved
 
