@@ -374,6 +374,147 @@ def _manual_draft(engine, reason, ownership="official"):
     return raw_id
 
 
+def _reserve_draft(engine):
+    from relocant_media.services.material_lifecycle import _read_record
+
+    with Session(engine) as session:
+        service, provider, raw_id = prepare_service(session, category="city")
+        sync_source(session, "belgrade", load_source_file(
+            Path("cities/belgrade/sources/media_nova.yaml")))
+        item = session.get(RawItem, raw_id)
+        item.source_id, item.url = "media_nova", "https://nova.rs/vesti/grad/primer/"
+        item.published_at, item.published_at_precision = NOW, "instant"
+        claims = _claims().model_dump()
+        claims["claims"][0]["citations"][0].update(source_id=item.source_id, url=item.url)
+        provider._responses["claims"] = type(_claims()).model_validate(claims)
+        session.commit()
+        run = service.prepare(raw_id)
+        run.outcome = {**run.outcome, "status": "human_review",
+                       "reason": "policy_requires_human_review"}
+        session.get(Post, run.post_id).status = "human_review"
+        session.commit()
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
+        record = _read_record(session, raw_id)
+        record.details = {**record.details, "fallback_attempts": 1, "attempt_kind": "fallback"}
+        session.commit()
+    return raw_id
+
+
+def test_reserve_reviews_only_its_own_public_draft_and_never_grants_approval(engine):
+    raw_id = _reserve_draft(engine)
+    provider = ReviewProvider()
+    assert prepare_owner_decision_holds(
+        engine, provider, _live, now=NOW, reserve_raw_id=raw_id + 1,
+    ) == {"prepared": 0, "blocked": 0}
+    assert not provider.calls
+    events = []
+    result = prepare_owner_decision_holds(
+        engine, provider, _live, now=NOW, reserve_raw_id=raw_id, audit=events.append,
+    )
+    assert result == {"prepared": 1, "blocked": 0}, (provider.calls, events[-1])
+    assert provider.calls[-2:] == ["independent_facts", "independent_utility"]
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=NOW)
+        assert state["next_action"] == "owner_approval" and state["owner_prepare_attempts"] == 1
+        run = session.get(EditorialRun, raw_id)
+        assert run.outcome["status"] == session.get(Post, run.post_id).status == "human_review"
+        assert not session.scalar(select(func.count()).select_from(Submission))
+        assert not before_delivery_attempt(session, raw_id, now=NOW, channel="owner")
+
+
+@pytest.mark.parametrize("case", [
+    "reader", "other_doc", "unregistered", "changed", "attempted", "primary", "deadline",
+])
+def test_ineligible_draft_does_not_consume_an_owner_attempt_or_reserve(engine, case):
+    from relocant_media.services.material_lifecycle import _read_record
+
+    raw_id = _reserve_draft(engine)
+    with Session(engine) as session, session.begin():
+        record = _read_record(session, raw_id)
+        run = session.get(EditorialRun, raw_id)
+        if case == "reader":
+            run.outcome = {**run.outcome, "_reader_submission_id": 502}
+        elif case == "other_doc":
+            run.evidence = {**run.evidence, "documents": run.evidence["documents"] * 2}
+        elif case == "unregistered":
+            session.get(Source, "media_nova").url = "https://unknown.example/"
+        elif case == "changed":
+            run.evidence = {**run.evidence, "body": "Другая версия"}
+        elif case == "deadline":
+            deadline = (NOW + timedelta(minutes=4)).isoformat()
+            record.details = {**record.details, "deadline_at": deadline,
+                              "next_attempt_at": deadline}
+        elif case == "attempted":
+            record.details = {**record.details, "owner_prepare_attempts": 1,
+                              "owner_prepare_after": NOW.isoformat()}
+        else:
+            record.details = {**record.details, "attempt_kind": "primary"}
+    provider = ReviewProvider()
+    assert prepare_owner_decision_holds(
+        engine, provider, _live, now=NOW, reserve_raw_id=raw_id,
+    ) == {"prepared": 0, "blocked": 0}
+    assert not provider.calls
+    with Session(engine) as session:
+        state = _read_record(session, raw_id).details
+        assert state.get("owner_prepare_attempts", 0) == int(case == "attempted")
+
+
+@pytest.mark.parametrize("case", [
+    "available", "short_pause", "spent", "queue", "resumed", "unfinished", "missing", "error",
+])
+def test_only_full_completed_reserve_with_spare_calls_can_prepare_a_draft(
+    engine, tmp_path, monkeypatch, case,
+):
+    from relocant_media.ai.openai_responses import OpenAIResponsesProvider
+    from relocant_media.ops import hosted_gpt_fallback, server_cycle
+    from relocant_media.services import owner_review_prepare
+
+    raw_id = _reserve_draft(engine)
+    initial = 19 if case == "spent" else 9
+    reviewer = ReviewProvider()
+
+    def run(*args, **kwargs):
+        reserve = kwargs["can_start"].__self__
+        reserve.calls = initial
+        if case == "missing":
+            kwargs["selection"].decisions[raw_id + 1] = "deadline"
+        return {"status": "processed", "materials": [{
+            "raw_item_id": raw_id, "status": "human_review",
+            "reason": "policy_requires_human_review", "call_offset": 0, "call_count": initial,
+            "lifecycle_state": "waiting",
+            "lifecycle_reason": "waiting_for_owner_review_preparation",
+            "settled_for_queue": case != "unfinished",
+        }]}
+
+    def generate(self, **kwargs):
+        self.calls += 1
+        if case == "error":
+            raise ValueError("Сбой проверки")
+        return reviewer.generate_json(**kwargs)
+
+    monkeypatch.setattr(server_cycle, "datetime", owner_review_prepare.datetime)
+    monkeypatch.setattr(server_cycle, "fetch_documents", _live)
+    monkeypatch.setattr(hosted_gpt_fallback, "run_hosted_fallback", run)
+    monkeypatch.setattr(OpenAIResponsesProvider, "generate_json", generate)
+    report = server_cycle._process_hosted_gpt(
+        engine, 1, tmp_path, "test-key", current_only=case == "queue",
+        resume_ids=frozenset({raw_id}) if case == "resumed" else None,
+        owner_cooldown=lambda: 1800 if case == "short_pause" else 26005,
+    )
+    row, = report["materials"]
+    assert report["status"] == "processed" and row["status"] == "human_review"
+    assert row["call_count"] == report["model_calls"]
+    assert report["model_calls"] == initial + report.get("owner_review_calls", 0)
+    if case == "available":
+        assert report["owner_review_calls"] == len(reviewer.calls) >= 2
+        assert row["lifecycle_reason"] == "waiting_for_owner_approval"
+        assert row["reason"] == "package_requires_review"
+    else:
+        assert row["lifecycle_reason"] == "waiting_for_owner_review_preparation"
+        assert report.get("owner_review_calls", 0) == int(case == "error")
+        assert not reviewer.calls
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", [
     "policy_requires_human_review", "sensitive_topic_requires_human_review", "borderline_relevance",

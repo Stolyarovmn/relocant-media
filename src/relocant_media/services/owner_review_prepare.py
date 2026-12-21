@@ -24,7 +24,7 @@ from relocant_media.ai.quota_diagnostics import safe_quota
 from relocant_media.ai.review_repair import review_with_repairs
 from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.dedup import event_key
-from relocant_media.domain.freshness import evidence_freshness
+from relocant_media.domain.freshness import RESERVE_MIN_REMAINING, evidence_freshness
 from relocant_media.domain.originality import copies_source_text
 from relocant_media.domain.policy import (
     HIGH_RISK_CATEGORIES,
@@ -491,6 +491,45 @@ def _block_detail(error: Exception, phase: str | None) -> str | None:
     return None
 
 
+def _public_reserve_draft(session: Session, raw_id: int, now: datetime) -> bool:
+    """Только первая проверка одной открытой статьи из завершённого резерва."""
+    from relocant_media.services.gpt_fallback import _registered_public, _registry
+    from relocant_media.services.material_lifecycle import (
+        _fingerprint,
+        _owner_reviews,
+        _read_record,
+        _stamp,
+        _validate,
+    )
+
+    record = _read_record(session, raw_id)
+    if record is None:
+        return False
+    data = record.details
+    if (not _validate(data) or data.get("raw_item_id") != raw_id
+            or data.get("state") != "waiting" or data.get("next_action") != "owner_prepare"
+            or data.get("reason") != "waiting_for_owner_review_preparation"
+            or data.get("attempt_kind") != "fallback" or data.get("fallback_attempts") != 1
+            or data.get("delivery_attempts") != 0
+            or any(key in data for key in ("owner_prepare_attempts", "owner_prepare_after",
+                                           "owner_prepare_interrupted", "lifecycle_root_raw_id",
+                                           "replacement_raw_item_id"))
+            or _stamp(data["deadline_at"]) < now + RESERVE_MIN_REMAINING):
+        return False
+    run, _, item, source = _candidate_rows(session, raw_id)
+    return (source.source_type == "news_media" and source.ownership == "media"
+            and source.auto_publish and not source.high_risk
+            and run.outcome.get("reason") == "policy_requires_human_review"
+            and not any(key in run.outcome for key in (
+                "_reader_submission_id", "_package", "_owner_review", "_owner_reason",
+                "_rich_delivery", "_media_delivery"))
+            and data.get("fingerprints") == {str(raw_id): _fingerprint(item)}
+            and run.evidence.get("documents") == [_snapshot_member(item, source)]
+            and EvidenceDocument.model_validate(run.evidence) == _document(item)
+            and not any(r.payload.get("raw_item_id") == raw_id for r in _owner_reviews(session))
+            and _registered_public(item, source, _registry().get(source.id)))
+
+
 def prepare_owner_decision_holds(
     engine: Engine,
     provider: StructuredAIProvider,
@@ -500,11 +539,15 @@ def prepare_owner_decision_holds(
     now: datetime | None = None,
     audit: Callable[[dict[str, Any]], None] | None = None,
     cooldown_remaining: Callable[[], float] | None = None,
+    reserve_raw_id: int | None = None,
 ) -> dict[str, int]:
     """Attach two fresh independent reviews while preserving final HUMAN_REVIEW status."""
     prepared = 0
     blocked = 0
-    for raw_item_id in pending_owner_decision_holds(engine, now=now)[:limit]:
+    pending = pending_owner_decision_holds(engine, now=now)
+    if reserve_raw_id is not None:
+        pending = [i for i in pending if type(reserve_raw_id) is int and i == reserve_raw_id]
+    for raw_item_id in pending[:limit]:
         # Один клиент обслуживает весь проход. Пока сервер требует паузу,
         # следующий черновик нельзя проверять или списывать его попытку.
         if cooldown_remaining is not None and cooldown_remaining() > 0:
@@ -515,6 +558,9 @@ def prepare_owner_decision_holds(
             audit({"role": "owner_review_prepare", "raw_item_id": raw_item_id, "status": "started"})
         try:
             with Session(engine) as session:
+                if (reserve_raw_id is not None
+                        and not _public_reserve_draft(session, raw_item_id, claimed_at)):
+                    continue
                 if not owner_preparation_due(
                     session, raw_item_id, now=claimed_at, claim=True,
                 ):
