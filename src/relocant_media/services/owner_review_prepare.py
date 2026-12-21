@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -33,6 +33,7 @@ from relocant_media.domain.policy import (
 )
 from relocant_media.domain.presentation import presentation_title
 from relocant_media.domain.sensitivity import SENSITIVE_TOPIC_REASON
+from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import (
     DeliveryBlockedError,
     _candidate,
@@ -46,6 +47,10 @@ from relocant_media.services.editorial_products import (
     verify_stored_presentation,
 )
 from relocant_media.services.material_lifecycle import (
+    _OWNER_PREPARE_DELAY,
+    TASK_TYPE,
+    _read_record,
+    _stamp,
     defer_interrupted_owner_review,
     owner_preparation_due,
 )
@@ -101,11 +106,13 @@ def _missing_official_source(run: EditorialRun) -> bool:
         isinstance(d, dict) and d.get("ownership") == "official" for d in documents)
 
 
-def pending_owner_decision_holds(engine: Engine, *, now: datetime | None = None) -> list[int]:
+def pending_owner_decision_holds(
+    engine: Engine, *, now: datetime | None = None, quota_reserve: bool = False,
+) -> list[int]:
     """Return fresh drafted outcomes the editorial could not decide, still unreviewed."""
     checked_at = now if now is not None else datetime.now(UTC)
     with Session(engine) as session:
-        rows = session.execute(
+        query = (
             select(EditorialRun, Post, RawItem, Source.source_type)
             .join(Post, EditorialRun.post_id == Post.id)
             .join(RawItem, EditorialRun.raw_item_id == RawItem.id)
@@ -115,7 +122,19 @@ def pending_owner_decision_holds(engine: Engine, *, now: datetime | None = None)
                 Post.status == PublicationStatus.HUMAN_REVIEW.value,
             )
             .order_by(EditorialRun.raw_item_id)
-        ).all()
+        )
+        if quota_reserve:
+            waiting = session.scalars(select(SchedulerRun).where(
+                SchedulerRun.task_type == TASK_TYPE, SchedulerRun.city == "belgrade",
+                SchedulerRun.status == "waiting",
+                SchedulerRun.details["owner_gemini_until"].as_string().is_not(None),
+            ))
+            ids = [r.details["raw_item_id"] for r in waiting
+                   if type(r.details.get("raw_item_id")) is int]
+            if not ids:
+                return []
+            query = query.where(EditorialRun.raw_item_id.in_(ids))
+        rows = session.execute(query).all()
         # Сохраняем исходный порядок внутри групп. Черновики без обязательного
         # подтверждения остаются видимыми и не вытесняют проверяемые материалы.
         return [
@@ -133,7 +152,8 @@ def pending_owner_decision_holds(engine: Engine, *, now: datetime | None = None)
                 precision=item.published_at_precision, source_type=source_type,
                 verified_at=item.ingested_at,
             ).action == "keep"
-            and owner_preparation_due(session, run.raw_item_id, now=checked_at)
+            and owner_preparation_due(session, run.raw_item_id, now=checked_at,
+                                      quota_reserve=quota_reserve)
         ]
 
 
@@ -491,14 +511,18 @@ def _block_detail(error: Exception, phase: str | None) -> str | None:
     return None
 
 
-def _public_reserve_draft(session: Session, raw_id: int, now: datetime) -> bool:
-    """Только первая проверка одной открытой статьи из завершённого резерва."""
+def _owner_version(run: EditorialRun) -> str:
+    return hashlib.sha256(canonical_json([run.evidence, run.outcome]).encode()).hexdigest()
+
+
+def _public_reserve_draft(
+    session: Session, raw_id: int, now: datetime, *, after_first: bool = False,
+) -> bool:
+    """Одна неизменная открытая статья, без доставки и ранее принятых решений."""
     from relocant_media.services.gpt_fallback import _registered_public, _registry
     from relocant_media.services.material_lifecycle import (
         _fingerprint,
         _owner_reviews,
-        _read_record,
-        _stamp,
         _validate,
     )
 
@@ -509,16 +533,31 @@ def _public_reserve_draft(session: Session, raw_id: int, now: datetime) -> bool:
     if (not _validate(data) or data.get("raw_item_id") != raw_id
             or data.get("state") != "waiting" or data.get("next_action") != "owner_prepare"
             or data.get("reason") != "waiting_for_owner_review_preparation"
-            or data.get("attempt_kind") != "fallback" or data.get("fallback_attempts") != 1
             or data.get("delivery_attempts") != 0
-            or any(key in data for key in ("owner_prepare_attempts", "owner_prepare_after",
-                                           "owner_prepare_interrupted", "lifecycle_root_raw_id",
+            or any(key in data for key in ("owner_prepare_interrupted", "lifecycle_root_raw_id",
                                            "replacement_raw_item_id"))
             or _stamp(data["deadline_at"]) < now + RESERVE_MIN_REMAINING):
         return False
-    run, _, item, source = _candidate_rows(session, raw_id)
+    fallback = data.get("attempt_kind") == "fallback" and data.get("fallback_attempts") == 1
+    if after_first:
+        primary = (data.get("attempt_kind") == "primary" and data.get("attempts") == 1
+                   and data.get("fallback_attempts") == 0)
+        if data.get("owner_prepare_attempts") != 1 or not (fallback or primary):
+            return False
+    elif not fallback or any(k in data for k in (
+        "owner_prepare_attempts", "owner_prepare_after",
+        "owner_gemini_until", "owner_quota_version",
+    )):
+        return False
+    run, post, item, source = _candidate_rows(session, raw_id)
+    draft = run.outcome.get("draft")
     return (source.source_type == "news_media" and source.ownership == "media"
             and source.auto_publish and not source.high_risk
+            and run.delivery_status == "pending" and run.staging_message_id is None
+            and post.telegram_message_id is None and post.published_at is None
+            and run.outcome.get("status") == post.status == "human_review"
+            and isinstance(draft, dict)
+            and (post.title, post.body) == (draft.get("title"), draft.get("body"))
             and run.outcome.get("reason") == "policy_requires_human_review"
             and not any(key in run.outcome for key in (
                 "_reader_submission_id", "_package", "_owner_review", "_owner_reason",
@@ -528,6 +567,54 @@ def _public_reserve_draft(session: Session, raw_id: int, now: datetime) -> bool:
             and EvidenceDocument.model_validate(run.evidence) == _document(item)
             and not any(r.payload.get("raw_item_id") == raw_id for r in _owner_reviews(session))
             and _registered_public(item, source, _registry().get(source.id)))
+
+
+def _remember_owner_quota(
+    session: Session, raw_id: int, claimed_at: datetime, failed_at: datetime,
+    error: GeminiWorkerError, version: str,
+) -> None:
+    seconds = safe_quota(error.quota).get("retry_seconds", 0)
+    if (error.phase != "http_error_429" or seconds <= _OWNER_PREPARE_DELAY.total_seconds()
+            or failed_at < claimed_at):
+        return
+    record = _read_record(session, raw_id)
+    after = (claimed_at + _OWNER_PREPARE_DELAY).isoformat()
+    if (record is None or record.status != "waiting"
+            or record.details.get("owner_prepare_after") != after):
+        return
+    try:
+        if not _public_reserve_draft(session, raw_id, failed_at, after_first=True):
+            return
+    except (DeliveryBlockedError, ValueError):
+        return
+    run = session.get(EditorialRun, raw_id)
+    if run and _owner_version(run) == version:
+        until = failed_at + timedelta(seconds=seconds)
+        record.details = {**record.details, "owner_quota_version": version,
+                          "owner_gemini_until": until.isoformat()}
+
+
+def _paused_version_matches(session: Session, raw_id: int, now: datetime) -> bool:
+    record = _read_record(session, raw_id)
+    run = session.get(EditorialRun, raw_id)
+    return (record is not None and record.status == "waiting" and run is not None
+            and record.details.get("owner_quota_version") == _owner_version(run)
+            and _public_reserve_draft(session, raw_id, now, after_first=True))
+
+
+def paused_owner_draft(engine: Engine, now: datetime) -> int | None:
+    """Ближайший срок среди публичных черновиков, прерванных длинным ответом 429."""
+    pending = pending_owner_decision_holds(engine, now=now, quota_reserve=True)
+    choices = []
+    with Session(engine) as session:
+        for raw_id in pending:
+            record = _read_record(session, raw_id)
+            try:
+                if record is not None and _paused_version_matches(session, raw_id, now):
+                    choices.append((_stamp(record.details["deadline_at"]), raw_id))
+            except (DeliveryBlockedError, ValueError):
+                continue
+    return min(choices)[1] if choices else None
 
 
 def prepare_owner_decision_holds(
@@ -540,11 +627,14 @@ def prepare_owner_decision_holds(
     audit: Callable[[dict[str, Any]], None] | None = None,
     cooldown_remaining: Callable[[], float] | None = None,
     reserve_raw_id: int | None = None,
+    quota_reserve: bool = False,
 ) -> dict[str, int]:
     """Attach two fresh independent reviews while preserving final HUMAN_REVIEW status."""
     prepared = 0
     blocked = 0
-    pending = pending_owner_decision_holds(engine, now=now)
+    if quota_reserve and (type(reserve_raw_id) is not int or reserve_raw_id <= 0):
+        raise ValueError("Нужен номер открытой статьи для повторной проверки")
+    pending = pending_owner_decision_holds(engine, now=now, quota_reserve=quota_reserve)
     if reserve_raw_id is not None:
         pending = [i for i in pending if type(reserve_raw_id) is int and i == reserve_raw_id]
     for raw_item_id in pending[:limit]:
@@ -553,20 +643,28 @@ def prepare_owner_decision_holds(
         if cooldown_remaining is not None and cooldown_remaining() > 0:
             break
         claimed_at = now or datetime.now(UTC)
+        version = None
         attempt = _OwnerReviewAttempt(provider, audit)
         if audit is not None:
             audit({"role": "owner_review_prepare", "raw_item_id": raw_item_id, "status": "started"})
         try:
             with Session(engine) as session:
-                if (reserve_raw_id is not None
+                if quota_reserve:
+                    if not _paused_version_matches(session, raw_item_id, claimed_at):
+                        continue
+                elif (reserve_raw_id is not None
                         and not _public_reserve_draft(session, raw_item_id, claimed_at)):
                     continue
                 if not owner_preparation_due(
-                    session, raw_item_id, now=claimed_at, claim=True,
+                    session, raw_item_id, now=claimed_at, claim=True, quota_reserve=quota_reserve,
                 ):
                     continue
                 session.commit()
                 package = _build_package(session, raw_item_id)
+                if reserve_raw_id is None:
+                    run = session.get(EditorialRun, raw_item_id)
+                    if run:
+                        version = _owner_version(run)
             package = review_with_repairs(
                 package,
                 attempt,
@@ -598,7 +696,12 @@ def prepare_owner_decision_holds(
                 phase = error.phase
             elif attempt.format_interrupted(error):
                 phase = "review_format_interrupted"
-            if phase:
+            if (version and isinstance(error, GeminiWorkerError)
+                    and attempt.interruption is error and error.phase == "http_error_429"):
+                with Session(engine) as session, session.begin():
+                    _remember_owner_quota(session, raw_item_id, claimed_at,
+                                          now or datetime.now(UTC), error, version)
+            if phase and not quota_reserve:
                 with Session(engine) as session, session.begin():
                     defer_interrupted_owner_review(
                         session, raw_item_id, claimed_at=claimed_at,

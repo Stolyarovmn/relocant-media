@@ -776,6 +776,156 @@ class InterruptedReview(ReviewProvider):
         return json.dumps(data)
 
 
+def _quota_interruption(engine, task="independent_facts", seconds=21600, reject=False):
+    error = GeminiWorkerError("PRIVATE RESPONSE")
+    error.phase = "http_error_429"
+    error.quota = {"retry_seconds": seconds}
+    result = prepare_owner_decision_holds(
+        engine, InterruptedReview(task, error, reject=reject), _live, now=NOW,
+    )
+    assert result == {"prepared": 0, "blocked": 1}
+
+
+@pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])
+@pytest.mark.parametrize("primary", [False, True])
+def test_quota_preserves_second_review_for_one_fresh_public_draft(engine, task, primary):
+    from relocant_media.services.material_lifecycle import _read_record
+    from relocant_media.services.owner_review_prepare import paused_owner_draft
+
+    raw_id = _reserve_draft(engine)
+    if primary:
+        with Session(engine) as session, session.begin():
+            record = _read_record(session, raw_id)
+            record.details = {**record.details, "attempt_kind": "primary",
+                              "attempts": 1, "fallback_attempts": 0}
+    _quota_interruption(engine, task)
+    after = NOW + timedelta(minutes=35)
+    assert not pending_owner_decision_holds(engine, now=after)
+    assert paused_owner_draft(engine, after) == raw_id
+    with Session(engine) as session:
+        data = lifecycle_state(session, raw_id, now=after)
+        assert data["owner_prepare_attempts"] == 1
+        assert "PRIVATE" not in str(data)
+    provider = ReviewProvider()
+    for key in [raw_id + 1, raw_id, raw_id]:
+        prepare_owner_decision_holds(
+            engine, provider, _live, now=after, reserve_raw_id=key, quota_reserve=True,
+        )
+    assert provider.calls.count("independent_utility") == 1
+    assert provider.calls[-2:] == ["independent_facts", "independent_utility"]
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=after)
+        assert state["next_action"] == "owner_approval" and state["owner_prepare_attempts"] == 2
+        assert "owner_gemini_until" not in state and "owner_quota_version" not in state
+        assert state["deadline_at"] == data["deadline_at"]
+        assert not session.scalar(select(func.count()).select_from(Submission))
+        assert session.get(EditorialRun, raw_id).delivery_status == "pending"
+
+
+@pytest.mark.parametrize("case", ["short", "invalid", "elapsed", "reader", "reject", "changed",
+                                  "receipt", "expired", "another_source", "unregistered"])
+def test_quota_does_not_open_unverified_drafts_or_extend_deadlines(engine, case):
+    from relocant_media.services.material_lifecycle import _read_record
+    from relocant_media.services.owner_review_prepare import paused_owner_draft
+
+    raw_id = _reserve_draft(engine)
+    seconds = {"short": 1800, "invalid": True, "elapsed": 2100}.get(case, 21600)
+    _quota_interruption(engine, "independent_utility", seconds, reject=case == "reject")
+    after = NOW + timedelta(minutes=35)
+    with Session(engine) as session, session.begin():
+        run = session.get(EditorialRun, raw_id)
+        record = _read_record(session, raw_id)
+        if case == "reader":
+            run.outcome = {**run.outcome, "_reader_submission_id": 501}
+        elif case == "changed":
+            run.outcome = {**run.outcome, "extra": "new"}
+        elif case == "receipt":
+            run.staging_message_id = 300
+        elif case == "expired":
+            after = datetime.fromisoformat(record.details["deadline_at"])
+        elif case == "another_source":
+            session.get(RawItem, raw_id).url += "changed"
+        elif case == "unregistered":
+            session.get(Source, "media_nova").url = "https://unknown.example/"
+    if case in ("short", "invalid", "elapsed", "reject"):
+        assert pending_owner_decision_holds(engine, now=after) == [raw_id]
+    assert paused_owner_draft(engine, after) is None
+    reviewer = ReviewProvider()
+    assert prepare_owner_decision_holds(
+        engine, reviewer, _live, now=after, reserve_raw_id=raw_id, quota_reserve=True,
+    ) == {"prepared": 0, "blocked": 0}
+    assert not reviewer.calls
+    with Session(engine) as session:
+        assert _read_record(session, raw_id).details["owner_prepare_attempts"] == 1
+
+
+@pytest.mark.parametrize("case", [
+    "idle", "after_packet", "unfinished", "busy", "additional", "no_access", "spent",
+    "unavailable", "no_marker", "unclaimed", "provider_error",
+])
+def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, monkeypatch, case):
+    from relocant_media.ai.openai_responses import MIN_CALLS_TO_START, OpenAIResponsesProvider
+    from relocant_media.ops import hosted_gpt_fallback, server_cycle
+    from relocant_media.services import owner_review_prepare
+    from relocant_media.services.material_lifecycle import _read_record
+
+    raw_id = _reserve_draft(engine)
+    _quota_interruption(engine, seconds=60 if case == "no_marker" else 21600)
+    reviewer = ReviewProvider()
+    checked = []
+    initial = {"after_packet": 10, "spent": 19, "unfinished": 1}.get(case, 0)
+
+    def run(*args, **kwargs):
+        if case == "unclaimed":
+            kwargs["selection"].decisions[raw_id + 2] = "capacity"
+        if not initial:
+            return {"status": "provider_unavailable" if case == "unavailable"
+                    else "no_pending_candidates", "materials": []}
+        kwargs["can_start"].__self__.calls = initial
+        return {"status": "processed", "materials": [
+            {"raw_item_id": raw_id + 1, "call_offset": 0, "call_count": initial,
+             "status": "skipped", "settled_for_queue": case != "unfinished"}]}
+
+    def access(self):
+        checked.append(self.calls)
+        if case == "no_access":
+            raise ValueError("PRIVATE")
+
+    def generate(self, **kwargs):
+        self.calls += 1
+        assert self.calls <= self.call_limit == initial + MIN_CALLS_TO_START
+        if case == "provider_error":
+            raise ValueError("PRIVATE")
+        return reviewer.generate_json(**kwargs)
+
+    monkeypatch.setattr(server_cycle, "datetime", owner_review_prepare.datetime)
+    monkeypatch.setattr(server_cycle, "fetch_documents", _live)
+    monkeypatch.setattr(hosted_gpt_fallback, "run_hosted_fallback", run)
+    monkeypatch.setattr(OpenAIResponsesProvider, "check_access", access)
+    monkeypatch.setattr(OpenAIResponsesProvider, "generate_json", generate)
+    report = server_cycle._process_hosted_gpt(
+        engine, 1, tmp_path, "test-key", current_only=case == "additional",
+        owner_retry=case != "busy", owner_cooldown=lambda: 0,
+    )
+    assert checked == ([0] if case in ("idle", "provider_error", "no_access") else [])
+    assert "PRIVATE" not in str(report)
+    assert len(report["materials"]) == int(bool(initial))
+    assert report["model_calls"] == initial + report.get("owner_retry_calls", 0)
+    with Session(engine) as session:
+        data = _read_record(session, raw_id).details
+    if case in ("idle", "after_packet"):
+        assert data["owner_prepare_attempts"] == 2 and data["next_action"] == "owner_approval"
+        assert report["owner_retry_prepared"] == 1 and not report["owner_retry_blocked"]
+        assert report["owner_retry_calls"] == len(reviewer.calls) >= 2
+    elif case == "provider_error":
+        assert report["owner_retry_blocked"] == 1 and report["owner_retry_calls"] == 1
+        assert data["owner_prepare_attempts"] == 2 and "owner_prepare_interrupted" not in data
+    else:
+        assert report.get("owner_retry_error", 0) == int(case == "no_access")
+        assert data["owner_prepare_attempts"] == 1 and "owner_retry_calls" not in report
+        assert not reviewer.calls
+
+
 @pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])
 @pytest.mark.parametrize("pause", [False, True])
 def test_owner_review_preserves_next_draft_only_on_explicit_5xx_delay(engine, task, pause):

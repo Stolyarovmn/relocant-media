@@ -12,7 +12,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -248,6 +248,9 @@ from relocant_media.sources.registry import SourceConfig, load_source_file, load
 from relocant_media.storage.media_models import RawItemMediaSnapshot
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source, Submission
 from relocant_media.storage.sqlite_schema import verify_sqlite_schema
+
+if TYPE_CHECKING:
+    from relocant_media.ai.openai_responses import OpenAIResponsesProvider
 
 SOURCES = Path("cities/belgrade/sources")
 _SERVER_VENUE_STRATEGIES = frozenset({
@@ -1983,7 +1986,9 @@ def _finish_public_owner_draft(
     return True
 
 
-def _public_owner_candidates(rows: list[dict[str, Any]], calls: int) -> list[dict[str, Any]]:
+def _public_owner_candidates(
+    rows: list[dict[str, Any]], calls: int,
+) -> list[dict[str, Any]] | None:
     """Порядок пакета сохраняется. Неполный журнал не разрешает новую проверку."""
     seen: set[int] = set()
     offset = 0
@@ -1994,7 +1999,7 @@ def _public_owner_candidates(rows: list[dict[str, Any]], calls: int) -> list[dic
                 or row.get("settled_for_queue") is not True
                 or type(row.get("call_offset")) is not int or row["call_offset"] != offset
                 or type(count) is not int or count <= 0):
-            return []
+            return None
         seen.add(key)
         offset += count
         if (row.get("status") == "human_review"
@@ -2002,7 +2007,46 @@ def _public_owner_candidates(rows: list[dict[str, Any]], calls: int) -> list[dic
                 and row.get("lifecycle_state") == "waiting"
                 and row.get("lifecycle_reason") == "waiting_for_owner_review_preparation"):
             candidates.append(row)
-    return candidates if offset == calls else []
+    return candidates if offset == calls else None
+
+
+def _retry_paused_owner_draft(
+    engine: Engine, provider: ServerAI, reserve: "OpenAIResponsesProvider", result: dict[str, Any],
+) -> None:
+    """Одна прерванная проверка из прошлых циклов, без нового прохода."""
+    from relocant_media.ai.openai_responses import MIN_CALLS_TO_START
+    from relocant_media.services.material_lifecycle import lifecycle_state
+    from relocant_media.services.owner_review_prepare import (
+        paused_owner_draft,
+        prepare_owner_decision_holds,
+    )
+
+    before = reserve.calls
+    try:
+        if not reserve.can_start():
+            return
+        raw_id = paused_owner_draft(engine, datetime.now(UTC))
+        if raw_id is None:
+            return
+        if not before:
+            reserve.check_access()
+        if not reserve.can_start():
+            return
+        reserve.call_limit = min(reserve.call_limit, before + MIN_CALLS_TO_START)
+        summary = prepare_owner_decision_holds(
+            engine, provider, fetch_documents, limit=1, reserve_raw_id=raw_id, quota_reserve=True,
+        )
+        if summary["prepared"] or summary["blocked"]:
+            result["owner_retry_prepared"] = summary["prepared"]
+            result["owner_retry_blocked"] = summary["blocked"]
+            with Session(engine) as session, session.begin():
+                lifecycle_state(session, raw_id, now=datetime.now(UTC))
+    except Exception:
+        # Предыдущие решения сохраняются. Тексты ошибок провайдера в журнал не идут.
+        result["owner_retry_error"] = 1
+    finally:
+        if reserve.calls > before:
+            result["owner_retry_calls"] = reserve.calls - before
 
 
 def _process_hosted_gpt(
@@ -2010,6 +2054,7 @@ def _process_hosted_gpt(
     current_only: bool = False, resume_ids: frozenset[int] | None = None,
     prior_calls: int = 0, ranked_ids: tuple[int, ...] = (),
     owner_cooldown: Callable[[], float] | None = None,
+    owner_retry: bool = False,
 ) -> dict[str, Any]:
     from relocant_media.ai.openai_responses import MAX_CALLS, MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
@@ -2052,11 +2097,14 @@ def _process_hosted_gpt(
         rows = result.get("materials") or []
         if (owner_cooldown is not None and not current_only and not prior_calls
                 and resume_ids is None and skip_raw_id is None and not ranked_ids
-                and result["status"] == "processed" and not omitted and rows):
+                and not omitted and (
+                    (result["status"] == "processed" and rows)
+                    or (result["status"] == "no_pending_candidates" and not rows))):
             before = reserve.calls
-            for row in _public_owner_candidates(rows, before):
+            candidates = _public_owner_candidates(rows, before)
+            for row in candidates or []:
                 if not (owner_cooldown() > 1800 and reserve.can_start()):
-                    break
+                    continue
                 try:
                     if not _finish_public_owner_draft(engine, provider, row):
                         continue
@@ -2067,6 +2115,9 @@ def _process_hosted_gpt(
                     row["owner_review_offset"] = before
                     result["owner_review_calls"] = reserve.calls - before
                 break
+            else:
+                if owner_retry and candidates is not None:
+                    _retry_paused_owner_draft(engine, provider, reserve, result)
     return {**result, "model_calls": reserve.calls}
 
 
@@ -2613,6 +2664,15 @@ def main() -> None:
                         # Согласование использует базовую GEMINI_MODEL, как и аудит отказов.
                         owner_cooldown=None if args.queue_only or args.submissions_only else
                         lambda: routed.cooldown_remaining("audit_rejection"),
+                        owner_retry=(
+                            not resume and not args.queue_only and not args.submissions_only
+                            and result.get("status") in ("PRIMARY_OK", "PRIMARY_PARTIAL")
+                            and result.get("remaining_count") == 0
+                            and result.get("remaining_due_count") == 0
+                            and result.get("gpt_deferred_count") == 0
+                            and result.get("processing_errors") == []
+                            and not result.get("quota_deferred_count")
+                        ),
                     )
                 except Exception as error:
                     hosted_report = {"status": "failed", "error_type": type(error).__name__}
