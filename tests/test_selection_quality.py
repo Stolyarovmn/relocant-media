@@ -470,6 +470,28 @@ def test_selection_policy_preserves_current_disruption_and_procedure_change_boun
     assert "подтверждённое новое обстоятельство и дату" in instruction
 
 
+def test_local_dates_for_public_media_do_not_move_a_custom_to_the_next_day() -> None:
+    profile = load_city_profile("belgrade")
+    doc = _document().model_copy(update={
+        "source_id": "media_rts", "url": "https://www.rts.rs/vesti/test.html",
+        "title": "Danas je praznik", "body": "Danas porodice obeležavaju praznik.",
+        "published_at": datetime(2026, 12, 20, 22, 45, tzinfo=UTC),
+        "published_at_precision": "instant",
+    })
+    rejected = _ranking("culture").model_copy(update={"should_process": False})
+    provider = CapturingProvider({"rank": rejected})
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(doc,), now=datetime(2026, 12, 20, 23, 5, tzinfo=UTC))
+    request, = provider.requests
+    calendar = json.loads(request["prompt"])["selection_calendar"]
+    assert calendar["review_date"] == "2026-12-21"
+    assert calendar["sources"][0]["published_on_local"] == "2026-12-20"
+    assert calendar["sources"][0]["timezone"] == "Europe/Belgrade"
+    assert "обычай" in request["system_instruction"]
+    assert "locality=country" in request["system_instruction"]
+    assert result.reason == "ranking_rejected"
+
+
 def test_country_scope_and_evergreen_are_explicit() -> None:
     profile = load_city_profile("belgrade")
     profile = profile.model_copy(update={
@@ -478,6 +500,8 @@ def test_country_scope_and_evergreen_are_explicit() -> None:
     ranking = _ranking().model_copy(update={
         "selection": brief(profile).model_copy(update={"locality": "country"}),
     })
+    from relocant_media.ai.audience_policy import profile_audience_policy
+    assert "locality=country" not in profile_audience_policy(profile)
     assert selection_reason(ranking, profile, (_document(),)) == (
         "selection_geography_outside_profile"
     )

@@ -1,7 +1,12 @@
 """Shared selection and utility-review criteria for the intended audience."""
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 from relocant_media.ai.channel_style import CHANNEL_DRAFT_STYLE
+from relocant_media.ai.models import EvidenceDocument
 from relocant_media.domain.city_profile import CityEditorialProfile
+from relocant_media.domain.freshness import publication_date_context
 
 AUDIENCE_MISMATCH_FLAG = "Не обоснованы связь с жизнью в Сербии и интерес читателя"
 PROFILE_AUDIENCE_MISMATCH_FLAG = "Не обоснованы связь с жизнью города и интерес читателя"
@@ -38,6 +43,21 @@ practical_value не ниже 2 из 4; свежесть и ясность не 
 """
 
 
+def selection_calendar(profile: CityEditorialProfile, documents: tuple[EvidenceDocument, ...],
+                       now: datetime) -> dict[str, object]:
+    """Разделяем дату отбора и дату сообщения каждого источника."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("Время отбора должно содержать часовой пояс")
+    return {
+        "review_date": now.astimezone(ZoneInfo(profile.timezone)).date().isoformat(),
+        "sources": [
+            dict(source_id=d.source_id, url=d.url, **publication_date_context(
+                d.published_at, d.published_at_precision, timezone_name=profile.timezone,
+            )) for d in documents
+        ],
+    }
+
+
 def profile_audience_policy(profile: CityEditorialProfile) -> str:
     """Новая политика применима только с явно указанной конфигурацией города."""
     geography = (
@@ -49,6 +69,20 @@ def profile_audience_policy(profile: CityEditorialProfile) -> str:
         if profile.geography.allow_country_scope else
         "Общенациональная тема без явно подтверждённой связи с городом не подходит. "
     )
+    if profile.city_id == "belgrade" and profile.geography.allow_country_scope:
+        geography += (
+            "Оцени конкретные последствия и для части аудитории. Подтверждённые сроки "
+            "или порядок выплат в Сербии, изменения цен или условий работы для жителей "
+            "могут иметь ценность understanding при locality=country без упоминания Белграда. "
+            "Отделяй факты от обещаний, прогнозов и бюджетного спора. Сохраняй категорию риска. "
+            "Утрата рабочих мест на местном предприятии может быть новостью и без инструкции. "
+            "Для city_life проверь также connection. Если источник объясняет, какой обычай "
+            "люди соблюдают именно сейчас и что он означает, это самостоятельный повод. "
+            "Одной календарной даты, подборки годовщин или старой справки недостаточно. "
+            "Если передан selection_calendar, review_date обозначает дату отбора. "
+            "Привязывай «сегодня» и danas к дате конкретного источника. Не выводи дату "
+            "события из даты статьи и не выдавай прошлый повод за текущий. "
+        )
     return (
         f"Редакция: {profile.city_name}, {profile.country_name}. "
         f"Аудитория: {profile.audience.name}. "
