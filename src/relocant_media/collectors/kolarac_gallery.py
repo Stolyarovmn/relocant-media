@@ -8,6 +8,8 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
+from relocant_media.domain.publication_time import BELGRADE
+
 _BASE = "https://www.kolarac.rs/"
 _HOSTS = {"www.kolarac.rs", "kolarac.rs"}
 _GALLERY_PATH = re.compile(r"/galerija/[a-z0-9-]+/?")
@@ -20,6 +22,13 @@ _LAST_DAY = re.compile(r"(\d{1,2})\.\s+([a-zčćšžđа-я]+)\s+(\d{4})\.?", re
 _DAY_MONTH = re.compile(r"(\d{1,2})\.\s+([a-zčćšžđа-я]+)", re.I)
 _CLOCK = re.compile(r"(\d{1,2})[:.](\d{2})")
 _OPENING_LEAD = re.compile(r"\b(?:otvaranje izložbe|отварање изложбе)\b", re.I)
+_AWARD = re.compile(
+    r"\b(?:nakon svečane dodele nagrade|након свечане доделе награде)\b"
+    r"[^.!?\d]{0,100}$", re.I,
+)
+_THEN_EXHIBITION = re.compile(
+    r"\s+(?:biće otvorena (?:i )?izložba|биће отворена (?:и )?изложба)\b", re.I,
+)
 _VERBAL_START = re.compile(
     r"\b(\d{1,2})\.\s+([a-zčćšžđа-я]+)(?:\s+(\d{4})\.)?[,]?\s+[uу]\s+"
     r"(\d{1,2})(?:[:.](\d{2})|\s+(?:časova|sati|часова|сати))\b", re.I,
@@ -43,6 +52,7 @@ class GalleryAnnouncement:
     published_at: datetime
     opening: datetime
     last_day: date
+    requires_calendar: bool = False
 
 
 def gallery_url(url: str) -> str | None:
@@ -102,6 +112,61 @@ def _publication(soup: BeautifulSoup, url: str) -> datetime:
 def _text(root: Tag, selector: str) -> str:
     nodes = root.select(selector, limit=2)
     return nodes[0].get_text(" ", strip=True) if len(nodes) == 1 else ""
+
+
+def _after_award(root: Tag, body: str) -> datetime:
+    """В тексте дано время вручения. Открытие позже, его время указано в шапке."""
+    day = _DAY_MONTH.fullmatch(_text(root, ".kolarac-department-date"))
+    clock = _CLOCK.fullmatch(_text(root, ".kolarac-department-time"))
+    times = list(_VERBAL_START.finditer(body))
+    if (not day or not clock or len(times) != 1
+            or not _AWARD.search(body[:times[0].start()])
+            or not _THEN_EXHIBITION.match(body, times[0].end())
+            or len(re.findall(r"\b\d{1,2}[:.]\d{2}\b", body)) != 1
+            or re.search(r"\b[uу]\s+\d{1,2}\s+(?:časova|sati|часова|сати)\b", body, re.I)):
+        raise ValueError("Kolarac gallery opening paragraph missing or ambiguous")
+    date_text, month, year, hour, minute = times[0].groups()
+    number = _MONTHS.get(month.casefold())
+    if (not number or not year or not minute or number != _MONTHS.get(day[2].casefold())
+            or int(date_text) != int(day[1])):
+        raise ValueError("Не совпадает день церемонии и выставки")
+    ceremony = datetime(int(year), number, int(date_text), int(hour), int(minute))
+    opening = ceremony.replace(hour=int(clock[1]), minute=int(clock[2]))
+    if opening <= ceremony:
+        raise ValueError("Открытие должно следовать за церемонией")
+    return opening
+
+
+def check_gallery_calendar(html: str, url: str, exhibit: GalleryAnnouncement) -> None:
+    """Сверяем именно время открытия по одной записи официального календаря."""
+    soup = BeautifulSoup(html, "html.parser")
+    rows = [
+        row for row in soup.select(
+            "[data-kolarac-calendar-upcoming-items] article.kcl-item-galerija"
+            "[data-kolarac-calendar-item]"
+        )
+        if any(gallery_url(urljoin(_BASE, str(a["href"]))) == url
+               for a in row.select("a.kcl-details[href]"))
+    ]
+    if len(rows) != 1:
+        raise ValueError("Нет однозначной записи выставки в календаре")
+    row = rows[0]
+    opening = exhibit.opening
+    clock = _CLOCK.fullmatch(_text(row, ".kcl-period-clock"))
+    labels = [tag.get_text(" ", strip=True).casefold() for tag in row.select(".kcl-period-label")]
+    end = datetime.combine(exhibit.last_day, datetime.min.time(), BELGRADE) + timedelta(days=1)
+    until = _DAY_MONTH.fullmatch(_text(row, ".kcl-period-date-secondary"))
+    if (len(row.select("a.kcl-details[href]")) != 1
+            or _text(row, ".kcl-title") != exhibit.title
+            or _CHANGE.search(row.get_text(" ", strip=True))
+            or labels not in (["otvaranje", "traje do"], ["отварање", "траје до"])
+            or _text(row, ".kcl-period-opening-day") != f"{opening.day}."
+            or _MONTHS.get(_text(row, ".kcl-period-opening-month").casefold()) != opening.month
+            or not clock or (int(clock[1]), int(clock[2])) != (opening.hour, opening.minute)
+            or not until or int(until[1]) != exhibit.last_day.day
+            or _MONTHS.get(until[2].casefold()) != exhibit.last_day.month
+            or row.get("data-kolarac-event-end") != str(int(end.timestamp()) - 1)):
+        raise ValueError("Карточка выставки не совпадает с календарём")
 
 
 def _opening_date(root: Tag, last_day: date) -> datetime:
@@ -164,13 +229,21 @@ def parse_gallery_announcement(html: str, url: str) -> GalleryAnnouncement:
     if month_number is None:
         raise ValueError("unknown Kolarac gallery closing month")
     last_day = date(int(deadline[3]), month_number, int(deadline[1]))
-    opening = _opening_date(root, last_day)
+    after_award = not _OPENING_LEAD.search(body) and bool(_THEN_EXHIBITION.search(body))
+    opening = _after_award(root, body) if after_award else _opening_date(root, last_day)
     if not timedelta(0) <= last_day - opening.date() <= timedelta(days=120):
         raise ValueError("inconsistent Kolarac gallery dates")
     details = " ".join(f"{label}: {values[0]}" for label, values in facts.items()
                        if len(values) == 1)
+    if after_award:
+        # В кавычках здесь название премии. Сохраняем весь заголовок выставки.
+        name = []
+        day = _text(root, ".kolarac-department-date")
+        clock = _text(root, ".kolarac-department-time")
+        label = "Отварање" if "изложба" in body.casefold() else "Otvaranje"
+        body = f"{label}: {day} {clock}\n\n{body}"
     return GalleryAnnouncement(
         title, name[0].strip() if len(name) == 1 else title,
         f"{body}\n\n{details}", _publication(soup, canonical),
-        opening, last_day,
+        opening, last_day, requires_calendar=after_award,
     )
