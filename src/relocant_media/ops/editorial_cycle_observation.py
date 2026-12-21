@@ -579,7 +579,7 @@ def _source_counts(data: object) -> dict[str, dict[str, int]]:
         return {}
     fields = ("invalid_article", "removed_article", "list_failed", "venue_failed",
               "sports_failed", "media_failed", "guide_failed", "articles", "deferred",
-              "article_errors", "beyond_limit")
+              "municipal_failed", "article_errors", "beyond_limit")
     result = {}
     for path in Path("cities/belgrade/sources").glob("*.yaml"):
         counts = data.get(path.stem)

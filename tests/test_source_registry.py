@@ -5,8 +5,15 @@ from relocant_media.sources.registry import load_source_registry
 
 def test_belgrade_source_registry_loads_and_has_unique_ids() -> None:
     sources = load_source_registry(Path("cities/belgrade/sources"))
-    assert len(sources) == 43
+    assert len(sources) == 44
     assert len({source.id for source in sources}) == len(sources)
+
+    municipalities = {s.id: s for s in sources if s.source_type == "official_municipal_news"}
+    obrenovac = municipalities["obrenovac_news"]
+    assert obrenovac.ownership == "official" and obrenovac.extraction.status == "active"
+    assert obrenovac.extraction.feed_url == "https://obrenovac.rs/feed/"
+    assert obrenovac.policy == municipalities["cukarica_news"].policy
+    assert obrenovac.categories == municipalities["cukarica_news"].categories
 
     euprava = next(source for source in sources if source.id == "euprava_foreigner_registration")
     assert euprava.policy.high_risk is True

@@ -1,0 +1,20 @@
+id: obrenovac_news
+name: Градска општина Обреновац — вести
+publisher: Градска општина Обреновац
+ownership: official
+url: https://obrenovac.rs/
+source_type: official_municipal_news
+language: sr-Cyrl
+categories: [city, events, transport, utilities]
+trust: 1.0
+check_every: 1h
+extraction:
+  strategy: obrenovac_news
+  status: active
+  feed_url: https://obrenovac.rs/feed/
+  page_text: true
+policy:
+  auto_publish: true
+verification:
+  checked_at: 2026-12-21
+  note: В шести записях проверены полные страницы и совпадение дат с лентой. Для повторного чтения используется та же кириллическая версия сайта.
