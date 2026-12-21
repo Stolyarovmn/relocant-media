@@ -195,6 +195,31 @@ def _media_first_attempts(db: sqlite3.Connection, bounds: tuple[str, str]) -> di
                 for key, _ in windows if key in by_window]}
 
 
+def _waiting_audits(db: sqlite3.Connection, now: str) -> dict[str, int]:
+    """Все ожидающие перепроверки на момент снимка, включая отложенные до срока."""
+    rows = db.execute(
+        """SELECT json_extract(details, '$.reason') = 'primary_quota_cooldown'
+                     AND json_extract(details, '$.next_attempt_at') =
+                         json_extract(details, '$.deadline_at'),
+                  ROUND((julianday(json_extract(details, '$.deadline_at')) - julianday(?))
+                        * 86400, 3)
+           FROM scheduler_run
+           WHERE city = 'belgrade' AND task_type = 'material_lifecycle' AND status = 'waiting'
+             AND json_extract(details, '$.state') = 'waiting'
+             AND json_extract(details, '$.next_action') = 'audit_rejection'
+             AND json_extract(details, '$.lifecycle_root_raw_id') IS NULL""", (now,),
+    )
+    waiting = quota = near = overdue = 0
+    for paused, seconds in rows:
+        waiting += 1
+        quota += bool(paused)
+        if seconds is not None:
+            overdue += seconds <= 0
+            near += 0 < seconds <= 3600
+    return {"waiting": waiting, "quota_until_deadline": quota, "within_60m": near,
+            "past_deadline": overdue}
+
+
 def _daily_queue_flow(db: sqlite3.Connection, bounds: tuple[str, str]) -> dict[str, int]:
     """Raw inputs, primary work and expirations have different counting units."""
     ingested = db.execute(
@@ -411,6 +436,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         ).fetchall()
         flow = _daily_queue_flow(db, bounds)
         media = _media_first_attempts(db, bounds)
+        audits = _waiting_audits(db, bounds[1])
         cycle = db.execute(
             """SELECT status, details FROM scheduler_run
                WHERE task_key = 'editorial-primary:belgrade'
@@ -494,6 +520,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
         ],
         "daily_queue_flow": flow,
         "media_first_attempts": media,
+        "rejection_audit_backlog": audits,
         "latest_cycle_status": _token(cycle[0]) if cycle else None,
         "gpt_deferred_count": details.get("gpt_deferred_count", 0),
         "remaining_count": details.get("remaining_count"),

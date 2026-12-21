@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from relocant_media.ai.provider import StructuredOutputError
+
 API = "https://api.openai.com/v1"
 MODEL = "gpt-5.4-mini"
 MAX_CALLS = 24
@@ -38,6 +40,52 @@ def _strict_extraction_schema(response_schema: dict[str, Any]) -> dict[str, Any]
         for field in properties.values():
             field.pop("default", None)
     return schema
+
+
+def _bind_public_rank_retry(schema: dict[str, Any], prompt: str) -> bool:
+    """№25113. Только коррекция отбора одной статьи с уже закреплённым источником."""
+    definitions = schema.get("$defs", {})
+    citation = definitions.get("SelectionCitation", {}).get("properties", {})
+    fields = schema["properties"]
+    if ("SelectionBrief" not in definitions or "selection" not in fields
+            or "should_process" not in fields
+            or not all(len(citation.get(key, {}).get("enum", [])) == 1
+                       for key in ("source_id", "url"))):
+        return False
+    try:
+        request = json.loads(prompt)
+    except ValueError:
+        return False
+    if (not isinstance(request, dict) or not request.get("correction")
+            or not request.get("city_profile") or request.get("content_type")):
+        return False
+    del fields["selection"], fields["should_process"]
+    fields["decision"] = {"anyOf": [
+        {"type": "object", "properties": {"process": {"$ref": "#/$defs/SelectionBrief"}},
+         "required": ["process"], "additionalProperties": False},
+        {"type": "string", "enum": ["reject"]},
+    ]}
+    schema["required"] = list(fields)
+    return True
+
+
+def _unpack_rank_retry(answer: str) -> str:
+    """Восстановить обычный RankingResult без догадок о решении или его основании."""
+    try:
+        data = json.loads(answer)
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and set(data) == {
+        "relevance", "confidence", "category", "rationale", "decision",
+    }:
+        decision = data.pop("decision")
+        if decision == "reject":
+            return json.dumps({**data, "should_process": False, "selection": None})
+        if (isinstance(decision, dict) and set(decision) == {"process"}
+                and isinstance(decision["process"], dict)):
+            return json.dumps({**data, "should_process": True, "selection": decision["process"]})
+    raise StructuredOutputError("Нет однозначного решения при повторном отборе",
+                                stage="rank", invalid_fields=("selection",))
 
 
 class OpenAIResponsesProvider:
@@ -119,6 +167,15 @@ class OpenAIResponsesProvider:
         strict_extraction = task in {"rank", "claims"}
         if strict_extraction:
             response_schema = _strict_extraction_schema(response_schema)
+        rank_retry = task == "rank" and _bind_public_rank_retry(response_schema, prompt)
+        if rank_retry:
+            system_instruction += (
+                "\nФормат повторной оценки. Решение укажи только в decision. "
+                "При should_process=true верни в decision объект с единственным ключом "
+                "process и полным обоснованием selection в его значении. "
+                "При should_process=false укажи в decision строку reject. "
+                "Если доказательств недостаточно, откажи. Не выдумывай факты или цитаты."
+            )
         payload = {
             "model": MODEL, "instructions": system_instruction, "input": prompt,
             "store": False, "max_output_tokens": MAX_OUTPUT_TOKENS,
@@ -137,4 +194,4 @@ class OpenAIResponsesProvider:
         if (len(output) != 1 or output[0].get("type") != "output_text"
                 or not isinstance(answer := output[0].get("text"), str) or not answer.strip()):
             raise OpenAIReserveError("OpenAI не вернул один текстовый результат")
-        return answer
+        return _unpack_rank_retry(answer) if rank_retry else answer
