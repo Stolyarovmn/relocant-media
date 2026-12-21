@@ -527,27 +527,45 @@ def defer_interrupted_owner_review(
 
 def owner_preparation_due(
     session: Session, raw_id: int, *, now: datetime, claim: bool = False,
+    quota_reserve: bool = False,
 ) -> bool:
     """Limit independent review attempts without consuming primary or fallback slots."""
     if is_terminal_blocked(session, raw_id, now=now):
         return False
     record = _read_record(session, raw_id)
     if record is None or record.details.get("next_action") != "owner_prepare":
-        return True  # Existing owner workflows outside the manual draft route.
+        return not quota_reserve  # Вне маршрута черновиков резерва нет.
     data = record.details
     attempts = data.get("owner_prepare_attempts", 0)
     retry = (data.get("owner_prepare_interrupted") in _OWNER_RETRY_PHASES
              and data.get("raw_item_id") == raw_id and data.get("state") == "waiting")
     if type(attempts) is not int or not 0 <= attempts < (3 if retry else 2):
         return False
-    if attempts:
+    if quota_reserve or "owner_gemini_until" in data:
+        # Лимит провайдера не переносится на независимую проверку другим
+        # провайдером. Используется только вторая штатная попытка.
+        try:
+            until = _stamp(data.get("owner_gemini_until"))
+            after = _stamp(data.get("owner_prepare_after"))
+        except (TypeError, ValueError):
+            return False
+        if (attempts != 1 or "owner_prepare_interrupted" in data
+                or data.get("state") != "waiting" or data.get("raw_item_id") != raw_id
+                or not _validate(data) or until <= after
+                or now < after - _OWNER_PREPARE_DELAY
+                or (now < until) != quota_reserve):
+            return False
+    if attempts and not quota_reserve:
         try:
             if now < _stamp(data.get("owner_prepare_after")):
                 return False
         except (TypeError, ValueError):
             return False
     if claim:
-        record.details = {**data, "owner_prepare_attempts": attempts+1,
+        claimed = dict(data)
+        claimed.pop("owner_gemini_until", None)
+        claimed.pop("owner_quota_version", None)
+        record.details = {**claimed, "owner_prepare_attempts": attempts+1,
                           "owner_prepare_after": (now + _OWNER_PREPARE_DELAY).isoformat()}
     return True
 

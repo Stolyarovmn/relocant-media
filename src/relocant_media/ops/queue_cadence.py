@@ -110,7 +110,8 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
     """Сопоставить последовательные решения с непересекающимися вызовами GPT."""
     count = hosted.get("model_calls")
     reserve = [row for row in calls if isinstance(row, dict) and row.get("provider") == "openai"]
-    if (hosted.get("status") not in ("processed", "budget_or_provider_unavailable")
+    if ("owner_retry_calls" in hosted
+            or hosted.get("status") not in ("processed", "budget_or_provider_unavailable")
             or type(count) is not int
             or not 1 <= count <= MAX_CALLS or count != len(reserve) or calls[-count:] != reserve
             or any(row.get("status") != "completed" or row.get("error_phase")
