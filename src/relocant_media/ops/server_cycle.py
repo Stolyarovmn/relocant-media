@@ -1811,7 +1811,11 @@ def _prepare_reviewed(
         prompt_history = [row for row in recent if not public_only or (
             row["status"] == "published" and row["telegram_message_id"] is not None
         )]
-        outcome = EditorialPipeline(provider, city_profile=profile).run(
+        previous_rank = (RankingResult.model_validate(existing.outcome["ranking"])
+                         if reassessing and existing is not None
+                         and existing.outcome.get("reason") == "selection_brief_missing" else None)
+        outcome = EditorialPipeline(provider, city_profile=profile,
+                                    repair_selection_for=previous_rank).run(
             city=source.city, documents=documents,
             retry_review=review,
             recent_publications=[{"id": str(row["id"]), "title": row["title"],

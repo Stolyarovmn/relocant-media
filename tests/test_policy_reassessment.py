@@ -65,6 +65,58 @@ def test_replace_is_explicit_audited_and_preserves_source_gate_and_creation(stat
     assert not eligible_empty_policy_hold(session, 1, now=NOW)
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "draft", "category", "risk", "staging", "changed", "foreign", "rejected",
+    "archived", "delivered", "disabled",
+])
+def test_missing_brief_allows_one_fresh_complete_public_media_retry_only(state, case):
+    from relocant_media.ai.models import PublicationStatus, RankingResult
+    from relocant_media.services.material_lifecycle import RETRY_DELAY, sweep_materials
+
+    session, _, run, _ = state
+    item = session.get(RawItem, 1)
+    source = Source(id="media_nova", city="belgrade", name="Газета", url="https://nova.rs",
+                    source_type="news_media", ownership="media", high_risk=case == "risk",
+                    enabled=case != "disabled", trust=1, auto_publish=True)
+    session.add(source)
+    session.flush()
+    item.source_id = source.id
+    item.url = "https://nova.rs/sport/test" if case != "foreign" else "https://example.test/foo"
+    item.title = "Partizan u Evroligi"
+    item.body = "Partizan je posle devetnaestog kola ostao u zoni plej-ina Evrolige."
+    item.published_at_precision = "instant"
+    doc = _document(item)
+    run.evidence = {**doc.model_dump(mode="json"), "city": source.city,
+                    "event_key": event_key(_candidate(item)),
+                    "documents": [_snapshot_member(item, source)]}
+    incomplete = EditorialOutcome(status=PublicationStatus.HUMAN_REVIEW,
+        reason="selection_brief_missing", confidence=.9,
+        ranking=RankingResult(should_process=case != "rejected", relevance=.8,
+                              category="politics" if case == "category" else "sport",
+                              confidence=.9, rationale="Важная местная новость"))
+    run.outcome = incomplete.model_dump(mode="json")
+    if case == "draft":
+        run.outcome = {**run.outcome, "draft": {"title": "Уже есть текст"}}
+    elif case == "archived":
+        run.outcome = {**run.outcome, "_previous_policy_hold": {}}
+    elif case == "changed":
+        item.body += " Novo."
+    elif case == "staging":
+        run.staging_message_id = 12
+    elif case == "delivered":
+        run.delivery_status = "sent"
+    session.commit()
+    assert eligible_empty_policy_hold(session, 1, now=NOW) == (case == "ok")
+    if case == "ok":
+        sweep_materials(session, city="belgrade", now=NOW)
+        sweep = sweep_materials(session, city="belgrade", now=NOW + RETRY_DELAY)
+        assert 1 in sweep.due_ids and 1 not in sweep.blocked_ids
+        persist_policy_reassessment(session, 1, incomplete, (doc,), now=NOW + RETRY_DELAY)
+        assert not eligible_empty_policy_hold(session, 1, now=NOW + RETRY_DELAY)
+        previous = run.outcome["_previous_policy_hold"]["outcome"]
+        assert previous["reason"] == "selection_brief_missing"
+
+
 @pytest.mark.parametrize("change", ["receipt", "sending", "draft", "package", "evidence", "old"])
 def test_protected_holds_cannot_be_replaced(state, change):
     from datetime import timedelta

@@ -87,7 +87,9 @@ def import_package(
                                            or package.linked_update.parent != flight_parent):
             raise PackageConflictError("flight update does not match the held parent")
         replacing = bool(existing is not None and package.version == 2 and (
-            (replace_empty_hold and eligible_empty_policy_hold(session, item.id, now=now))
+            (replace_empty_hold and eligible_empty_policy_hold(session, item.id, now=now)
+             and (existing.outcome.get("reason") != "selection_brief_missing"
+                  or existing.outcome["ranking"]["category"] == package.outcome.ranking.category))
             or (replace_map_hold and (eligible_map_hold(session, item.id, now=now)
                                      or eligible_reader_category_hold(session, item.id, now=now)))
             or flight_parent is not None

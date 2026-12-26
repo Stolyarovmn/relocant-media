@@ -146,6 +146,20 @@ def test_review_supplies_exact_quotes_and_recovers_only_for_missing_action():
     assert News(declined=True).run().status == "skipped"
 
 
+def test_missing_brief_repair_is_fresh_and_does_not_raise_confidence_or_switch_category():
+    prior = reject("culture").model_copy(update={"should_process": True, "confidence": .55})
+    news = News(unsupported=())
+    result = EditorialPipeline(news, city_profile=PROFILE, repair_selection_for=prior).run(
+        city="belgrade", documents=(DOC,), now=NOW, recent_publications=[])
+    prompt = news.requests[0][1]
+    assert prompt["selection_retry_category"] == "culture" and prompt["correction"]
+    assert result.draft and result.confidence == .55 and result.status == "human_review"
+    changed = News(category="sport")
+    different = EditorialPipeline(changed, city_profile=PROFILE, repair_selection_for=prior).run(
+        city="belgrade", documents=(DOC,), now=NOW, recent_publications=[])
+    assert different.reason == "selection_rubric_mismatch" and not different.claims
+
+
 @pytest.mark.parametrize("invalid", [
     {"article_sha256": None}, {"reader_case": None}, {"reviewed_category": "sport"},
     {"reviewed_at": NOW + timedelta(minutes=1)}, {"profile_sha256": "a" * 64},
