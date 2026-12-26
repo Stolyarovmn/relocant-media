@@ -233,7 +233,7 @@ def test_paused_audit_preserves_attempt_and_never_offers_rejection_to_fallback(e
     assert runtime.reconcile().rejection_audit_ids == (1,)
 
 
-def _reserve_rejection(engine, *, change=None, after_error=False):
+def _reserve_rejection(engine, *, change=None, after_error=False, grouped=False):
     from relocant_media.services.editorial import _snapshot_member
 
     with Session(engine) as session:
@@ -254,9 +254,23 @@ def _reserve_rejection(engine, *, change=None, after_error=False):
         assert core.adopt_fallback_request(session, 1, now=NOW)
         assert core.before_attempt(session, 1, now=NOW, channel="fallback")
         record = core._read_record(session, 1)
+        documents = [_snapshot_member(raw, source)]
+        if grouped:
+            other = Source(id="media_rts", city="belgrade", name="RTS", url="https://rts.rs",
+                           source_type="news_media", ownership="media", trust=1, auto_publish=True,
+                           enabled=True, high_risk=False)
+            session.add(other)
+            session.flush()
+            second = RawItem(id=2, source_id=other.id, external_id="2", title=raw.title,
+                             url="https://rts.rs/vesti/test/", body=raw.body,
+                             published_at=raw.published_at, published_at_precision="instant",
+                             ingested_at=NOW)
+            session.add(second)
+            session.flush()
+            documents.append(_snapshot_member(second, other))
         run = EditorialRun(raw_item_id=1, created_at=NOW, delivery_status="pending",
             outcome=dict(status="skipped", reason="ranking_rejected", ranking=rank()),
-            evidence={"documents": [_snapshot_member(raw, source)]})
+            evidence={"documents": documents})
         if change:
             change(run, record)
         session.add(run)
@@ -325,6 +339,28 @@ def test_reserve_does_not_reopen_other_decisions_or_spent_budgets(engine, change
     state = _reserve_rejection(engine, change=change)
     assert state["state"] == "blocked" and state["next_action"] is None
     assert "first_reserve_rejection_at" not in state
+
+
+@pytest.mark.parametrize("change", [None, "body", "policy"])
+def test_reserve_review_checks_both_sources_as_one_story(engine, change):
+    assert _reserve_rejection(engine, grouped=True)["next_action"] == "audit_rejection"
+    with Session(engine) as session:
+        if change == "body":
+            session.get(RawItem, 2).body = "Изменившиеся сведения"
+        if change == "policy":
+            session.get(Source, "media_rts").high_risk = True
+        session.commit()
+    provider = _media_provider(engine)
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, NOW)
+    runtime.process(1, lambda _: pytest.fail("Нужен отдельный полный разбор"), retry_refuted=False)
+    if change:
+        assert not provider.calls and ledger(engine)["reason"] == "rejection_audit_error"
+    else:
+        assert len(provider.calls) == 1
+        data = json.loads(provider.calls[0]["prompt"])
+        assert len(data["documents"]) == 2 and data["previous_ranking"] == {"category": "transport"}
+        assert ledger(engine)["next_action"] == "retry_prepare"
+        assert not ledger(engine)["rejection_review"].get("article_sha256")
 
 
 def test_reserve_review_survives_quota_and_one_technical_failure(engine):

@@ -984,13 +984,29 @@ def _adopt_visible_water_date(session: Session, record: SchedulerRun, *, now: da
     return True
 
 
+def _same_public_media(session: Session, raw: RawItem, source: Source, run: EditorialRun) -> bool:
+    """Для объединённого сюжета сверяем весь состав и тексты, включая связанные СМИ."""
+    from relocant_media.services.editorial import _document, _event_items, _snapshot_member
+
+    snapshots = run.evidence.get("documents")
+    if not isinstance(snapshots, list) or not snapshots:
+        return False
+    members = ([(raw, source)] if len(snapshots) == 1 else
+               _event_items(session, anchor=raw, anchor_source=source))
+    return (len(snapshots) == len(members) and all(
+        policy.city == "belgrade" and policy.enabled and policy.ownership == "media"
+        and policy.source_type == "news_media" and policy.auto_publish and not policy.high_risk
+        and public_article((_document(item),)) is not None
+        and snapshot == _snapshot_member(item, policy)
+        for snapshot, (item, policy) in zip(snapshots, members, strict=True)
+    ))
+
+
 def _first_reserve_rejection(
     session: Session, record: SchedulerRun, raw: RawItem, source: Source,
     run: EditorialRun, post: Post | None, now: datetime,
 ) -> bool:
     """Первое решение отбора открытой статьи, когда основной разбор не дал решения."""
-    from relocant_media.services.editorial import _document, _snapshot_member
-
     data = record.details
     outcome = run.outcome
     if (source.city != "belgrade" or source.ownership != "media"
@@ -1005,8 +1021,7 @@ def _first_reserve_rejection(
             or any(outcome.get(k) is not None for k in ("draft", "claims", "verification"))
             or run.staging_message_id is not None
             or not _retry_snapshot_allowed(session, raw, source, run, post, data, now=now)
-            or public_article((_document(raw),)) is None
-            or run.evidence.get("documents") != [_snapshot_member(raw, source)]
+            or not _same_public_media(session, raw, source, run)
             or any(r.payload.get("raw_item_id") == raw.id for r in _owner_reviews(session))):
         return False
     try:
