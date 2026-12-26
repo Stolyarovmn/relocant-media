@@ -112,6 +112,115 @@ def ledger(engine):
         return session.scalar(select(SchedulerRun)).details
 
 
+def _seed_public_rejection(engine, monkeypatch):
+    from relocant_media.services.editorial import _snapshot_member
+
+    profile = _registry()["media_nova"].model_copy(update={"id": "official"})
+    monkeypatch.setattr(lifecycle_runtime, "_registry", lambda: {"official": profile})
+    with Session(engine) as session:
+        source = session.get(Source, "official")
+        source.ownership, source.url, source.source_type = "media", str(profile.url), "news_media"
+        item = session.get(RawItem, 1)
+        item.url = "https://nova.rs/vesti/notice/"
+        session.flush()
+        assert core.before_attempt(session, 1, now=NOW)
+        session.add(EditorialRun(raw_item_id=1, created_at=NOW, delivery_status="pending",
+            outcome=dict(status="skipped", reason="ranking_rejected", ranking=rank()),
+            evidence={"documents": [_snapshot_member(item, source)]}))
+        session.flush()
+        state = core.after_result(session, 1, now=NOW)
+        assert state["next_action"] == "audit_rejection"
+        session.commit()
+    return datetime.fromisoformat(state["deadline_at"]) - timedelta(hours=1)
+
+
+@pytest.mark.parametrize(("decision", "expected"), [
+    ("confirm_rejection", "confirmed"), ("retry_processing", "retry"), ("error", "deferred"),
+])
+def test_audit_waiting_media_preserves_review(engine, monkeypatch, decision, expected):
+    now = _seed_public_rejection(engine, monkeypatch)
+    provider = Provider(engine, decision=decision, error=TimeoutError() if decision == "error"
+        else None, audit_changes={"evidence_refs": [dict(source_id="official",
+            url="https://nova.rs/vesti/notice/", quote=BODY)]})
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, now)
+    assert runtime.audit_waiting_media(frozenset({1})) == expected
+    state = ledger(engine)
+    assert state["audit_attempts"] == 1
+    assert state["attempts"] == 1 and state["fallback_attempts"] == 0
+    assert state["next_action"] == {"confirmed": None, "retry": "retry_prepare",
+                                     "deferred": "audit_rejection"}[expected]
+    assert runtime.audit_waiting_media(frozenset({1})) is None
+    assert [c["task"] for c in provider.calls] == ["audit_rejection"]
+
+
+def test_completed_packet_rechecks_one_old_rejection_through_server(engine, tmp_path, monkeypatch):
+    from relocant_media.ai.openai_responses import OpenAIResponsesProvider
+    from relocant_media.ops import hosted_gpt_fallback, server_cycle
+
+    now = _seed_public_rejection(engine, monkeypatch)
+    monkeypatch.setattr(MaterialLifecycleRuntime, "_time", lambda self: now)
+    provider = Provider(engine, audit_changes={"evidence_refs": [
+        dict(source_id="official", url="https://nova.rs/vesti/notice/", quote=BODY)]})
+
+    def packet(*args, **kwargs):
+        kwargs["can_start"].__self__.calls = 17
+        return {"status": "processed", "materials": [
+            dict(raw_item_id=42, status="skipped", settled_for_queue=True,
+                 call_offset=0, call_count=17)]}
+
+    def request(self, method, path, *, payload=None):
+        assert method == "POST" and self.calls == 17 and self.call_limit == 18
+        self.calls += 1
+        answer = provider.generate_json(task=payload["text"]["format"]["name"])
+        return dict(status="completed", output=[dict(type="message", content=[
+            dict(type="output_text", text=answer)])])
+
+    monkeypatch.setattr(hosted_gpt_fallback, "run_hosted_fallback", packet)
+    monkeypatch.setattr(OpenAIResponsesProvider, "_request", request)
+    report = server_cycle._process_hosted_gpt(
+        engine, 1, tmp_path, "test", owner_cooldown=lambda: 0, owner_retry_after_packet=True,
+        audit_ids=frozenset({1}),
+    )
+    assert report["model_calls"] == 18 and report["reserve_audit_retry"] == 1
+    assert ledger(engine)["next_action"] == "retry_prepare"
+    assert json.loads((tmp_path / "ai-calls.jsonl").read_text("utf-8"))["task"] == "audit_rejection"
+
+
+@pytest.mark.parametrize("case", ["early", "late", "changed", "reader", "risk", "missing",
+                                  "post", "sent", "docs", "unregistered", "sensitive", "pause"])
+def test_audit_waiting_media_requires_exact_unexpired_public_snapshot(engine, monkeypatch, case):
+    now = _seed_public_rejection(engine, monkeypatch)
+    with Session(engine) as session:
+        run = session.get(EditorialRun, 1)
+        if case == "early":
+            now -= timedelta(hours=2)
+        if case == "late":
+            now += timedelta(minutes=51)
+        if case == "changed":
+            session.get(RawItem, 1).body += " Дополнение"
+        if case == "reader":
+            run.outcome = {**run.outcome, "_reader_submission_id": 99}
+        if case == "risk":
+            session.get(Source, "official").high_risk = True
+        if case == "post":
+            run.outcome = {**run.outcome, "_owner_review": {}}
+        if case == "sent":
+            run.delivery_status = "sent"
+        if case == "docs":
+            run.evidence = {"documents": run.evidence["documents"] * 2}
+        if case == "unregistered":
+            monkeypatch.setattr(lifecycle_runtime, "_registry", lambda: {})
+        if case == "sensitive":
+            run.outcome = {**run.outcome, "ranking": {**rank(), "category": "medicine"}}
+        if case == "pause":
+            assert core.defer_for_quota(session, 1, now=now, seconds=900, offer_fallback=False)
+        session.commit()
+    provider = Provider(engine)
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, now)
+    assert runtime.audit_waiting_media(frozenset({3 if case == "missing" else 1})) is None
+    assert not provider.calls and ledger(engine)["audit_attempts"] == 0
+
+
 def test_paused_audit_preserves_attempt_and_never_offers_rejection_to_fallback(engine):
     rejected(engine)
     provider = Provider(engine)

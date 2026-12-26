@@ -2106,14 +2106,33 @@ def _owner_retry_after_packet(report: dict[str, Any]) -> bool:
     )
 
 
+def _spare_audit_ids(report: dict[str, Any], due: set[int]) -> frozenset[int]:
+    """При сбое Gemini рассматриваем только хвост уже наступивших проверок."""
+    quota = report.get("quota_deferred_count", 0)
+    if (not due or not _owner_retry_after_packet(report)
+            or not (report["processing_errors"] or type(quota) is int and quota > 0)):
+        return frozenset()
+    batch = report.get("batch_preselection")
+    full = batch.get("full_review_ids") if isinstance(batch, dict) else None
+    if not isinstance(full, list) or any(type(i) is not int or i <= 0 for i in full):
+        return frozenset()
+    return frozenset(due.difference(full))
+
+
 def _process_hosted_gpt(
     engine: Engine, cycle_id: int, output: Path, key: str, *, skip_raw_id: int | None = None,
     current_only: bool = False, resume_ids: frozenset[int] | None = None,
     prior_calls: int = 0, ranked_ids: tuple[int, ...] = (),
     owner_cooldown: Callable[[], float] | None = None,
     owner_retry: bool = False, owner_retry_after_packet: bool = False,
+    audit_ids: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
-    from relocant_media.ai.openai_responses import MAX_CALLS, MODEL, OpenAIResponsesProvider
+    from relocant_media.ai.openai_responses import (
+        MAX_CALLS,
+        MIN_CALLS_TO_START,
+        MODEL,
+        OpenAIResponsesProvider,
+    )
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
     from relocant_media.services.gpt_fallback import HostedSelection
 
@@ -2181,6 +2200,28 @@ def _process_hosted_gpt(
                                  and not row.get("error_type") for row in rows))
                 if candidates is not None and (owner_retry or spare):
                     _retry_paused_owner_draft(engine, provider, reserve, result)
+                    # Проверка отказа не вытесняет черновик, в резерве остаётся
+                    # полный запас для следующей темы даже после этого вызова.
+                    if (spare and audit_ids and not candidates and reserve.calls == before
+                            and not result.get("owner_retry_error")
+                            and before + MIN_CALLS_TO_START < MAX_CALLS and reserve.can_start()):
+                        from relocant_media.services.material_lifecycle_runtime import (
+                            MaterialLifecycleRuntime,
+                        )
+
+                        reserve.call_limit = before + 1
+                        runtime = MaterialLifecycleRuntime(engine, "belgrade", provider)
+                        try:
+                            outcome = runtime.audit_waiting_media(
+                                audit_ids.difference(row["raw_item_id"] for row in rows))
+                            if outcome:
+                                result["reserve_audit_" + outcome] = 1
+                        except Exception:
+                            result["reserve_audit_error"] = 1
+                        finally:
+                            if reserve.calls > before:
+                                result["reserve_audit_offset"] = before
+                                result["reserve_audit_calls"] = reserve.calls - before
     return {**result, "model_calls": reserve.calls}
 
 
@@ -2727,6 +2768,8 @@ def main() -> None:
                         # Согласование использует базовую GEMINI_MODEL, как и аудит отказов.
                         owner_cooldown=None if args.queue_only or args.submissions_only else
                         lambda: routed.cooldown_remaining("audit_rejection"),
+                        audit_ids=(_spare_audit_ids(result, due_audits)
+                                   if not resume else frozenset()),
                         owner_retry_after_packet=(
                             not resume and not args.queue_only and not args.submissions_only
                             and _owner_retry_after_packet(result)

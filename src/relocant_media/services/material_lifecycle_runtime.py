@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import Engine, select
@@ -19,6 +19,7 @@ from relocant_media.ai.models import EvidenceDocument, RankingResult
 from relocant_media.ai.provider import StructuredAIProvider
 from relocant_media.ai.rejection_review import audit_rejection
 from relocant_media.domain.city_profile import load_city_profile
+from relocant_media.domain.policy import AUTO_PUBLISH_CATEGORIES
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services import material_lifecycle as core
 from relocant_media.services.editorial import reviewed_event_proof, source_replacement_target
@@ -212,6 +213,75 @@ class MaterialLifecycleRuntime:
                 justified=review.decision == "confirm_rejection", now=self._time())
             session.commit()
         return state.get("next_action") == "retry_prepare"
+
+    def audit_waiting_media(self, eligible: frozenset[int]) -> str | None:
+        """Одна независимая проверка отказа. Повторная подготовка остаётся в очереди."""
+        from relocant_media.services.editorial import _snapshot_member
+
+        if self.city != "belgrade" or not eligible:
+            return None
+        now = self._time()
+        with Session(self.engine) as session:
+            candidates = []
+            for key in eligible:
+                record = core._read_record(session, key)
+                if record is None or record.status != "waiting":
+                    continue
+                data = record.details
+                if (not core._validate(data) or data.get("raw_item_id") != key
+                        or data.get("state") != "waiting"
+                        or data.get("next_action") != "audit_rejection"
+                        or data.get("reason") != "rejection_requires_audit"
+                        or data["attempts"] != 1 or data["audit_attempts"] != 0
+                        or data["delivery_attempts"] or data["fallback_attempts"]
+                        or data.get("rejection_audits") or data.get("flight_review_attempts")
+                        or any(k in data for k in (
+                            "lifecycle_root_raw_id", "replacement_raw_item_id",
+                            "fallback_deadline_at", "fallback_reply_lease"))
+                        or core._stamp(data["next_attempt_at"]) > now):
+                    continue
+                deadline = core._stamp(data["deadline_at"])
+                if now + timedelta(minutes=10) <= deadline <= now + timedelta(hours=2):
+                    candidates.append((deadline, key))
+            if not candidates:
+                return None
+            registry = _registry()
+            reviewed = {r.payload.get("raw_item_id") for r in core._owner_reviews(session)}
+            for _, key in sorted(candidates):
+                record = core._read_record(session, key)
+                if record is None or key in reviewed:
+                    continue
+                raw, source, run, post = core._objects(session, key)
+                if (source.source_type != "news_media" or source.ownership != "media"
+                        or not _registered_public(raw, source, registry.get(source.id))
+                        or run is None or run.staging_message_id is not None
+                        or run.outcome.get("status") != "skipped"
+                        or run.outcome.get("reason") != "ranking_rejected"
+                        or run.evidence.get("documents") != [_snapshot_member(raw, source)]
+                        or not core._retry_snapshot_allowed(session, raw, source, run, post,
+                                                            record.details, now=now)):
+                    continue
+                try:
+                    rank = RankingResult.model_validate(run.outcome.get("ranking"))
+                except ValueError:
+                    continue
+                if not rank.should_process and rank.category in AUTO_PUBLISH_CATEGORIES:
+                    break
+            else:
+                return None
+        try:
+            self._audit(key)
+        except Exception as error:
+            self._error(key, error, channel="rejection_audit")
+            return "deferred"
+        with Session(self.engine) as session:
+            saved = core._read_record(session, key)
+            reason = saved.details.get("reason") if saved is not None else None
+        if reason == "rejection_confirmed":
+            return "confirmed"
+        if reason == "rejection_not_justified":
+            return "retry"
+        return "deferred"
 
     def _defer_quota(
         self, session: Session, raw_id: int, state: dict[str, Any],

@@ -882,7 +882,10 @@ def _report_hosted_gpt(run_dir: Path) -> None:
     summary = {"status": result["status"],
                **_counters(result, ("model_calls", "call_limit", "owner_review_calls",
                                     "owner_retry_calls", "owner_retry_prepared",
-                                    "owner_retry_blocked", "owner_retry_error")),
+                                    "owner_retry_blocked", "owner_retry_error",
+                                    "reserve_audit_calls", "reserve_audit_confirmed",
+                                    "reserve_audit_retry", "reserve_audit_deferred",
+                                    "reserve_audit_error")),
                "decisions": {status: count for status, count in counts.items() if count},
                "materials": rows}
     sizes = result.get("packet_sizes")
