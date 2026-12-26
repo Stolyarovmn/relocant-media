@@ -53,6 +53,7 @@ from relocant_media.domain.dedup import related_publications
 from relocant_media.domain.editorial_products import TITLE_MARKER_VERSION
 from relocant_media.domain.freshness import publication_date_context
 from relocant_media.domain.presentation import title_instruction
+from relocant_media.domain.topic_tags import topic_tags
 from relocant_media.services.native_map import (
     LEGACY_NOTICE_LAYOUT,
     NOTICE_LAYOUT,
@@ -369,6 +370,23 @@ def review_context_profile(
     return profile
 
 
+def _topic_footer(package: EditorialPackage) -> str:
+    presentation = package.presentation
+    if presentation is None or presentation.version < 2:
+        return ""
+    tag = topic_tags(package.outcome.ranking.category, presentation_version=presentation.version,
+                     rubric_id=presentation.rubric_id)
+    body = package.outcome.draft.body
+    return tag if body.endswith("\n\n" + tag) and body.count(tag) == 1 else ""
+
+
+def _only_footer_disputed(check: DraftFactsCheck, footer: str) -> bool:
+    bad = [s for s in check.segments if s.assessment != "supported"]
+    return bool(footer and len(bad) == 1 and bad[0].field == "body"
+                and bad[0].text.strip() == footer and not bad[0].claim_ids
+                and not bad[0].citations)
+
+
 def reviewed_package(
     package: EditorialPackage,
     provider: StructuredAIProvider,
@@ -397,6 +415,7 @@ def reviewed_package(
         claim.claim_id for claim in package.outcome.verification.claims if claim.supported
     }
     quotes = _review_quotes(package, article, verified_ids) if article else ()
+    footer = _topic_footer(package)
 
     def coverage(response: _FactsResponse) -> str | None:
         return draft_coverage_reason(
@@ -586,6 +605,20 @@ def reviewed_package(
                 "Диапазон слов ориентировочный. Замечание о длине само по себе не блокирует "
                 "публикацию. Проверяй, что влияние погоды или сезона подтверждено источником."
             )
+        if role == "facts" and footer:
+            instructions += (
+                f" Последняя строка {footer} — навигация, автоматически добавленная "
+                "редакцией. Проверь её соответствие теме. Сохрани её и переносы в конце "
+                "последнего содержательного сегмента body с его доказательствами. "
+                "Не требуй хештега в первоисточнике. Прочие слова и числа проверяй полностью."
+            )
+        if article and package.outcome.ranking.category == "sport":
+            instructions += (
+                " Название клуба, например «Црвена звезда», является собственным именем. "
+                "Не считай его непереведённым предложением. Проверь правильность имени, "
+                "русскую грамматику, участников и авторство прогнозов. Не требуй реквизитов "
+                "афиши у обзора выступлений команд."
+            )
         review_payload = {
             "role": role, "package": context,
             **({"city_profile": profile.model_dump(mode="json"),
@@ -628,7 +661,9 @@ def reviewed_package(
         correction: dict[str, Any] | None = None
         correction_note = ""
         if (isinstance(response, _FactsResponse) and response.verdict == "approve"
-                and not response.flags and coverage_reason in _RECHECK_COVERAGE
+                and not response.flags and (coverage_reason in _RECHECK_COVERAGE
+                    or (coverage_reason == "draft_coverage_unsupported"
+                        and _only_footer_disputed(response.facts_check, footer)))
                 and response.facts_check.publication_scope in {
                     "ordinary_local", "confirmed_transport_notice",
                 }):

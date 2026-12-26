@@ -26,6 +26,8 @@ from relocant_media.ai.claim_scope import (
     TOPIC_NOTE,
     ScopedClaims,
     ScopedVerification,
+    central_claims,
+    keep_topic,
     separate_topic,
 )
 from relocant_media.ai.gemini_process import GeminiWorkerError
@@ -650,10 +652,11 @@ class EditorialPipeline:
             ],
         }
         style = writing_instruction(ranking.category, evergreen=evergreen)
-        if anchors:
-            draft_payload["central_claim_ids"] = sorted(anchors)
-            style += ("\nОснова новости — central_claim_ids. Обязательно используй хотя бы "
-                      "одно из этих утверждений. Не достраивай другие темы статьи.")
+        focus_ids = (central_claims(ranking, claims, supported_claim_ids, article.body)
+                     if scoped and article else set())
+        if focus_ids:
+            draft_payload["central_claim_ids"] = sorted(focus_ids)
+            style += keep_topic(ranking.category)
         if (profile and article and ranking.selection
                 and ranking.selection.rubric_id in {"city_life", "city_guide"}
                 and ranking.category in {"events", "economy"}):

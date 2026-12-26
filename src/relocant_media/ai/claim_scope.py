@@ -1,5 +1,5 @@
 """Сужение новости до подтверждённой темы без изменения вердиктов по фактам."""
-from relocant_media.ai.models import ClaimSet, SelectionBrief, VerificationResult
+from relocant_media.ai.models import ClaimSet, RankingResult, SelectionBrief, VerificationResult
 
 TOPIC_NOTE = (
     "\nВ other_topic_ids перечисли только идентификаторы утверждений о совершенно "
@@ -29,6 +29,41 @@ def _spans(body: str, quote: str) -> range | None:
 
 def _overlap(left: range, right: range) -> int:
     return min(left.stop, right.stop) - max(left.start, right.start)
+
+
+def keep_topic(category: str) -> str:
+    instruction = (
+        "\nГлавную новость раскрывают central_claim_ids. Используй содержательную часть "
+        "хотя бы одного такого факта и укажи его в claim_ids. Исправляй или убирай "
+        "неподтверждённые детали без подмены темы. В сравнении сохрани обе стороны. "
+        "Сохраняй условия и оговорки источника. Обоснование отбора не является доказательством."
+    )
+    if category == "sport":
+        instruction += (
+            " Назови автора прогноза и отличай прогноз от результата. Не превращай обзор "
+            "турнира в анонс следующей встречи. Названия клубов передавай по-русски как "
+            "имена собственные. Слово «дерби» среднего рода."
+        )
+    return instruction
+
+
+def central_claims(
+    ranking: RankingResult, claims: ClaimSet, supported: set[str], body: str,
+) -> set[str]:
+    """Только существенные проверенные факты с общей дословной цитатой отбора."""
+    selection = ranking.selection
+    if (not selection or selection.rubric_id != "city_life"
+            or ranking.category not in {"sport", "culture", "city"}):
+        return set()
+    body = " ".join(body.split())
+    focus = [span for ref in selection.evidence_refs if (span := _spans(body, ref.quote))]
+    return {
+        claim.claim_id for claim in claims.claims
+        if claim.material and claim.claim_id in supported
+        and any((part := _spans(body, citation.quote)) is not None
+                and any(_overlap(part, ref) >= 32 for ref in focus)
+                for citation in claim.citations)
+    }
 
 
 def separate_topic(
