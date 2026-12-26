@@ -194,6 +194,44 @@ def test_owner_coverage_correction_checks_against_full_citations():
         original.model_dump(mode="json"))
 
 
+@pytest.mark.parametrize("fixed", [True, False])
+def test_retry_points_to_exact_draft_without_replaying_the_previous_answer(fixed):
+    original = media_package()
+    draft = original.outcome.draft.model_copy(update={
+        "title": "🎭 Премьера 15 мая", "body": "Показ начнётся в 18:00.\n\nВход свободный.",
+    })
+    original = original.model_copy(update={
+        "outcome": original.outcome.model_copy(update={"draft": draft}),
+    })
+    provider = Provider()
+    facts, utility = provider.responses
+    check = facts_check_for(original.model_dump(mode="json"))
+    title, body = check["segments"]
+    title["text"] = "🎭 Премьера 19 мая. Чужое дополнение"
+    first, second = draft.body.split("\n\n")
+    check["segments"] = [title, dict(body, text=first), dict(body, text=second)]
+    bad = dict(facts, facts_check=check)
+    provider.responses = [bad, facts if fixed else bad, utility]
+    result = reviewed_package(original, provider, lambda: documents(original), now=NOW)
+    initial, retry, value = provider.calls
+    assert "draft_mismatches" not in initial["prompt"] + value["prompt"]
+    assert "Чужое дополнение" not in retry["prompt"]
+    data = json.loads(retry["prompt"])
+    assert data["package"] == json.loads(initial["prompt"])["package"]
+    differences = data["coverage_correction"]["draft_mismatches"]
+    assert differences["title"]["offset"] == draft.title.index("5")
+    assert differences["title"]["from_offset"] == "5 мая"
+    assert differences["body"] == {
+        "offset": len(first), "before": first, "from_offset": "\n\n" + second,
+        "expected_length": len(draft.body), "received_length": len(draft.body) - 2,
+    }
+    assert "draft_mismatches" in retry["system_instruction"]
+    assert result.outcome.draft == draft
+    assert result.reviews[0].verdict == ("approve" if fixed else "hold")
+    if not fixed:
+        assert result.reviews[0].flags == ("draft_coverage_incomplete",)
+
+
 def test_bad_owner_reference_requires_fresh_full_answer_and_has_one_retry():
     original = owner_media_package()
     provider = Provider()

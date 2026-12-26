@@ -387,6 +387,24 @@ def _only_footer_disputed(check: DraftFactsCheck, footer: str) -> bool:
                 and not bad[0].citations)
 
 
+def _draft_mismatches(check: DraftFactsCheck, package: EditorialPackage) -> dict[str, Any]:
+    """Показать место расхождения, не передавая текст предыдущего ответа."""
+    differences = {}
+    draft = package.outcome.draft
+    for field, expected in (("title", draft.title), ("body", draft.body)):
+        actual = "".join(s.text for s in check.segments if s.field == field)
+        if expected == actual:
+            continue
+        offset = next((i for i, (a, b) in enumerate(zip(expected, actual, strict=False))
+                       if a != b), min(len(expected), len(actual)))
+        differences[field] = {
+            "offset": offset, "expected_length": len(expected), "received_length": len(actual),
+            "before": expected[max(0, offset - 32):offset],
+            "from_offset": expected[offset:offset + 48],
+        }
+    return differences
+
+
 def reviewed_package(
     package: EditorialPackage,
     provider: StructuredAIProvider,
@@ -678,6 +696,17 @@ def reviewed_package(
                 "coverage_correction.allowed_claims. Если доказательств не хватает, "
                 "верни отказ с конкретным неподтверждённым фрагментом."
             )
+            if coverage_reason == "draft_coverage_incomplete":
+                correction["draft_mismatches"] = _draft_mismatches(response.facts_check, package)
+                correction_note += (
+                    " Текст сегментов разошёлся с package.outcome.draft. Для каждого "
+                    "такого поля в coverage_correction.draft_mismatches даны позиция "
+                    "первого расхождения от нуля, конец совпавшего текста (before) и "
+                    "начало правильного продолжения (from_offset). Это фрагменты черновика, "
+                    "они не доказывают факты. Заново проверь оба поля целиком. Сохрани "
+                    "каждый знак, включая эмодзи, пробелы между сегментами и все переносы. "
+                    "Не добавляй разделители при соединении сегментов."
+                )
         elif (isinstance(response, _UtilityResponse) and matching_window
               and response.verdict in {"hold", "reject"} and response.flags
               and {flag.casefold() for flag in response.flags} <= _EXPIRY_FLAGS):
