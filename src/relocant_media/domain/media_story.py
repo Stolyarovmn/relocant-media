@@ -91,6 +91,46 @@ class Story:
         return (clock_ranges(text), transport_routes(text), location_anchors(self.raw),
                 _CHANGE.findall(self.title + " " + self.body))
 
+    @cached_property
+    def family_custom(self) -> str | None:
+        """Объяснения одного семейного обычая. Отдельные мероприятия не объединяем."""
+        name = re.search(r"\b(detinjci|materice|oci)\b", self.title)
+        if (not name or not re.search(r"\b(?:roditelj|majk|ocev)\w*", self.title)
+                or not re.search(r"\bdec[au]\b", self.title)
+                or not re.search(r"\bvezuju\b", self.title)
+                or not re.search(r"\bpoklon\w*", self.body[:800])
+                or not re.search(r"\bbozic\w*", self.body[:800])
+                or _CORRECTION.search(self.body)
+                or re.search(r"\b(?:ulaz|prijav|koncert|manifestaci|program|organiz|"
+                             r"okupljanj\w* u|sati|casova|sutra|juce)\w*",
+                             self.title + " " + self.body)):
+            return None
+        return name[1]
+
+    def _same_announcement(self, other: Story) -> bool:
+        """Один релиз с врезкой Danas. Оба полных документа остаются в проверке."""
+        if (self.item.source_id != "media_danas" or self.title != other.title
+                or len(self.words) < 5 or len(other.body) < 600
+                or not re.search(r"\bprikuplj\w* \d+ \w+ dinara\b", self.title)
+                or _CORRECTION.search(self.body) or _CORRECTION.search(other.body)):
+            return False
+        # Заголовок со спикером внутри дословной перепечатки. Нельзя убрать
+        # изменение суммы или условий, подмену получателя или даты распределения.
+        for match in re.finditer(r"(?<=\. )[A-ZČĆŠŽĐ][a-zčćšžđ]{2,24}: ", self.raw):
+            if match.start() < 150 or len(self.raw) - match.end() < 180:
+                continue
+            tail = self.raw[match.end():match.end()+120]
+            for boundary in re.finditer(r" [A-ZČĆŠŽĐ]", tail):
+                phrase = tail[:boundary.start()]
+                insert = _clean(phrase)
+                if (len(phrase) < 25 or re.search(r"[.?!]", phrase) or _CHANGE.search(insert)
+                        or re.search(r"\b(?:dinar|evr|podel|prikup|pomoc|rok|racun)", insert)):
+                    continue
+                rest = self.raw[match.end()+len(phrase):]
+                if _clean(self.raw[:match.start()] + rest) == other.body:
+                    return True
+        return False
+
     def matches(self, other: Story) -> bool:
         a, b = self.item, other.item
         zone = ZoneInfo("Europe/Belgrade")
@@ -102,6 +142,10 @@ class Story:
                 or a.published_at.astimezone(zone).date() != b.published_at.astimezone(zone).date()
                 or _CORRECTION.search(self.title) or _CORRECTION.search(other.title)):
             return False
+        if self.family_custom and self.family_custom == other.family_custom:
+            return True
+        if self._same_announcement(other) or other._same_announcement(self):
+            return True
         if "goriv" in self.title and "goriv" in other.title:
             first = event_dates(self.raw, a.published_at.year)
             second = event_dates(other.raw, b.published_at.year)

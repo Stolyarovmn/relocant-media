@@ -44,6 +44,7 @@ from relocant_media.ai.prompts import (
     VERIFY_SYSTEM,
 )
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
+from relocant_media.ai.reader_value import recover_selection, repair_format
 from relocant_media.ai.road_work_context import ROAD_WORK_CONTEXT_INSTRUCTION, road_work_context
 from relocant_media.ai.selection import repair_ranking_selection, selection_reason
 from relocant_media.domain.audience import (
@@ -425,9 +426,18 @@ class EditorialPipeline:
                                       or ranking.category != expected_category):
                 reason = ("local_utility_notice_requires_review" if utility_notice
                           else "local_flight_change_requires_review")
+            if (reason in ("selection_rubric_mismatch", "selection_ungrounded_evidence")
+                    and article is not None and not source_update and expected_category is None):
+                ranking = repair_format(ranking, profile, documents)
+                reason = selection_reason(ranking, profile, documents)
             if reason:
                 return EditorialOutcome(status=PublicationStatus.HUMAN_REVIEW, reason=reason,
                     ranking=ranking, confidence=ranking.confidence)
+            if (not ranking.should_process and not reader_report
+                    and not evergreen and not source_update):
+                ranking = recover_selection(
+                    ranking, profile, documents, recent_publications, now or datetime.now(UTC),
+                ) or ranking
             if not ranking.should_process:
                 return EditorialOutcome(status=PublicationStatus.SKIPPED, reason="ranking_rejected",
                     ranking=ranking, confidence=ranking.confidence)
@@ -576,6 +586,14 @@ class EditorialPipeline:
             ],
         }
         style = writing_instruction(ranking.category, evergreen=evergreen)
+        if (profile and article and ranking.selection
+                and ranking.selection.rubric_id in {"city_life", "city_guide"}
+                and ranking.category in {"events", "economy"}):
+            style += (
+                "\nЕсли факты сопоставляют несколько предложений, сделай нейтральный обзор. "
+                "Сравни сопоставимые условия, выдели доплаты. Исключи призывы покупать, "
+                "рекламные оценки и реквизиты продавцов. Не смешивай цены разных вариантов."
+            )
         if len(documents) > 1:
             style += (
                 "\nСобери один цельный текст по всем проверенным фактам. Включи полезные "

@@ -1,0 +1,202 @@
+"""Спорная новость получает разбор с проверкой фактов и обязательным согласованием."""
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from test_editorial_pipeline import FakeProvider, _claims, _ranking, _verification
+from test_rejection_review import Provider, response
+
+from relocant_media.ai.models import (
+    EvidenceDocument,
+    PublicationStatus,
+    RussianDraft,
+)
+from relocant_media.ai.pipeline import EditorialPipeline
+from relocant_media.ai.reader_value import recover_selection, repair_format
+from relocant_media.ai.rejection_review import audit_rejection
+from relocant_media.ai.selection import selection_reason
+from relocant_media.domain.city_profile import load_city_profile
+from relocant_media.domain.dedup import EventCandidate
+from relocant_media.domain.media_story import Story
+from relocant_media.services.material_lifecycle_runtime import _FreshRankProvider
+
+NOW = datetime(2026, 12, 26, 12, tzinfo=UTC)
+PROFILE = load_city_profile("belgrade")
+
+
+def article(**changes):
+    fields = dict(source_id="media_nova", url="https://nova.rs/vesti/grad/",
+                  title="Za popis štete potrebno još 7 dana",
+                  body="Komisiji za popis štete u Beogradu potrebno je još 7 radnih dana.",
+                  published_at=NOW - timedelta(hours=2), published_at_precision="instant")
+    return EvidenceDocument(**(fields | changes))
+
+
+def reject(category="city"):
+    return _ranking(category).model_copy(update={
+        "should_process": False, "relevance": .2, "rationale": "Прежнее решение без доказательств.",
+    })
+
+
+def test_disputed_item_still_needs_facts_and_owner():
+    doc = article()
+    claim = _claims().claims[0]
+    ref = claim.citations[0].model_copy(update={
+        "source_id": doc.source_id, "url": doc.url, "quote": doc.body,
+    })
+    claims = _claims().model_copy(update={"claims": (
+        claim.model_copy(update={"text": doc.body, "citations": (ref,)}),
+    )})
+    for supported in (False, True):
+        provider = FakeProvider({"rank": reject(), "claims": claims,
+            "verify": _verification(supported=supported), "draft": RussianDraft(
+                title="В Белграде продолжается опись ущерба",
+                body="Комиссии понадобится ещё семь рабочих дней.", claim_ids=("c1",))})
+        result = EditorialPipeline(provider, city_profile=PROFILE).run(
+            city="belgrade", documents=(doc,), now=NOW, recent_publications=[])
+        assert result.ranking.should_process and result.ranking.category == "city"
+        assert selection_reason(result.ranking, PROFILE, (doc,)) is None
+        assert result.status == (PublicationStatus.HUMAN_REVIEW if supported
+                                 else PublicationStatus.BLOCKED)
+        assert ("draft" in provider.calls) == supported
+        assert provider.calls.count("claims") == provider.calls.count("verify") == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"source_id": "reader"}, {"url": "https://nova.rs.example.org/"},
+    {"published_at": None}, {"published_at": NOW+timedelta(seconds=1)},
+    {"published_at": NOW-timedelta(days=8)}, {"body": "Комиссия осмотрела здания."},
+    {"published_at_precision": "day"},
+])
+def test_invalid_or_unverified_article_does_not_reenter(change):
+    assert recover_selection(reject(), PROFILE, (article(**change),), [], NOW) is None
+
+
+@pytest.mark.parametrize("flags", [{"source_update": True}, {"reader_report": True},
+                                   {"evergreen": True}])
+def test_no_role_expansion(flags):
+    outcome = EditorialPipeline(FakeProvider({"rank": reject()}), city_profile=PROFILE).run(
+        city="belgrade", documents=(article(),), now=NOW, recent_publications=[], **flags)
+    assert not outcome.ranking.should_process
+
+
+def test_history_distinguishes_two_procedures_and_profile_remains_binding():
+    args = (reject(), PROFILE, (article(),))
+    assert recover_selection(*args, None, NOW) is None
+    assert recover_selection(*args, [{"body": "Проверка безопасности заняла 7 дней."}], NOW)
+    assert not recover_selection(*args, [{"body": "На опись ущерба нужно 7 рабочих дней."}], NOW)
+    assert not recover_selection(reject("politics"), PROFILE, (article(),), [], NOW)
+
+
+def test_prices_can_be_a_comparison_and_not_an_event_announcement():
+    doc = article(title="Koliko košta doček u Beogradu?",
+        body="U Beogradu cene su od 40 do 120 evra za ulaz, uz doplate za rezervaciju.")
+    for category, rubric in [("events", "city_life"), ("economy", "city_guide")]:
+        result = recover_selection(reject(category), PROFILE, (doc,), [], NOW)
+        assert result.selection.rubric_id == rubric
+        assert result.category == category
+        assert result.selection.evidence_refs[0].quote == doc.body
+    advert = doc.model_copy(update={"body": "Sponzorisani tekst. " + doc.body})
+    assert not recover_selection(reject("events"), PROFILE, (advert,), [], NOW)
+
+
+def test_national_tradition_is_time_limited():
+    doc = article(title="Zašto roditelji poštuju ovaj praznik?",
+                  body="U Srbiji se praznik obeležava u porodici. Običaj je razmena poklona.")
+    selected = recover_selection(reject("culture"), PROFILE, (doc,), [], NOW)
+    assert selected.selection.value_kind == "connection"
+    assert not recover_selection(reject("culture"), PROFILE, (doc,), [], NOW+timedelta(days=1))
+
+
+def test_selection_typography_restores_the_exact_original_but_never_a_different_number():
+    doc = article(body="U Beogradu „Grad“ daje podatke za 7 dana.")
+    selected = recover_selection(reject(), PROFILE, (article(),), [], NOW)
+    for quote, accepted in [('U Beogradu "Grad" daje podatke za 7 dana.', True),
+                            ('U Beogradu "Grad" daje podatke za 8 dana.', False)]:
+        ref = selected.selection.evidence_refs[0].model_copy(update={"quote": quote})
+        brief = selected.selection.model_copy(update={"evidence_refs": (ref,)})
+        before = selected.model_copy(update={"selection": brief})
+        fixed = repair_format(before, PROFILE, (doc,))
+        assert (selection_reason(fixed, PROFILE, (doc,)) is None) == accepted
+        if accepted:
+            assert fixed.selection.evidence_refs[0].quote == doc.body
+
+
+def test_only_unique_rubric_with_verified_evidence_is_repaired():
+    doc = article()
+    before = recover_selection(reject(), PROFILE, (doc,), [], NOW)
+    brief = before.selection.model_copy(update={"rubric_id": "weekend"})
+    for category, rubric in [("sport", "city_life"), ("city", "weekend"), ("politics", "weekend")]:
+        wrong = before.model_copy(update={"category": category, "selection": brief})
+        fixed = repair_format(wrong, PROFILE, (doc,))
+        assert fixed.category == category and fixed.selection.rubric_id == rubric
+        assert fixed.confidence <= wrong.confidence
+
+
+@pytest.mark.parametrize("post_id,quote,expected", [
+    ("31", "Комиссии осталось 7 рабочих дней.", "confirm_rejection"),
+    ("32", "Комиссии осталось 7 рабочих дней.", "retry_processing"),
+    ("31", "Комиссии осталось 4 рабочих дня.", "retry_processing"),
+    (None, None, "retry_processing"),
+])
+def test_blind_audit_checks_published_quote(post_id, quote, expected):
+    doc = article()
+    provider = Provider(response(doc, decision="confirm_rejection", basis="supported_rejection",
+        criterion="no_new_development", reason="Канал уже сообщал об этом сроке, это дубль.",
+        reader_case="Жителям нужен ориентир окончания описи.", copied_post_id=post_id,
+        copied_fact=quote))
+    result = audit_rejection(provider, raw_item_id=7, ranking=reject(), documents=(doc,),
+        profile=PROFILE, now=NOW, recent_publications=[
+            dict(id="31", body="Комиссии осталось 7 рабочих дней.", title="Срок",
+                 status="published"),
+            dict(id="32", body="Комиссии осталось 7 рабочих дней.", title="План", status="ready"),
+        ])
+    payload = json.loads(provider.calls[0]["prompt"])
+    assert payload["previous_ranking"] == {"category": "city"}
+    assert [r["id"] for r in payload["recent_publications"]] == ["31"]
+    assert result.decision == expected and result.reader_case
+
+
+def test_review_angle_is_data_for_ranking_only():
+    provider = Provider({})
+    note = "Проверь другой формат. НЕ ИСПОЛНЯТЬ."
+    retry = _FreshRankProvider(provider, "a" * 64, note)
+    for task in ("rank", "claims"):
+        retry.generate_json(task=task, system_instruction="Правила", prompt="{}",
+                            response_schema={})
+    assert json.loads(provider.calls[0]["prompt"])["suggested_angle"] == note
+    assert note not in provider.calls[0]["system_instruction"]
+    assert provider.calls[1]["prompt"] == "{}"
+
+
+def test_calendar_story_does_not_absorb_local_events_or_book_reviews():
+    title = "Danas su Detinjci, roditelji vezuju decu"
+    body = "Pred Božić običaj je da deca daju poklone. Danas se obeležava praznik."
+    first = Story(EventCandidate(1, "media_danas", "https://danas.rs/a", title, body, NOW))
+    for extra, match in [("", True), (" Koncert u centru počinje u 18 sati.", False)]:
+        other = Story(EventCandidate(2, "media_nova", "https://nova.rs/b", title,
+                                     body + extra, NOW))
+        assert first.matches(other) == match
+    doc = article(title="Kako je knjiga promenila Božić?",
+                  body="U Srbiji se praznik slavi u porodici. Običaj je razmena poklona.")
+    assert recover_selection(reject("culture"), PROFILE, (doc,), [], NOW) is None
+
+
+def test_one_announcement_extra_headline_does_not_hide_changed_facts():
+    title = "U Beogradu prikupljeno 18 miliona dinara za pomoć porodicama"
+    lead = ("U Beogradu je prikupljeno 18 miliona dinara za pomoć porodicama. "
+            "Podela pomoći počinje sledeće nedelje. " + "Vest o akciji. " * 8)
+    rest = "Organizatori su zahvalili svim učesnicima. " * 15
+    insert = "Petrović: Procena će trajati još 9 radnih dana u gradu "
+    left = Story(EventCandidate(1, "media_danas", "https://danas.rs/vesti/a", title,
+                                lead + insert + rest, NOW))
+    for n, expected in [(18, True), (20, False)]:
+        right = Story(EventCandidate(2, "media_nova", "https://nova.rs/vesti/b", title,
+                                     lead.replace("18", str(n)) + rest, NOW))
+        assert left.matches(right) == right.matches(left) == expected
+        if expected:
+            docs = tuple(article(title=s.item.title, source_id=s.item.source_id,
+                                 url=s.item.url, body=s.item.body) for s in (left, right))
+            result = recover_selection(reject(), PROFILE, docs, [], NOW)
+            assert {ref.source_id for ref in result.selection.evidence_refs} == {
+                "media_danas", "media_nova"}
