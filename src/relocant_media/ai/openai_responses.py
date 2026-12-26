@@ -69,15 +69,17 @@ def _bind_public_rank_retry(schema: dict[str, Any], prompt: str) -> bool:
     return True
 
 
-def _unpack_rank_retry(answer: str) -> str:
+def _unpack_rank_retry(answer: str, *, reconsidered: bool) -> str:
     """Восстановить обычный RankingResult без догадок о решении или его основании."""
     try:
         data = json.loads(answer)
     except ValueError:
         data = None
-    if isinstance(data, dict) and set(data) == {
-        "relevance", "confidence", "category", "rationale", "decision",
-    }:
+    fields = {"relevance", "confidence", "category", "rationale", "decision"}
+    if reconsidered:
+        fields.add("objection")
+    if (isinstance(data, dict) and set(data) == fields
+            and (not reconsidered or data["objection"] in ("action_only", "other"))):
         decision = data.pop("decision")
         if decision == "reject":
             return json.dumps({**data, "should_process": False, "selection": None})
@@ -194,4 +196,6 @@ class OpenAIResponsesProvider:
         if (len(output) != 1 or output[0].get("type") != "output_text"
                 or not isinstance(answer := output[0].get("text"), str) or not answer.strip()):
             raise OpenAIReserveError("OpenAI не вернул один текстовый результат")
-        return _unpack_rank_retry(answer) if rank_retry else answer
+        return (_unpack_rank_retry(
+            answer, reconsidered="objection" in response_schema["properties"],
+        ) if rank_retry else answer)

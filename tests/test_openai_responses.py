@@ -10,6 +10,40 @@ from relocant_media.ai.openai_responses import MODEL, OpenAIReserveError, OpenAI
 from relocant_media.ai.package import PackageDraft
 
 
+@pytest.mark.parametrize("objection", ["action_only", "other", "unspecified", None])
+def test_rank_correction_preserves_only_requested_dispute_fields(objection):
+    from test_citation_guidance import ARTICLE
+
+    from relocant_media.ai.citation_guidance import bind_citation_source
+    from relocant_media.ai.provider import StructuredOutputError
+    from relocant_media.ai.reconsider import ReconsideredRank
+
+    def handle(request):
+        fmt = json.loads(request.content)["text"]["format"]
+        assert fmt["strict"] and "objection" in fmt["schema"]["required"]
+        answer = dict(relevance=.4, confidence=.8, category="sport", rationale="Отказ",
+                      decision="reject")
+        if objection:
+            answer["objection"] = objection
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(answer)}]},
+        ]})
+
+    schema = ReconsideredRank.model_json_schema()
+    bind_citation_source(schema, ARTICLE)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAIResponsesProvider(client, "test")
+        kwargs = dict(task="rank", system_instruction="Оцени ещё раз",
+                      prompt='{"city_profile":{"city_id":"belgrade"},"correction":"повтор"}',
+                      response_schema=schema)
+        if objection in {"action_only", "other"}:
+            result = ReconsideredRank.model_validate_json(provider.generate_json(**kwargs))
+            assert result.objection == objection and result.should_process is False
+        else:
+            with pytest.raises(StructuredOutputError):
+                provider.generate_json(**kwargs)
+
+
 @pytest.mark.parametrize("changed", ["url", "source_id", "quote"])
 def test_claims_request_pins_public_article_through_retry_and_checks_result(changed):
     from test_citation_guidance import ARTICLE, claims

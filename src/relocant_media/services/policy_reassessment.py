@@ -5,7 +5,13 @@ from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
-from relocant_media.ai.models import EditorialOutcome, EvidenceDocument, PublicationStatus
+from relocant_media.ai.citation_guidance import public_article
+from relocant_media.ai.models import (
+    EditorialOutcome,
+    EvidenceDocument,
+    PublicationStatus,
+    RankingResult,
+)
 from relocant_media.ai.package import EditorialPackage, canonical_json
 from relocant_media.domain.audience import (
     READER_VALUE_POLICY_VERSION,
@@ -30,6 +36,17 @@ def reassessment_route(run: EditorialRun) -> Literal["empty", "map", "reader"] |
     if run.post_id is None:
         if ("_package" in outcome or any(outcome.get(key) is not None
                                          for key in ("claims", "verification", "draft"))):
+            return None
+        if (status, reason) == ("human_review", "selection_brief_missing"):
+            if "_autonomous_assessment" in outcome or "_previous_policy_hold" in outcome:
+                return None
+            try:
+                ranking = RankingResult.model_validate(outcome.get("ranking"))
+            except ValueError:
+                return None
+            if (ranking.should_process and ranking.selection is None
+                    and ranking.category in {"city", "sport", "culture", "events"}):
+                return "empty"
             return None
         if ((status, reason) == ("skipped", "ranking_rejected")
                 or status == "human_review" and reason in (
@@ -175,6 +192,12 @@ def eligible_empty_policy_hold(
         ):
             return False
     members = _event_items(session, anchor=item, anchor_source=source)
+    if outcome.get("reason") == "selection_brief_missing" and (
+        source.city != "belgrade" or source.ownership != "media" or source.high_risk
+        or source.source_type != "news_media" or len(members) != 1
+        or public_article((_document(item),)) is None
+    ):
+        return False
     expected = [_snapshot_member(member, policy) for member, policy in members]
     return (run.evidence.get("city") == source.city
             and run.evidence.get("event_key") == event_key(_candidate(item))

@@ -232,9 +232,11 @@ def _minimum_confidence(values: Iterable[float], fallback: float) -> float:
 class EditorialPipeline:
     def __init__(
         self, provider: StructuredAIProvider, *, city_profile: CityEditorialProfile | None = None,
+        repair_selection_for: RankingResult | None = None,
     ) -> None:
         self._provider = provider
         self.city_profile = city_profile
+        self._repair_selection_for = repair_selection_for
 
     def _ask_draft(self, payload: dict[str, object], style: str) -> RussianDraft:
         draft = _ask(
@@ -306,6 +308,18 @@ class EditorialPipeline:
         if review:
             rank_payload["review_quotes"] = [ref.quote for ref in review.evidence_refs]
             rank_instruction += RECONSIDER
+        prior = self._repair_selection_for
+        if prior:
+            if (article is None or not profile or not prior.should_process or prior.selection
+                    or prior.category not in {"sport", "city", "culture", "events"}):
+                raise ValueError("Ожидалось неполное решение отбора открытой новости")
+            # Отдельный ключ кэша и связанный формат decision в резерве GPT.
+            rank_payload["correction"] = (
+                f"В прошлом проходе отсутствовал selection для category={prior.category}. "
+                "Заново оцени текущий источник и историю. Сохрани категорию. При отборе "
+                "верни полное обоснование с цитатой из body, иначе явно откажи."
+            )
+            rank_payload["selection_retry_category"] = prior.category
 
         def rank(correction: str | None = None, passages: list[str] | None = None) -> RankingResult:
             return _ask(
@@ -458,6 +472,13 @@ class EditorialPipeline:
                 ranking = recover_selection(
                     ranking, profile, documents, recent_publications, now or datetime.now(UTC),
                 ) or reconsider(ranking, review, profile, documents) or ranking
+            if prior and ranking.should_process:
+                if ranking.category != prior.category:
+                    return EditorialOutcome(status=PublicationStatus.HUMAN_REVIEW,
+                        reason="selection_rubric_mismatch", ranking=ranking,
+                        confidence=min(prior.confidence, ranking.confidence))
+                ranking = ranking.model_copy(update={
+                    "confidence": min(prior.confidence, ranking.confidence)})
             if not ranking.should_process:
                 return EditorialOutcome(status=PublicationStatus.SKIPPED, reason="ranking_rejected",
                     ranking=ranking, confidence=ranking.confidence)
