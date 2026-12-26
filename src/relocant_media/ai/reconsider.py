@@ -62,6 +62,24 @@ def applicable_review(
     return review
 
 
+def _other_objection(rationale: str) -> bool:
+    # Вводные слова о работе проверяющего не означают повтор сюжета.
+    # Оставляем для проверки весь остаток, включая возможный отказ за дубль.
+    reason = re.sub(
+        r"^\s*(?:при повторной (?:оценке|проверке)|после повторной (?:оценки|проверки)|"
+        r"при повторном (?:отборе|разборе)|после повторного (?:отбора|разбора))\b",
+        "", rationale, count=1, flags=re.I,
+    )
+    return bool(re.search(
+        r"дубл|повтор|уже (?:писал|освещ|публик|сообщ)|устар|неактуал|"
+        r"уже (?:опубликован|выходил|выш(?:ел|л))\w* в (?:нашем |этом )?канале\b|"
+        r"(?:новость|материал|сюжет|пост) уже опубликован\w*\b|"
+        r"недостовер|противореч|без подробностей|вскользь|реклам|спонсор|"
+        r"не подтвержд|нет (?:связ|интерес|новизны)|не связан|другом городе",
+        reason, re.I,
+    ))
+
+
 def reconsider(
     rank: RankingResult, review: RejectionReview | None,
     profile: CityEditorialProfile, documents: tuple[EvidenceDocument, ...],
@@ -71,10 +89,7 @@ def reconsider(
     if (review is None or not review.reader_case or not isinstance(rank, ReconsideredRank)
             or rank.should_process or rank.objection != "action_only"
             or rank.category != review.reviewed_category
-            or re.search(r"дубл|повтор|уже (?:писал|освещ|публик|сообщ)|устар|неактуал|"
-                         r"недостовер|противореч|без подробностей|вскользь|реклам|спонсор|"
-                         r"не подтвержд|нет (?:связ|интерес|новизны)|не связан|другом городе",
-                         rank.rationale, re.I)):
+            or _other_objection(rank.rationale)):
         return None
     brief = SelectionBrief(
         policy_version=profile.policy_version, profile_sha256=profile.sha256,

@@ -146,6 +146,30 @@ def test_review_supplies_exact_quotes_and_recovers_only_for_missing_action():
     assert News(declined=True).run().status == "skipped"
 
 
+@pytest.mark.parametrize("intro", [
+    "При повторной оценке", "После повторной проверки", "При повторном разборе",
+])
+def test_review_intro_is_not_evidence_of_a_duplicate(intro):
+    reason = intro + " нет практического действия."
+    outcome = News(declined=True, reason=reason, unsupported=()).run(retry_review=audit())
+    assert outcome.draft and outcome.status == "human_review"
+    assert outcome.ranking.rationale.endswith(reason)
+    assert News(declined=True, reason=reason, objection="other").run(
+        retry_review=audit()).status == "skipped"
+
+
+@pytest.mark.parametrize("reason", [
+    "Уже опубликовано в канале.", "После повторной оценки обнаружен повтор сообщения.",
+    "Новость уже опубликована.", "Сюжет уже вышел в нашем канале.",
+    "При повторной проверке это дубль.", "Сюжет уже выходил в канале.",
+    "При повторном отборе нет новизны.", "Повторная публикация прежней истории.",
+    "При повторной оценке факт не подтверждён.", "После повторного разбора это реклама.",
+])
+def test_review_intro_does_not_erase_a_separate_objection(reason):
+    outcome = News(declined=True, reason=reason).run(retry_review=audit())
+    assert outcome.status == "skipped" and not outcome.claims
+
+
 def test_missing_brief_repair_is_fresh_and_does_not_raise_confidence_or_switch_category():
     prior = reject("culture").model_copy(update={"should_process": True, "confidence": .55})
     news = News(unsupported=())
