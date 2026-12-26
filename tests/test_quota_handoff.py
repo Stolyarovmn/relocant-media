@@ -1240,6 +1240,52 @@ def test_rank_quota_continues_other_topics_after_inline_owner_review(tmp_path):
     assert not reserve_target({**report, "hosted_gpt_fallback": {**hosted, "omitted": {}}}, calls)
 
 
+@pytest.mark.parametrize("phase", ["http_error_429", "http_error_5xx", None])
+def test_owner_retry_in_spare_packet_requires_no_urgent_backlog(phase):
+    from relocant_media.ops.server_cycle import _owner_retry_after_packet
+
+    error = {"error_type": "GeminiWorkerError", "error_phase": phase}
+    report = dict(status="PRIMARY_PARTIAL", processing_errors=[error] if phase else [],
+                  remaining_media_30m_count=0, remaining_local_deadline_count=0,
+                  remaining_city_source_deadline_count=0, remaining_due_count=7,
+                  remaining_count=12, quota_deferred_count=3)
+    assert _owner_retry_after_packet(report)
+    for change in ({"queue_only": True}, {"scope_limited": True}, {"submissions_only": True},
+                   {"status": "PRIMARY_FAILED"}, {"remaining_media_30m_count": True},
+                   {"remaining_media_30m_count": 1}, {"remaining_local_deadline_count": 1},
+                   {"remaining_city_source_deadline_count": 1}, {"queue_recovery_paused": True},
+                   {"processing_errors": None}, {"processing_errors": [error, {}]},
+                   {"processing_errors": [{**error, "error_phase": "http_error_4xx"}]},
+                   {"processing_errors": [{**error, "error_type": "DeliveryBlockedError"}]}):
+        assert not _owner_retry_after_packet({**report, **change})
+
+
+def test_separate_owner_review_keeps_spare_balance_and_does_not_invent_a_decision():
+    from relocant_media.ops.queue_cadence import _reserve_tasks, settled_reserve
+
+    row = dict(raw_item_id=21, call_offset=0, call_count=1, settled_for_queue=True,
+               status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+               lifecycle_reason="fallback_editorial_rejection")
+    hosted = dict(status="processed", model_calls=3, materials=[row], owner_retry_calls=2,
+                  owner_retry_offset=1, owner_retry_prepared=1, owner_retry_blocked=0)
+    calls = [dict(provider="openai", task=t, status="completed")
+             for t in ("rank", "independent_facts", "independent_utility")]
+    assert _reserve_tasks(hosted, calls) == {21: ["rank"]}
+    assert settled_reserve({"run_id": 500, "hosted_gpt_fallback": hosted}, calls) == [500, 3]
+    for change in ({"owner_retry_calls": True}, {"owner_retry_calls": 1},
+                   {"owner_retry_offset": 0}, {"owner_retry_error": 1},
+                   {"owner_retry_prepared": 0}, {"owner_retry_blocked": 1},
+                   {"owner_review_calls": 1}, {"omitted": {"42": "reserve_stopped"}},
+                   {"materials": [{**row, "settled_for_queue": False}]},
+                   {"status": "budget_or_provider_unavailable"}):
+        assert not _reserve_tasks({**hosted, **change}, calls)
+    for index, delta in ((1, {"task": "repair_draft"}), (2, {"task": "rank"}),
+                         (2, {"status": "failed"}), (2, {"task": "independent_facts"})):
+        adjusted = calls.copy()
+        adjusted[index] = {**calls[index], **delta}
+        assert not _reserve_tasks(hosted, adjusted)
+
+
 def _rank_quota_calls(report):
     calls = [{"provider": "gemini", "task": task, "status": "completed"}
              for task in ("batch_preselect", "rank")]

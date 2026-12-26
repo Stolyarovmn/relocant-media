@@ -2085,6 +2085,25 @@ def _retry_paused_owner_draft(
     finally:
         if reserve.calls > before:
             result["owner_retry_calls"] = reserve.calls - before
+            result["owner_retry_offset"] = before
+
+
+def _owner_retry_after_packet(report: dict[str, Any]) -> bool:
+    """Остаток завершённого пакета доступен и при очереди обычных тем."""
+    if (report.get("status") != "PRIMARY_PARTIAL" or report.get("queue_only")
+            or report.get("submissions_only") or report.get("scope_limited")
+            or report.get("queue_recovery_paused")):
+        return False
+    urgent = ("remaining_media_30m_count", "remaining_local_deadline_count",
+              "remaining_city_source_deadline_count")
+    if any(type(report.get(key)) is not int or report[key] != 0 for key in urgent):
+        return False
+    errors = report.get("processing_errors")
+    return isinstance(errors, list) and all(
+        isinstance(error, dict) and error.get("error_type") == "GeminiWorkerError"
+        and error.get("error_phase") in ("http_error_429", "http_error_5xx")
+        for error in errors
+    )
 
 
 def _process_hosted_gpt(
@@ -2092,7 +2111,7 @@ def _process_hosted_gpt(
     current_only: bool = False, resume_ids: frozenset[int] | None = None,
     prior_calls: int = 0, ranked_ids: tuple[int, ...] = (),
     owner_cooldown: Callable[[], float] | None = None,
-    owner_retry: bool = False,
+    owner_retry: bool = False, owner_retry_after_packet: bool = False,
 ) -> dict[str, Any]:
     from relocant_media.ai.openai_responses import MAX_CALLS, MODEL, OpenAIResponsesProvider
     from relocant_media.ops.hosted_gpt_fallback import run_hosted_fallback
@@ -2154,7 +2173,13 @@ def _process_hosted_gpt(
                     result["owner_review_calls"] = reserve.calls - before
                 break
             else:
-                if owner_retry and candidates is not None:
+                # Предыдущий черновик не занимает место новой темы. Все решения
+                # пакета сохранены, прямой проверки в этом проходе не было.
+                spare = (owner_retry_after_packet and rows and not result.get("stop_reason")
+                         and not result.get("not_started_count")
+                         and all(row.get("status") in ("skipped", "blocked", "human_review")
+                                 and not row.get("error_type") for row in rows))
+                if candidates is not None and (owner_retry or spare):
                     _retry_paused_owner_draft(engine, provider, reserve, result)
     return {**result, "model_calls": reserve.calls}
 
@@ -2702,6 +2727,10 @@ def main() -> None:
                         # Согласование использует базовую GEMINI_MODEL, как и аудит отказов.
                         owner_cooldown=None if args.queue_only or args.submissions_only else
                         lambda: routed.cooldown_remaining("audit_rejection"),
+                        owner_retry_after_packet=(
+                            not resume and not args.queue_only and not args.submissions_only
+                            and _owner_retry_after_packet(result)
+                        ),
                         owner_retry=(
                             not resume and not args.queue_only and not args.submissions_only
                             and result.get("status") in ("PRIMARY_OK", "PRIMARY_PARTIAL")

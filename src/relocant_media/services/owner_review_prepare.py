@@ -511,6 +511,45 @@ def _block_detail(error: Exception, phase: str | None) -> str | None:
     return None
 
 
+def _record_owner_failure(
+    session: Session, raw_id: int, claimed_at: datetime, error: Exception, *,
+    phase: str | None, reserve: bool,
+) -> None:
+    """Причина каждой истраченной проверки, включая GPT вне журнала приёма."""
+    from relocant_media.ai.diagnostics import ReviewEvidenceChanged
+    from relocant_media.ai.openai_responses import (
+        OpenAICycleBudgetExceeded,
+        OpenAIQuotaUnavailable,
+        OpenAIReserveError,
+    )
+    from relocant_media.services.source_replacement import SourceUnavailableError
+
+    record = _read_record(session, raw_id)
+    if not record or record.status != "waiting":
+        return
+    data = record.details
+    attempt = data.get("owner_prepare_attempts")
+    if (data.get("next_action") != "owner_prepare" or data.get("raw_item_id") != raw_id
+            or type(attempt) is not int or not 1 <= attempt <= 3
+            or data.get("owner_prepare_after") != (claimed_at + _OWNER_PREPARE_DELAY).isoformat()):
+        return
+    detail = _block_detail(error, phase)
+    if not detail:
+        detail = next((code for exc, code in (
+            (OpenAICycleBudgetExceeded, "reserve_budget"),
+            (OpenAIQuotaUnavailable, "reserve_quota"),
+            (OpenAIReserveError, "reserve_error"),
+            (ReviewEvidenceChanged, "evidence_changed"),
+            (SourceUnavailableError, "source_unavailable"),
+            (StructuredOutputError, "review_format"),
+            (DeliveryBlockedError, "delivery_guard"),
+        ) if isinstance(error, exc)), "other")
+    failures = dict(data.get("owner_prepare_failures", {}))
+    failures[str(attempt)] = {"at": claimed_at.isoformat(), "reason": detail,
+                              "provider": "reserve" if reserve else "primary"}
+    record.details = {**data, "owner_prepare_failures": failures}
+
+
 def _owner_version(run: EditorialRun) -> str:
     return hashlib.sha256(canonical_json([run.evidence, run.outcome]).encode()).hexdigest()
 
@@ -658,6 +697,7 @@ def prepare_owner_decision_holds(
             break
         claimed_at = now or datetime.now(UTC)
         version = None
+        claimed = False
         attempt = _OwnerReviewAttempt(provider, audit)
         if audit is not None:
             audit({"role": "owner_review_prepare", "raw_item_id": raw_item_id, "status": "started"})
@@ -674,6 +714,7 @@ def prepare_owner_decision_holds(
                 ):
                     continue
                 session.commit()
+                claimed = True
                 package = _build_package(session, raw_item_id)
                 if reserve_raw_id is None:
                     run = session.get(EditorialRun, raw_item_id)
@@ -712,15 +753,17 @@ def prepare_owner_decision_holds(
                 phase = "review_format_interrupted"
             delayed = phase == "http_error_5xx" and attempt.server_delay
             interruption = attempt.interruption if attempt.interruption is error else None
-            if (phase or interruption) and not quota_reserve:
+            if claimed:
                 failed_at = now or datetime.now(UTC)
                 with Session(engine) as session, session.begin():
-                    if phase:
+                    _record_owner_failure(session, raw_item_id, claimed_at, error,
+                                          phase=phase, reserve=reserve_raw_id is not None)
+                    if phase and not quota_reserve:
                         defer_interrupted_owner_review(
                             session, raw_item_id, claimed_at=claimed_at, failed_at=failed_at,
                             phase=phase, server_delay=attempt.server_delay,
                         )
-                    if (version and interruption
+                    if (not quota_reserve and version and interruption
                             and (interruption.phase == "http_error_429" or delayed)):
                         _remember_owner_pause(session, raw_item_id, claimed_at, failed_at,
                                               interruption, version, delayed=delayed)

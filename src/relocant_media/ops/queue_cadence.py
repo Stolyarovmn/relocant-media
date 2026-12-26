@@ -110,8 +110,7 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
     """Сопоставить последовательные решения с непересекающимися вызовами GPT."""
     count = hosted.get("model_calls")
     reserve = [row for row in calls if isinstance(row, dict) and row.get("provider") == "openai"]
-    if ("owner_retry_calls" in hosted
-            or hosted.get("status") not in ("processed", "budget_or_provider_unavailable")
+    if (hosted.get("status") not in ("processed", "budget_or_provider_unavailable")
             or type(count) is not int
             or not 1 <= count <= MAX_CALLS or count != len(reserve) or calls[-count:] != reserve
             or any(row.get("status") != "completed" or row.get("error_phase")
@@ -131,6 +130,29 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
             if owner is not None:
                 return {}
             owner = row
+    if "owner_retry_calls" in hosted or "owner_retry_offset" in hosted:
+        # Отдельный старый черновик не входит в решения текущего пакета.
+        # Проверяем его вызовы отдельно, не отдавая их бюджет следующему проходу.
+        size = hosted.get("owner_retry_calls")
+        prepared = hosted.get("owner_retry_prepared")
+        blocked = hosted.get("owner_retry_blocked")
+        tail = [item["task"] for item in reserve[offset:]]
+        if (owner is not None or "owner_review_calls" in hosted or not result
+                or hosted.get("status") != "processed" or hosted.get("omitted")
+                or hosted.get("stop_reason") or hosted.get("not_started_count")
+                or "owner_retry_error" in hosted
+                or type(hosted.get("owner_retry_offset")) is not int
+                or hosted["owner_retry_offset"] != offset
+                or type(size) is not int or not 1 <= size <= MIN_CALLS_TO_START
+                or offset + MIN_CALLS_TO_START > MAX_CALLS or size != len(tail)
+                or type(prepared) is not int or type(blocked) is not int
+                or (prepared, blocked) not in ((1, 0), (0, 1))
+                or tail[0] != "independent_facts"
+                or set(tail) - {"independent_facts", "independent_utility", "repair_draft"}
+                or (prepared and tail[-1] != "independent_utility")
+                or any(row.get("settled_for_queue") is not True for row in hosted["materials"])):
+            return {}
+        offset += size
     if owner is not None:
         size = hosted.get("owner_review_calls")
         extra = [item["task"] for item in reserve[offset:]]

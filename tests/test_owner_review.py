@@ -965,7 +965,8 @@ def test_quota_does_not_open_unverified_drafts_or_extend_deadlines(engine, case)
 
 @pytest.mark.parametrize("case", [
     "idle", "after_packet", "unfinished", "busy", "additional", "no_access", "spent",
-    "unavailable", "no_marker", "unclaimed", "provider_error",
+    "unavailable", "no_marker", "unclaimed", "provider_error", "settled", "omitted",
+    "unsettled", "interrupted", "spent_packet", "empty_packet", "extra_packet",
 ])
 def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, monkeypatch, case):
     from relocant_media.ai.openai_responses import MIN_CALLS_TO_START, OpenAIResponsesProvider
@@ -977,10 +978,13 @@ def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, m
     _quota_interruption(engine, seconds=60 if case == "no_marker" else 21600)
     reviewer = ReviewProvider()
     checked = []
-    initial = {"after_packet": 10, "spent": 19, "unfinished": 1}.get(case, 0)
+    packet = case in ("settled", "omitted", "unsettled", "interrupted", "spent_packet",
+                      "extra_packet", "empty_packet")
+    initial = {"after_packet": 10, "spent": 19, "unfinished": 1, "spent_packet": 19,
+               "empty_packet": 0}.get(case, 10 if packet else 0)
 
     def run(*args, **kwargs):
-        if case == "unclaimed":
+        if case in ("unclaimed", "omitted"):
             kwargs["selection"].decisions[raw_id + 2] = "capacity"
         if not initial:
             return {"status": "provider_unavailable" if case == "unavailable"
@@ -988,7 +992,8 @@ def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, m
         kwargs["can_start"].__self__.calls = initial
         return {"status": "processed", "materials": [
             {"raw_item_id": raw_id + 1, "call_offset": 0, "call_count": initial,
-             "status": "skipped", "settled_for_queue": case != "unfinished"}]}
+             "status": "failed" if case == "interrupted" else "skipped",
+             "settled_for_queue": case not in ("unfinished", "unsettled")}]}
 
     def access(self):
         checked.append(self.calls)
@@ -1008,8 +1013,9 @@ def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, m
     monkeypatch.setattr(OpenAIResponsesProvider, "check_access", access)
     monkeypatch.setattr(OpenAIResponsesProvider, "generate_json", generate)
     report = server_cycle._process_hosted_gpt(
-        engine, 1, tmp_path, "test-key", current_only=case == "additional",
-        owner_retry=case != "busy", owner_cooldown=lambda: 0,
+        engine, 1, tmp_path, "test-key", current_only=case in ("additional", "extra_packet"),
+        owner_retry=case != "busy" and not packet, owner_cooldown=lambda: 0,
+        owner_retry_after_packet=packet,
     )
     assert checked == ([0] if case in ("idle", "provider_error", "no_access") else [])
     assert "PRIVATE" not in str(report)
@@ -1017,12 +1023,17 @@ def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, m
     assert report["model_calls"] == initial + report.get("owner_retry_calls", 0)
     with Session(engine) as session:
         data = _read_record(session, raw_id).details
-    if case in ("idle", "after_packet"):
+    if case in ("idle", "after_packet", "settled"):
+        assert report["owner_retry_offset"] == initial
         assert data["owner_prepare_attempts"] == 2 and data["next_action"] == "owner_approval"
         assert report["owner_retry_prepared"] == 1 and not report["owner_retry_blocked"]
         assert report["owner_retry_calls"] == len(reviewer.calls) >= 2
     elif case == "provider_error":
         assert report["owner_retry_blocked"] == 1 and report["owner_retry_calls"] == 1
+        history = data["owner_prepare_failures"]
+        assert history["1"]["reason"] == "http_error_429"
+        assert history["2"]["provider"] == "reserve" and history["2"]["reason"] == "other"
+        assert "PRIVATE" not in str(history)
         assert data["owner_prepare_attempts"] == 2 and "owner_prepare_interrupted" not in data
     else:
         assert report.get("owner_retry_error", 0) == int(case == "no_access")
