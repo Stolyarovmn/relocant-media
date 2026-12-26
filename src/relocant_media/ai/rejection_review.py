@@ -11,9 +11,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from relocant_media.ai.audience_policy import profile_audience_policy, selection_calendar
-from relocant_media.ai.citation_guidance import public_article
+from relocant_media.ai.citation_guidance import bind_citation_source, public_article
 from relocant_media.ai.models import EvidenceDocument, RankingResult, SelectionCitation
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
+from relocant_media.ai.reader_value import reader_passages
+from relocant_media.domain.audience import local_reader_interest
 from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import freshness_decision
 
@@ -124,7 +126,15 @@ _INDEPENDENT = (
     "публикации. Сравни с процедурой, этапом, суммой, получателями и сроком в статье. "
     "Если нет такой публикации, оба поля null. Для старой справки без нового повода "
     "используй insufficient_reader_interest и объясни её возраст по самому источнику. "
-    "Не объявляй содержание истории полным."
+    "Не объявляй содержание истории полным. Проверь сильнейший местный фрагмент "
+    "в глубине текста и цитируй body. Для одного нового рассказа о прошлом укажи, "
+    "что именно было известно прежде. Не требуй нового матча, сделки или инструкции "
+    "от интервью. Отличай общие слова от подробного свидетельства участника. "
+    "При отказе по географии или интересу объясни, почему довод не работает. Если "
+    "есть reader_passages, приведи в evidence_refs содержательную цитату из последней "
+    "выдержки, проверив её в body. "
+    "Не используй отсутствие немедленной бытовой пользы как единственный довод. "
+    "При отсутствии повтора явно верни copied_fact=null и copied_post_id=null."
 )
 
 
@@ -132,6 +142,23 @@ class _IndependentResponse(_Response):
     reader_case: str = Field(min_length=12, max_length=600)
     copied_post_id: str | None = Field(pattern=r"^[1-9][0-9]{0,18}$")
     copied_fact: str | None = Field(min_length=12, max_length=400)
+
+
+def _source_quote(ref: SelectionCitation, article: EvidenceDocument) -> SelectionCitation:
+    """Восстанавливаем только оформление однозначного отрывка, не перевод и не пересказ."""
+    if ((ref.source_id, ref.url) != (article.source_id, article.url)
+            or ref.quote in article.body):
+        return ref
+    tokens = re.findall(r'["«»„“”]|\s+|[^"«»„“”\s]+', ref.quote)
+    pattern = "".join(
+        r"\s+" if token.isspace() else r'["«»„“”]' if token in '"«»„“”'
+        else re.escape(token) for token in tokens
+    )
+    matches = re.finditer(pattern, article.body)
+    match = next(matches, None)
+    if match is None or next(matches, None) or not 8 <= len(match[0]) <= 800:
+        return ref
+    return ref.model_copy(update={"quote": match[0]})
 
 
 def _comparison_issues(
@@ -143,6 +170,8 @@ def _comparison_issues(
         if not any(post["id"] == review.copied_post_id and review.copied_fact
                    and review.copied_fact in post["body"] for post in history):
             return ("prior_publication_not_verified",)
+        if review.criterion != "no_new_development":
+            return ("prior_publication_wrong_criterion",)
     elif review.criterion == "no_new_development" or re.search(
         r"дубл|повтор (?:поста|публикации)|уже (?:освещ|писал|публик|сообщ|выходил)|"
         r"предыдущ\w+ (?:пост|публикац)|recent_publications", review.reason, re.I,
@@ -240,13 +269,17 @@ def audit_rejection(
     if not any(check.action == "keep" for check in freshness):
         raise RejectionReviewNotApplicable(freshness[0].reason)
     compatible = [r.id for r in profile.rubrics if ranking.category in r.categories]
-    independent = profile.city_id == "belgrade" and public_article(documents) is not None
+    article = public_article(documents) if profile.city_id == "belgrade" else None
+    independent = article is not None
     history = [{"id": row["id"], "title": row["title"][:200], "body": row["body"][:1200]}
                for row in (recent_publications or [])[:20]
                if row.get("status") == "published" and row.get("id", "").isdigit()
                and row.get("body") and row.get("title")]
     model = _IndependentResponse if independent else _Response
     schema = model.model_json_schema()
+    if article is not None:
+        bind_citation_source(schema, article)
+        schema["properties"]["raw_item_id"]["enum"] = [raw_item_id]
     if compatible:
         # Указание рубрики требуется и при отказе по географии. Проверка
         # ответа остаётся независимой, неверный отказ не подтверждаем.
@@ -265,6 +298,9 @@ def audit_rejection(
     }
     if profile.city_id == "belgrade" and profile.geography.allow_country_scope:
         payload["selection_calendar"] = selection_calendar(profile, documents, now)
+    focus = reader_passages(article, profile) if article else []
+    if focus:
+        payload["reader_passages"] = focus
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if len(prompt.encode()) > MAX_PROMPT_BYTES:
         raise ValueError("Контекст проверки превышает предел")
@@ -282,6 +318,9 @@ def audit_rejection(
         review = model.model_validate_json(json.dumps(parsed))
         if review.raw_item_id != raw_item_id:
             raise ValueError("Чужой raw_item_id")
+        if article is not None:
+            review = review.model_copy(update={"evidence_refs": tuple(
+                _source_quote(ref, article) for ref in review.evidence_refs)})
         refs = [(ref.source_id, ref.url, ref.quote) for ref in review.evidence_refs]
         if len(set(refs)) != len(refs):
             raise ValueError("Повтор подтверждения")
@@ -296,6 +335,24 @@ def audit_rejection(
     context: dict[str, str | None] = {}
     if isinstance(review, _IndependentResponse):
         issues += _comparison_issues(review, history)
+        if (focus and review.decision == "confirm_rejection"
+                and review.criterion in {"outside_geography", "insufficient_reader_interest"}
+                and not any(ref.quote in focus[-1] for ref in review.evidence_refs)):
+            issues += ("reader_passage_not_examined",)
+        if (article and review.decision == "confirm_rejection" and review.rubric_id == "city_life"
+                and review.criterion == "insufficient_reader_interest"
+                and (focus or local_reader_interest(
+                    article.title, article.body, profile.geography.city_aliases,
+                    local_sports_club_aliases=profile.geography.local_sports_club_aliases))
+                and re.search(r"(?:нет|без|отсутству\w+|не (?:да[её]т|содержит)) "
+                              r"(?:(?:явн|конкретн|прям|нов|никак)\w+ ){0,2}"
+                              r"(?:практическ|бытов|прикладн)\w* "
+                              r"(?:польз|ценност|изменен|действ|инструкц|информац)",
+                              review.reason, re.I)
+                and not re.search(r"культурн\w* (?:связ|интерес)|содержательн\w* интерес|"
+                                  r"кроме упоминания|вскользь|мимоходом|реклам|без подробностей",
+                                  review.reason, re.I)):
+            issues += ("practical_action_not_required",)
         context = {"reader_case": review.reader_case, "copied_post_id": review.copied_post_id}
         review = _Response.model_validate(review.model_dump(
             exclude={"reader_case", "copied_fact", "copied_post_id"}))

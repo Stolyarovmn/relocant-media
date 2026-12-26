@@ -44,7 +44,7 @@ from relocant_media.ai.prompts import (
     VERIFY_SYSTEM,
 )
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
-from relocant_media.ai.reader_value import recover_selection, repair_format
+from relocant_media.ai.reader_value import reader_passages, recover_selection, repair_format
 from relocant_media.ai.road_work_context import ROAD_WORK_CONTEXT_INSTRUCTION, road_work_context
 from relocant_media.ai.selection import repair_ranking_selection, selection_reason
 from relocant_media.domain.audience import (
@@ -286,6 +286,8 @@ class EditorialPipeline:
                 and article is not None):
             rank_payload["selection_calendar"] = selection_calendar(
                 profile, documents, now or datetime.now(UTC))
+            if not source_update and (focus := reader_passages(article, profile)):
+                rank_payload["reader_passages"] = focus
 
         def rank(correction: str | None = None, passages: list[str] | None = None) -> RankingResult:
             return _ask(

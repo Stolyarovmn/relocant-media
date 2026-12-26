@@ -25,6 +25,20 @@ _CORRECTION = re.compile(r"\b(?:demant|opovrg|ispravk|netacn|neistin|azuriran|do
 _NUMBER = re.compile(r"[+-]?\d+(?:[.,:]\d+)*(?: *[%€$°])?")
 
 
+def film_portrait(title: str, body: str) -> bool:
+    """Сербский прототип роли в текущем фильме, а не просто место премьеры."""
+    return bool(
+        re.search(r"\b(?:inspiraci|inspiris|uzor)\w*", title)
+        and re.search(r"\b(?:ulog|lik)\w*", title)
+        and re.search(r"\bglum\w*", title)
+        and re.search(r"\b(?:bioskop|premijer)\w*", body[:600])
+        and re.search(r"\bsrpsk\w* (?:kosark|sportist|fudbaler|muzicar|glum|pevac)\w*",
+                      body[:900])
+        and re.search(r"\bigra(?:o|la) sam srpsk\w*", body[:1600])
+        and not _CORRECTION.search(body)
+    )
+
+
 def _prices(title: str, body: str) -> tuple[str, str] | None:
     """Цены на колонке, строго с привязкой к продукту, до сравнения с прошлой неделей."""
     if (not re.search(r"\bgoriv", title)
@@ -144,6 +158,18 @@ class Story:
             return False
         if self.family_custom and self.family_custom == other.family_custom:
             return True
+        if (shared >= 4 and film_portrait(self.title, self.body)
+                and film_portrait(other.title, other.body)):
+            # У двух интервью могут совпасть и актёр, и фильм. Требуем одинаковую
+            # прямую речь о прототипе и его имя в обоих заголовках.
+            for left, right in ((self, other), (other, self)):
+                for quote in re.findall(r"[„«“\"]([^„“”«»\"]{75,350})[“”»\"]", left.raw[:1800]):
+                    phrase = _clean(quote)
+                    if (phrase.startswith(("igrao sam srpsk", "igrala sam srpsk"))
+                            and len(phrase.split()) >= 14
+                            and f" {phrase} " in f" {right.body[:1800]} "
+                            and len(_roots(phrase) & self.words & other.words) >= 2):
+                        return True
         if self._same_announcement(other) or other._same_announcement(self):
             return True
         if "goriv" in self.title and "goriv" in other.title:
