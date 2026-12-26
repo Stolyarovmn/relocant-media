@@ -43,6 +43,7 @@ from relocant_media.ai.pipeline import EditorialPipeline
 from relocant_media.ai.provider import StructuredAIProvider
 from relocant_media.ai.public_cache import PublicPreparationCache
 from relocant_media.ai.quota_diagnostics import safe_quota
+from relocant_media.ai.rejection_review import RejectionReview
 from relocant_media.ai.review_repair import review_with_repairs
 from relocant_media.bot.api import TelegramAPIError, TelegramBotAPI
 from relocant_media.bot.formatting import (
@@ -378,6 +379,7 @@ class _CachedOutcome(EditorialPipeline):
         reader_report: bool = False,
         recent_publications: list[dict[str, str]] | None = None,
         now: datetime | None = None, source_update: bool = False,
+        retry_review: RejectionReview | None = None,
     ) -> EditorialOutcome:
         if city != self.city or documents != self.documents:
             raise ValueError("evidence changed before persistence")
@@ -1775,6 +1777,13 @@ def _prepare_reviewed(
                        for item, policy in members):
                 raise ValueError("Резерв GPT допускает только реестровые публичные источники")
         documents = tuple(_document(item) for item, _ in members)
+        review = None
+        if (source.city == "belgrade" and source.ownership == "media"
+                and source.source_type == "news_media" and len(documents) == 1
+                and revision is None and not reassessing):
+            from relocant_media.services.material_lifecycle_runtime import retry_review
+
+            review = retry_review(session, source.city, raw_id)
         snapshots = [_snapshot_member(item, policy) for item, policy in members]
         identity = dict(raw_item_id=raw.id, source_id=raw.source_id, article_id=raw.external_id)
         key = event_key(_candidate(raw))
@@ -1804,6 +1813,7 @@ def _prepare_reviewed(
         )]
         outcome = EditorialPipeline(provider, city_profile=profile).run(
             city=source.city, documents=documents,
+            retry_review=review,
             recent_publications=[{"id": str(row["id"]), "title": row["title"],
                                   "body": row["body"][:1200], "status": row["status"]}
                                  for row in prompt_history[:20]],

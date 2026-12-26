@@ -22,6 +22,12 @@ from relocant_media.ai.citation_guidance import (
     public_article,
     retry_passages,
 )
+from relocant_media.ai.claim_scope import (
+    TOPIC_NOTE,
+    ScopedClaims,
+    ScopedVerification,
+    separate_topic,
+)
 from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.models import (
     ClaimSet,
@@ -45,6 +51,8 @@ from relocant_media.ai.prompts import (
 )
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
 from relocant_media.ai.reader_value import reader_passages, recover_selection, repair_format
+from relocant_media.ai.reconsider import RECONSIDER, ReconsideredRank, applicable_review, reconsider
+from relocant_media.ai.rejection_review import RejectionReview
 from relocant_media.ai.road_work_context import ROAD_WORK_CONTEXT_INSTRUCTION, road_work_context
 from relocant_media.ai.selection import repair_ranking_selection, selection_reason
 from relocant_media.domain.audience import (
@@ -58,6 +66,7 @@ from relocant_media.domain.draft_language import draft_language_reason, normaliz
 from relocant_media.domain.freshness import publication_date_context
 from relocant_media.domain.policy import (
     AUTO_PUBLISH_CATEGORIES,
+    BORDERLINE_CONFIDENCE,
     is_borderline,
     requires_human_review,
 )
@@ -253,6 +262,7 @@ class EditorialPipeline:
         recent_publications: list[dict[str, str]] | None = None,
         now: datetime | None = None,
         source_update: bool = False,
+        retry_review: RejectionReview | None = None,
     ) -> EditorialOutcome:
         if not documents:
             raise ValueError("at least one evidence document is required")
@@ -289,6 +299,12 @@ class EditorialPipeline:
             if not source_update and (focus := reader_passages(article, profile)):
                 rank_payload["reader_passages"] = focus
 
+        review = (applicable_review(retry_review, article, profile, now or datetime.now(UTC))
+                  if not source_update and recent_publications is not None else None)
+        if review:
+            rank_payload["review_quotes"] = [ref.quote for ref in review.evidence_refs]
+            rank_instruction += RECONSIDER
+
         def rank(correction: str | None = None, passages: list[str] | None = None) -> RankingResult:
             return _ask(
                 self._provider, task="rank",
@@ -297,7 +313,7 @@ class EditorialPipeline:
                 + (PASSAGES_NOTE if passages else ""),
                 payload={**rank_payload, **({"correction": correction} if correction else {}),
                          **({"source_passages": passages} if passages else {})},
-                response_model=RankingResult, article=article,
+                response_model=ReconsideredRank if review else RankingResult, article=article,
             )
 
         retried_rank = False
@@ -439,7 +455,7 @@ class EditorialPipeline:
                     and not evergreen and not source_update):
                 ranking = recover_selection(
                     ranking, profile, documents, recent_publications, now or datetime.now(UTC),
-                ) or ranking
+                ) or reconsider(ranking, review, profile, documents) or ranking
             if not ranking.should_process:
                 return EditorialOutcome(status=PublicationStatus.SKIPPED, reason="ranking_rejected",
                     ranking=ranking, confidence=ranking.confidence)
@@ -495,6 +511,15 @@ class EditorialPipeline:
                 "Если источник опровергает предположение отбора, сохрани опровержение."
             )
 
+        scoped = bool(
+            article and "selection_focus" in claims_payload and ranking.selection
+            and ranking.selection.rubric_id == "city_life"
+            and ranking.category in {"sport", "culture", "city"}
+            and not sensitive_topic_reason([article.title, article.body])
+        )
+        if scoped:
+            claims_instruction += TOPIC_NOTE
+
         def extract_claims(
             previous: ClaimSet | None = None, *, bad_format: bool = False,
         ) -> ClaimSet:
@@ -513,7 +538,8 @@ class EditorialPipeline:
                         instruction += PASSAGES_NOTE
                         payload["source_passages"] = passages
             result = _ask(self._provider, task="claims", system_instruction=instruction,
-                          payload=payload, response_model=ClaimSet, article=article)
+                          payload=payload, response_model=ScopedClaims if scoped else ClaimSet,
+                          article=article)
             return preserve_source_spacing(result, article) if article else result
 
         # На факты есть всего два запроса. После сбоя используем место
@@ -551,9 +577,10 @@ class EditorialPipeline:
         verification = _ask(
             self._provider,
             task="verify",
-            system_instruction=VERIFY_SYSTEM,
-            payload={"evidence": evidence, "claims": claims.model_dump(mode="json")},
-            response_model=VerificationResult,
+            system_instruction=VERIFY_SYSTEM + (TOPIC_NOTE if scoped else ""),
+            payload={"evidence": evidence, "claims": claims.model_dump(
+                mode="json", include={"claims"})},
+            response_model=ScopedVerification if scoped else VerificationResult,
         )
         verdicts = _verification_map(verification, claims)
         if verdicts is None:
@@ -571,12 +598,25 @@ class EditorialPipeline:
             for claim in claims.claims
             if claim.material and not verdicts[claim.claim_id][0]
         ]
+        excluded: tuple[str, ...] = ()
+        anchors: set[str] = set()
+        if unsupported_material and scoped and article and ranking.selection:
+            excluded, anchors = separate_topic(
+                claims, verification, ranking.selection, article.body, set(unsupported_material),
+            )
+            if excluded:
+                claims = ClaimSet(claims=tuple(
+                    c for c in claims.claims if c.claim_id not in excluded))
+                verification = VerificationResult(claims=tuple(
+                    v for v in verification.claims if v.claim_id not in excluded))
         verification_confidence = _minimum_confidence(
             (verdicts[claim.claim_id][1] for claim in claims.claims),
             ranking.confidence,
         )
         overall_confidence = min(ranking.confidence, verification_confidence)
-        if unsupported_material:
+        if excluded:
+            overall_confidence = min(overall_confidence, BORDERLINE_CONFIDENCE)
+        elif unsupported_material:
             return EditorialOutcome(
                 status=PublicationStatus.BLOCKED,
                 reason="unsupported_material_claim",
@@ -610,6 +650,10 @@ class EditorialPipeline:
             ],
         }
         style = writing_instruction(ranking.category, evergreen=evergreen)
+        if anchors:
+            draft_payload["central_claim_ids"] = sorted(anchors)
+            style += ("\nОснова новости — central_claim_ids. Обязательно используй хотя бы "
+                      "одно из этих утверждений. Не достраивай другие темы статьи.")
         if (profile and article and ranking.selection
                 and ranking.selection.rubric_id in {"city_life", "city_guide"}
                 and ranking.category in {"events", "economy"}):
@@ -651,10 +695,12 @@ class EditorialPipeline:
             draft = self._ask_draft(
                 {**draft_payload, "correction": DRAFT_LANGUAGE_RETRY_NOTE}, style,
             )
-        if not set(draft.claim_ids).issubset(supported_claim_ids):
+        if (not set(draft.claim_ids).issubset(supported_claim_ids)
+                or (anchors and anchors.isdisjoint(draft.claim_ids))):
             return EditorialOutcome(
                 status=PublicationStatus.BLOCKED,
                 reason="draft_references_unverified_claim",
+                excluded_claims=excluded,
                 ranking=ranking,
                 claims=claims,
                 verification=verification,
@@ -685,6 +731,7 @@ class EditorialPipeline:
         return EditorialOutcome(
             status=status,
             reason=reason,
+            excluded_claims=excluded,
             ranking=ranking,
             claims=claims,
             verification=verification,
