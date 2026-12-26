@@ -130,6 +130,25 @@ def _reserve_tasks(hosted: dict[str, Any], calls: list[Any]) -> dict[int, list[s
             if owner is not None:
                 return {}
             owner = row
+    if "reserve_audit_calls" in hosted or "reserve_audit_offset" in hosted:
+        # Запрос независимой проверки идёт после пакета и не является его решением.
+        evidence = [hosted[k] for k in ("reserve_audit_confirmed", "reserve_audit_retry",
+                                        "reserve_audit_deferred") if k in hosted]
+        if (len(evidence) != 1 or type(evidence[0]) is not int or evidence[0] != 1
+                or "reserve_audit_error" in hosted
+                or owner is not None or not result or hosted.get("status") != "processed"
+                or hosted.get("omitted") or hosted.get("not_started_count")
+                or hosted.get("stop_reason") or "owner_review_calls" in hosted
+                or any(k.startswith("owner_retry_") for k in hosted)
+                or type(hosted.get("reserve_audit_calls")) is not int
+                or hosted["reserve_audit_calls"] != 1
+                or type(hosted.get("reserve_audit_offset")) is not int
+                or hosted["reserve_audit_offset"] != offset or offset + 1 != count
+                or count + MIN_CALLS_TO_START > MAX_CALLS
+                or reserve[-1]["task"] != "audit_rejection"
+                or any(row.get("settled_for_queue") is not True for row in hosted["materials"])):
+            return {}
+        offset += 1
     if "owner_retry_calls" in hosted or "owner_retry_offset" in hosted:
         # Отдельный старый черновик не входит в решения текущего пакета.
         # Проверяем его вызовы отдельно, не отдавая их бюджет следующему проходу.

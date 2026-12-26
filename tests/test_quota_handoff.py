@@ -1286,6 +1286,101 @@ def test_separate_owner_review_keeps_spare_balance_and_does_not_invent_a_decisio
         assert not _reserve_tasks(hosted, adjusted)
 
 
+def test_spare_audit_excludes_primary_packet_and_requires_outage():
+    from relocant_media.ops.server_cycle import _spare_audit_ids
+
+    report = dict(status="PRIMARY_PARTIAL", processing_errors=[], remaining_media_30m_count=0,
+                  remaining_local_deadline_count=0, remaining_city_source_deadline_count=0,
+                  batch_preselection={"full_review_ids": [1, 2]}, quota_deferred_count=2)
+    assert _spare_audit_ids(report, {2, 3}) == {3}
+    assert not _spare_audit_ids({**report, "quota_deferred_count": 0}, {3})
+    error = dict(error_type="GeminiWorkerError", error_phase="http_error_5xx")
+    assert _spare_audit_ids({**report, "quota_deferred_count": 0,
+                             "processing_errors": [error]}, {2, 3}) == {3}
+    for change in ({"queue_only": True}, {"remaining_media_30m_count": 1},
+                   {"scope_limited": True}, {"batch_preselection": {}},
+                   {"processing_errors": [{}]}):
+        assert not _spare_audit_ids({**report, **change}, {3})
+
+
+@pytest.mark.parametrize("case", ["complete", "calls", "draft", "unfinished", "additional",
+                                  "omission", "paused_draft", "expired_time", "exception"])
+def test_spare_audit_yields_to_owner_and_to_incomplete_packet(tmp_path, monkeypatch, case):
+    from relocant_media.ops import hosted_gpt_fallback, server_cycle
+    from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
+
+    count = 18 if case == "calls" else 17
+    reached = []
+    clients = []
+
+    def run(*args, **kwargs):
+        reserve = kwargs["can_start"].__self__
+        clients.append(reserve)
+        reserve.calls = count
+        if case == "omission":
+            kwargs["selection"].decisions[11] = "capacity"
+        row = dict(raw_item_id=1, call_offset=0, call_count=count,
+                   status="skipped", settled_for_queue=case != "unfinished")
+        if case == "draft":
+            row.update(status="human_review", reason="policy_requires_human_review",
+                       lifecycle_state="waiting",
+                       lifecycle_reason="waiting_for_owner_review_preparation")
+        return {"status": "processed", "materials": [row]}
+
+    def retry(engine, provider, reserve, result):
+        if case == "paused_draft":
+            reserve.calls += 2
+            result["owner_retry_calls"] = 2
+
+    def audit(runtime, ids):
+        reached.append(ids)
+        clients[0].calls += 1
+        if case == "exception":
+            raise ValueError("Конфиденциально")
+        return "retry"
+
+    monkeypatch.setattr(hosted_gpt_fallback, "run_hosted_fallback", run)
+    monkeypatch.setattr(server_cycle, "_retry_paused_owner_draft", retry)
+    monkeypatch.setattr(MaterialLifecycleRuntime, "audit_waiting_media", audit)
+    monkeypatch.setattr(OpenAIResponsesProvider, "can_start", lambda s: case != "expired_time")
+    report = server_cycle._process_hosted_gpt(
+        None, 1, tmp_path, "test", owner_cooldown=lambda: 0, owner_retry_after_packet=True,
+        audit_ids=frozenset({1, 2}), current_only=case == "additional",
+    )
+    assert report["status"] == "processed" and len(report["materials"]) == 1
+    assert "Конфиденциально" not in str(report)
+    if case in ("complete", "exception"):
+        assert reached == [{2}]
+        assert report["reserve_audit_calls"] == 1 and report["reserve_audit_offset"] == 17
+        assert report["reserve_audit_retry" if case == "complete" else "reserve_audit_error"] == 1
+        assert report["model_calls"] == 18
+    else:
+        assert not reached and "reserve_audit_calls" not in report
+        assert report["model_calls"] == count + report.get("owner_retry_calls", 0)
+
+
+def test_spare_audit_uses_one_separate_call_without_adding_a_fake_material():
+    from relocant_media.ops.queue_cadence import _reserve_tasks, settled_reserve
+
+    row = dict(raw_item_id=21, call_offset=0, call_count=1, settled_for_queue=True,
+               status="skipped", reason="ranking_rejected", lifecycle_state="blocked",
+               lifecycle_reason="fallback_editorial_rejection")
+    hosted = dict(status="processed", model_calls=2, materials=[row], reserve_audit_calls=1,
+                  reserve_audit_offset=1, reserve_audit_confirmed=1)
+    calls = [dict(provider="openai", task=t, status="completed")
+             for t in ("rank", "audit_rejection")]
+    assert _reserve_tasks(hosted, calls) == {21: ["rank"]}
+    assert settled_reserve({"run_id": 500, "hosted_gpt_fallback": hosted}, calls) == [500, 2]
+    for change in ({"reserve_audit_calls": True}, {"reserve_audit_calls": 2},
+                   {"reserve_audit_offset": 0}, {"owner_retry_offset": 1},
+                   {"reserve_audit_retry": 1}, {"reserve_audit_confirmed": True},
+                   {"owner_review_calls": 1}, {"omitted": {"2": "ignored"}},
+                   {"materials": [{**row, "settled_for_queue": False}]}):
+        assert not _reserve_tasks({**hosted, **change}, calls)
+    for delta in ({"task": "rank"}, {"status": "failed"}):
+        assert not _reserve_tasks(hosted, [calls[0], {**calls[1], **delta}])
+
+
 def _rank_quota_calls(report):
     calls = [{"provider": "gemini", "task": task, "status": "completed"}
              for task in ("batch_preselect", "rank")]
