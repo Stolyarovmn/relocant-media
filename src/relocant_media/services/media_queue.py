@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from relocant_media.domain.media_copies import article_text, media_copies, same_media_copy
+from relocant_media.domain.media_story import Story, compatible
 from relocant_media.domain.media_triage import MediaItem, can_defer_media
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services import material_lifecycle as life
@@ -16,6 +17,7 @@ from relocant_media.services.editorial import (
     MAX_DOCUMENT_TITLE,
     MAX_DOCUMENTS,
     _candidate,
+    _snapshot_member,
 )
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 
@@ -47,6 +49,7 @@ def fresh_record(raw: RawItem, source: Source, record: SchedulerRun | None,
 def _link(raw: RawItem, child: SchedulerRun, leader: RawItem, parent: SchedulerRun,
           *, now: datetime, method: str) -> bool:
     if (child.details.get("media_members") or child is parent
+            or child.details.get("media_context") or parent.details.get("media_context")
             or not 0 < len(leader.title) <= MAX_DOCUMENT_TITLE
             or not 0 < len(leader.body) <= MAX_DOCUMENT_BODY
             or not 0 < len(raw.title) <= MAX_DOCUMENT_TITLE
@@ -65,7 +68,54 @@ def _link(raw: RawItem, child: SchedulerRun, leader: RawItem, parent: SchedulerR
     return True
 
 
-def group_waiting(cache: life._SweepCache, deadlines: dict[int, datetime], *,
+def _pending_context(session: Session, cache: life._SweepCache, stories: list[Story],
+                     record: SchedulerRun, *, now: datetime) -> None:
+    """Позднее издание проходит новое полное ревью. Старую карточку пока не трогаем."""
+    if record.details.get("media_context"):
+        return
+    for review in cache.owner_reviews:
+        key = review.payload.get("raw_item_id")
+        if (review.status != "pending" or not review.telegram_message_id
+                or type(key) is not int or key not in cache.objects):
+            continue
+        old, policy, run, post = cache.objects[key]
+        previous = cache.records.get(life._key(policy.city, key))
+        if (not previous or previous.status != "waiting"
+                or previous.details.get("next_action") != "owner_approval"
+                or life._stamp(previous.details["deadline_at"]) <= now
+                or not public_media(policy) or run is None or run.delivery_status != "pending"
+                or post is None or post.status != "human_review" or life._has_receipt(run, post)
+                or not run.outcome.get("_package_sha256")
+                or run.outcome["_package_sha256"] != review.payload.get("package_sha256")
+                or run.outcome.get("_reader_submission_id")
+                or not compatible(stories, Story(_candidate(old)))):
+            continue
+        documents = run.evidence.get("documents")
+        if (not isinstance(documents, list) or _snapshot_member(old, policy) not in documents
+                or len(stories) + len(documents) > MAX_DOCUMENTS):
+            continue
+        members: dict[str, str] = {}
+        size = sum(len(s.item.title) + len(s.item.body) for s in stories)
+        for doc in documents:
+            if not isinstance(doc, dict) or type(doc.get("raw_item_id")) is not int:
+                break
+            raw = session.get(RawItem, doc["raw_item_id"])
+            source = session.get(Source, raw.source_id) if raw else None
+            if (not raw or not source or not public_media(source)
+                    or doc != _snapshot_member(raw, source)
+                    or life._fresh(raw, source, now).action != "keep"
+                    or not compatible(stories, Story(_candidate(raw)))):
+                break
+            members[str(raw.id)] = life._fingerprint(raw)
+            size += len(raw.title) + len(raw.body)
+        else:
+            if size <= MAX_CANDIDATE_TEXT:
+                record.details = {**record.details, "media_context": members,
+                                  "media_prior_review": review.id}
+                return
+
+
+def group_waiting(session: Session, cache: life._SweepCache, deadlines: dict[int, datetime], *,
                   now: datetime, protected: set[int]) -> set[int]:
     eligible = {}
     for key in sorted(deadlines, key=lambda k: (deadlines[k], k)):
@@ -75,11 +125,28 @@ def group_waiting(cache: life._SweepCache, deadlines: dict[int, datetime], *,
         record = cache.records[life._key(source.city, key)]
         if fresh_record(raw, source, record, now=now):
             eligible[key] = raw, record
-    if len(eligible) < 2:
+    if not eligible:
         return set()
     copies = media_copies(_candidate(raw) for raw, _ in eligible.values())
-    return {key for key, leader in copies.items()
-            if _link(*eligible[key], *eligible[leader], now=now, method="python")}
+    grouped = {key for key, leader in copies.items()
+               if _link(*eligible[key], *eligible[leader], now=now, method="python")}
+    leaders: dict[int, list[Story]] = {}
+    for key, (raw, record) in eligible.items():
+        if key in grouped or record.details.get("media_context"):
+            continue
+        story = Story(_candidate(raw))
+        for leader, stories in leaders.items():
+            if compatible(stories, story) and _link(
+                    raw, record, *eligible[leader], now=now, method="story"):
+                grouped.add(key)
+                stories.append(story)
+                break
+        else:
+            linked = linked_sources(session, raw, cache.objects[key][1])
+            leaders[key] = [story, *(Story(_candidate(row)) for row, _ in linked)]
+    for key, stories in leaders.items():
+        _pending_context(session, cache, stories, eligible[key][1], now=now)
+    return grouped
 
 
 def linked_sources(
@@ -89,18 +156,24 @@ def linked_sources(
     if not public_media(source):
         return []
     parent = life._find_record(session, source.city, anchor.id)
-    if not parent or not parent.details.get("media_members"):
+    if not parent or not (parent.details.get("media_members")
+                          or parent.details.get("media_context")):
         return []
     fingerprint = life._fingerprint(anchor)
     if parent.details.get("fingerprint") != fingerprint:
         return []
     result = []
     seen = {anchor.source_id}
-    for key, version in parent.details["media_members"].items():
+    context = parent.details.get("media_context", {})
+    for key, version in {**parent.details.get("media_members", {}), **context}.items():
         raw = session.get(RawItem, int(key))
         if not raw or raw.source_id in seen or life._fingerprint(raw) != version:
             continue
         other = session.get(Source, raw.source_id)
+        if key in context and other and public_media(other):
+            result.append((raw, other))
+            seen.add(raw.source_id)
+            continue
         child = life._find_record(session, source.city, raw.id)
         if (other and public_media(other) and child and child.status == "blocked"
                 and child.details.get("reason") == GROUPED
@@ -146,6 +219,8 @@ def close_screened(session: Session, *, now: datetime, key: int, fingerprint: st
     source = session.get(Source, raw.source_id) if raw else None
     record = life._find_record(session, "belgrade", key)
     if (raw is None or source is None or record is None
+            or record.details.get("media_context")
+            or (record.details.get("media_members") and reason != "jev_repeat")
             or session.get(EditorialRun, key) is not None or life._fingerprint(raw) != fingerprint
             or not fresh_record(raw, source, record, now=now)):
         return False

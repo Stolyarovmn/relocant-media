@@ -2184,10 +2184,10 @@ def sweep_materials(session: Session, *, city: str, now: datetime,
                     first_deadlines[raw_id] = min(deadline, event_end)
             else:
                 excluded.add(raw_id)
-        if city == "belgrade" and raw_ids is None and len(first_deadlines) > 1:
+        if city == "belgrade" and raw_ids is None and first_deadlines:
             from relocant_media.services.media_queue import group_waiting
 
-            grouped = group_waiting(cache, first_deadlines, now=now, protected=review_ids)
+            grouped = group_waiting(session, cache, first_deadlines, now=now, protected=review_ids)
             if grouped:
                 excluded.update(grouped)
                 blocked.extend(sorted(grouped))

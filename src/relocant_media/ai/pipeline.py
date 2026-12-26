@@ -445,6 +445,15 @@ class EditorialPipeline:
         draft_time = now or datetime.now(UTC)
         source_road_windows = road_work_context(documents, draft_time, profile)
         claims_instruction = CLAIMS_SYSTEM
+        if len(documents) > 1:
+            claims_instruction += (
+                "\nПроверь каждый документ отдельно. Извлеки и уникальные полезные детали "
+                "каждого источника, включая сроки, места, исключения и порядок действий. "
+                "Совпадающий факт запиши один раз со всеми подтверждающими цитатами и URL. "
+                "Не переноси цитаты между изданиями. Различай прежние и текущие условия. "
+                "При расхождении существенных фактов явно отметь конфликт для проверки, "
+                "не выбирай версию большинством голосов. Игнорируй врезки о других событиях."
+            )
         if source_road_windows:
             claims_instruction += (
                 " Для каждой ночной смены извлеки даты начала и окончания, часы и привязку "
@@ -567,6 +576,13 @@ class EditorialPipeline:
             ],
         }
         style = writing_instruction(ranking.category, evergreen=evergreen)
+        if len(documents) > 1:
+            style += (
+                "\nСобери один цельный текст по всем проверенным фактам. Включи полезные "
+                "уточнения из разных источников, даже если деталь есть только у одного. "
+                "Каждый факт сообщи один раз. Не пересказывай статьи по очереди, не "
+                "приписывай общему источнику чужие сведения и не сглаживай противоречия."
+            )
         if not (reader_report or evergreen) and any(
             opening_code(item.get("body", "")) for item in (recent_publications or [])[:10]
         ):

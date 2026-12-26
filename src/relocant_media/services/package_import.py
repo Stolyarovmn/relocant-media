@@ -16,6 +16,7 @@ from relocant_media.services.editorial import (
     _auto_publish_policy_reason,
     _candidate,
     _event_items,
+    _pending_media_story,
     _reviewed_event_item,
     _snapshot_member,
     _timestamp,
@@ -193,6 +194,12 @@ def import_package(
                         "reason": PUBLISHED_TRANSPORT_DUPLICATE,
                         "draft": None,
                     })
+        owner_story = (outcome.status == PublicationStatus.READY
+                       and _pending_media_story(session, item, source))
+        if owner_story:
+            outcome = outcome.model_copy(update={
+                "status": PublicationStatus.HUMAN_REVIEW, "reason": "package_requires_review",
+            })
         post = None
         if outcome.status in {PublicationStatus.READY, PublicationStatus.HUMAN_REVIEW}:
             post = Post(
@@ -205,6 +212,8 @@ def import_package(
             session.flush()
         saved_outcome = {**outcome.model_dump(mode="json"),
                          "_package": payload, "_package_sha256": fingerprint}
+        if owner_story:
+            saved_outcome["_owner_reason"] = "policy_requires_human_review"
         if outcome.writing_matrix_version is None and requested_writing_matrix is not None:
             saved_outcome["writing_matrix_version"] = requested_writing_matrix
         if is_reader_report_source(source):

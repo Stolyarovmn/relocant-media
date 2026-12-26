@@ -400,6 +400,110 @@ def _reserve_draft(engine):
     return raw_id
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["edit", "timeout", "decision", "mismatch"])
+async def test_checked_late_source_updates_one_owner_message(engine, mode):
+    from relocant_media.services.material_lifecycle import _read_record
+
+    class StoryBot(ReviewBot):
+        async def _call(self, method, payload):
+            self.calls.append((method, payload))
+            if method == "editMessageText":
+                if mode == "timeout":
+                    raise TimeoutError
+                if mode == "mismatch":
+                    return {"message_id": 502}
+            return {"message_id": 501}
+
+    bot = StoryBot()
+    args = dict(owner_user_id=OWNER, owner_chat_id=OWNER_CHAT, enabled=True)
+    previous = None
+    for order, (source_id, host, title, body) in enumerate((
+        ("media_nova", "nova.rs", "Nove cene goriva",
+         "Evrodizel košta 221 dinar, benzin 181 dinar. Cene važe od petka."),
+        ("media_danas", "danas.rs", "Pojeftinilo gorivo na pumpama",
+         "Litar evrodizela je 221 dinar, a benzina 181 dinar. Akcize su niže."),
+    )):
+        with Session(engine) as session:
+            service, provider, first_id = prepare_service(session, category="city")
+            sync_source(session, "belgrade", load_source_file(
+                Path(f"cities/belgrade/sources/{source_id}.yaml")))
+            if not order:
+                item = session.get(RawItem, first_id)
+            else:
+                item = RawItem(external_id="another", title=title, body=body, ingested_at=NOW)
+                session.add(item)
+            item.title, item.body = title, body
+            item.source_id, item.url = source_id, f"https://{host}/vesti/proba/"
+            item.published_at, item.published_at_precision = NOW, "instant"
+            session.commit()
+            raw_id = item.id
+            sweep_materials(session, city="belgrade", now=NOW)
+            if order:
+                assert _read_record(session, raw_id).details["media_prior_review"] == previous
+            session.commit()
+            claims = _claims(body).model_dump()
+            claims["claims"][0]["text"] = body
+            claims["claims"][0]["citations"][0].update(source_id=source_id, url=item.url)
+            provider._responses["claims"] = type(_claims()).model_validate(claims)
+            provider._responses["draft"] = RussianDraft(
+                title="Новые цены на топливо", claim_ids=("c1",),
+                body="Литр дизеля стоит 221 динар, бензина — 181 динар."
+                     + (" Акцизы снизили." if order else " Цены действуют с пятницы."))
+            run = service.prepare(raw_id)
+            assert len(run.evidence["documents"]) == order + 1
+            if order:
+                assert run.outcome["status"] == "human_review"
+                assert run.outcome["reason"] == "policy_requires_human_review"
+            else:
+                run.outcome = {**run.outcome, "status": "human_review",
+                               "reason": "policy_requires_human_review"}
+                session.get(Post, run.post_id).status = "human_review"
+            session.commit()
+            assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
+            session.commit()
+        result = prepare_owner_decision_holds(engine, ReviewProvider(), _live, now=NOW)
+        assert result["prepared"] == 1
+        with Session(engine) as session:
+            sweep_materials(session, city="belgrade", now=NOW)
+            if order and mode == "decision":
+                session.get(Submission, previous).status = "approved"
+            session.commit()
+        await queue_owner_reviews(engine, bot, **args)
+        if not order:
+            with Session(engine) as session:
+                previous = session.scalar(select(Submission.id))
+                assert previous
+    await queue_owner_reviews(engine, bot, **args)
+    with Session(engine) as session:
+        rows = list(session.scalars(select(Submission).order_by(Submission.id)))
+        if mode == "decision":
+            assert [r.status for r in rows] == ["approved"]
+            assert len(bot.calls) == 1
+            return
+        assert [call[0] for call in bot.calls] == ["sendMessage", "editMessageText"]
+        assert bot.calls[1][1]["message_id"] == 501
+        edited = bot.calls[1][1]
+        assert len(edited["entities"]) == 2 and "Акцизы" in edited["text"]
+        for entity in edited["entities"]:
+            offset, length = entity["offset"] * 2, entity["length"] * 2
+            label = edited["text"].encode("utf-16-le")[offset:offset + length].decode("utf-16-le")
+            assert label.lower() + ".rs" in entity["url"]
+        if mode != "edit":
+            assert [r.status for r in rows] == ["send_uncertain", "send_uncertain"]
+            return
+        assert [r.status for r in rows] == ["story_replaced", "pending"]
+        assert rows[0].telegram_message_id == rows[1].telegram_message_id == 501
+        def decide(row):
+            return record_owner_callback(session, {
+                "from": {"id": OWNER}, "data": f"or:publish:{row.id}",
+                "message": {"chat": {"id": OWNER_CHAT}, "message_id": 501}},
+                owner_user_id=OWNER, owner_chat_id=OWNER_CHAT)
+        stale = decide(rows[0])
+        assert not stale.accepted and stale.clear_message_id is None
+        assert decide(rows[1]).accepted
+
+
 def test_reserve_reviews_only_its_own_public_draft_and_never_grants_approval(engine):
     raw_id = _reserve_draft(engine)
     provider = ReviewProvider()

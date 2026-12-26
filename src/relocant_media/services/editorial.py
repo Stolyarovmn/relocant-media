@@ -554,6 +554,15 @@ def _auto_publish_policy_reason(
     return None
 
 
+def _pending_media_story(session: Session, item: RawItem, source: Source) -> bool:
+    from relocant_media.services.material_lifecycle import _find_record
+
+    if source.ownership != "media":
+        return False
+    record = _find_record(session, source.city, item.id)
+    return bool(record and record.details.get("media_prior_review"))
+
+
 def _snapshot_member(item: RawItem, source: Source) -> dict[str, object]:
     document = _document(item).model_dump(mode="json")
     return {
@@ -621,6 +630,8 @@ class EditorialService:
             policy_reason = _auto_publish_policy_reason(
                 members, anchor_source=source, category=outcome.ranking.category,
             )
+            if policy_reason is None and _pending_media_story(self.session, item, source):
+                policy_reason = "policy_requires_human_review"
             if outcome.status == PublicationStatus.READY and policy_reason is not None:
                 outcome = outcome.model_copy(update={
                     "status": PublicationStatus.HUMAN_REVIEW,
