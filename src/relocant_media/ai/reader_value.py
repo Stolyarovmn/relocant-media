@@ -17,6 +17,7 @@ from relocant_media.ai.models import (
 from relocant_media.ai.selection import selection_reason
 from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import freshness_decision
+from relocant_media.domain.media_story import film_portrait
 from relocant_media.domain.media_triage import _clean
 from relocant_media.domain.policy import AUTO_PUBLISH_CATEGORIES, BORDERLINE_CONFIDENCE
 
@@ -39,8 +40,98 @@ def _all(text: str, *patterns: str) -> bool:
     return all(re.search(p, text) for p in patterns)
 
 
+def _reported_angle(
+    article: EvidenceDocument, profile: CityEditorialProfile,
+) -> tuple[_Angle, list[str]] | None:
+    """Ищем в исходном body прямую речь, в том числе в глубине интервью."""
+    title, body = _clean(article.title), article.body[:32000]
+    lead = _clean(body[:1560])
+    if re.search(r"\b(?:pr tekst|sponzoris\w*|placeni tekst|promo kod|demant\w*|ispravk\w*)\b",
+                 title + " " + lead):
+        return None
+    first = body[:780].strip()
+    if film_portrait(title, lead):
+        role = re.search(r"\bigra(?:o|la) sam srpsk", body[:1600], re.I)
+        if role is None:
+            return None
+        quotes = [first] if role.start() < 540 else [first, body[role.start():role.start()+440]]
+        return _Angle("city_life", "country", "connection", "Любители сербской культуры",
+            "Узнать, как сербский прототип повлиял на образ героя фильма.",
+            "Исполнитель рассказал, на кого ориентировался при подготовке роли.",
+            (r"\b(?:роль|роли|персонаж|героя)", r"\b(?:вдохнов|прототип|образ|пример)")), quotes
+    clubs = {_clean(alias) for alias in profile.geography.local_sports_club_aliases}
+    if (not any(f" {alias} " in f" {title} " for alias in clubs if alias)
+            or not _all(lead, r"\b(?:kosark|fudbal|odbojk|rukomet|vaterpol)\w*",
+                        r"\b(?:reprezentacij\w* srbij|srpsk\w* reprezentativ)")):
+        return None
+    if (_all(title, r"\b(?:propao|propala|nije doslo|zasto nije)\b",
+             r"\b(?:dolazak|transfer|prelazak)")
+            and _all(lead, r"\bprvi put\b", r"\bpregovor\w*", r"\b(?:intervju|razgovor)\w*")):
+        for match in re.finditer(r"[„«\"]([^“”»\"]{60,680})[“”»\"]", body[:6000]):
+            if _all(_clean(match[1]), r"\b(?:sam|nisam)\b", r"\b(?:zbog|jer|zato|medjutim)\b",
+                    r"\b(?:nisam otisao|nisam presao|propao|odustao|nisam potpisao)\b"):
+                return _Angle("city_life", "city", "connection", "Болельщики белградского клуба",
+                    "Разобраться, почему переговоры с клубом закончились без перехода.",
+                    "Участник впервые объясняет срыв переговоров. Это его версия давних событий.",
+                    (r"переход|трансфер|переговор", r"сорвал|не состоял|отказ|не переш")), [
+                        first, match[0]]
+    if not re.search(r"\b(?:razgovor|intervju)\w*", lead):
+        return None
+    named = {alias[:6] for alias in clubs if alias and f" {alias} " in f" {title} "}
+    for match in re.finditer(r"\b(?:rekonstrukcij\w*|promen\w* u|pojačanj\w* za)\s+",
+                             body, re.I):
+        passage = body[max(0, match.start()-120):match.start()+650].strip()
+        team = _clean(body[match.end():match.end()+45])
+        if (_all(_clean(passage), r"\b(?:povratak|vratio|vratila)\b", r"\bpojacanj\w*",
+                 r"\b(?:mislim|dopada mi se|po mom misljenju)\b")
+                and any(alias[:6] in named and (team + " ").startswith(alias + " ")
+                        for alias in clubs)):
+            return _Angle("city_life", "city", "understanding", "Болельщики белградского клуба",
+                "Понять, как игрок сборной оценивает изменения в команде.",
+                "В интервью разобраны возвращение игрока и усиление состава местного клуба.",
+                (r"состав|усилени|новичк", r"оценил|мнение|рассказал|разобрал")), [first, passage]
+    return None
+
+
+def reader_passages(
+    article: EvidenceDocument, profile: CityEditorialProfile,
+) -> list[str]:
+    """Подсветка в запросе, без нового факта или решения за модель."""
+    if profile.city_id != "belgrade" or not profile.geography.allow_country_scope:
+        return []
+    found = _reported_angle(article, profile)
+    return found[1] if found else []
+
+
 def _angle(title: str, lead: str, category: str, today: bool) -> _Angle | None:
     local = re.search(r"\bbeograd\w*", lead)
+    if (category in {"economy", "jobs"} and today
+            and _all(title, r"\b(?:plat|zarad)\w*", r"\bprosec\w*")
+            and _all(lead, r"\brepublick\w+ zavod\w* za statistiku\b", r"\bprosec\w+ neto",
+                     r"\bmedijaln\w+ neto", r"\b50 (?:odsto|procenata)\b",
+                     r"\b20\d\d\b", r"\bdinar\w*")):
+        return _Angle("city_changes", "country", "understanding", "Работающие жители Сербии",
+            "Сравнить среднюю зарплату с уровнем, до которого получает половина работников.",
+            "Статистическое ведомство приводит среднюю и медианную зарплаты за отчётный период.",
+            (r"зарплат|заработ", r"медиан|половин\w* работ"))
+    if (category in {"economy", "jobs"} and today
+            and _all(title, r"\bproduz\w*", r"\bugovor\w*", r"\bzaposlen\w*")
+            and _all(lead, r"\bvlad\w+ (?:republike )?srbije\b", r"\bjavnom sektoru",
+                     r"\bodluk\w*", r"\bsaglasnost\w* za nastavak radnog angazovanja",
+                     r"\bugovor\w* (?:koji )?isticu \d+ [a-z]+ 20\d\d")):
+        return _Angle("city_changes", "country", "understanding", "Сотрудники госсектора Сербии",
+            "Понять, для каких договоров дано согласие на продолжение работы.",
+            "Решение касается договоров с указанной датой окончания. Проверить границы решения.",
+            (r"договор|контракт", r"госсектор|государственн|бюджетн", r"продл|продолж"))
+    if (category in {"city", "culture"} and today
+            and _all(title, r"\bsrbij\w*", r"\b(?:pronadjen|otkriven)\w*")
+            and _all(lead, r"\barheolosk\w+ lokalitet\w*", r"\bpronadjen\w+",
+                     r"\b(?:predmet|nalaz|ostat|grobnic|mozaik)\w*", r"\b(?:veka|godina)\b",
+                     r"\b(?:antik|antick|rimsk|srednjovek|praistor)\w*")):
+        return _Angle("city_life", "country", "connection", "Читатели об истории Сербии",
+            "Узнать, что археологическая находка рассказывает об истории этого места.",
+            "Сообщается о находке на археологическом памятнике и её датировке.",
+            (r"археолог|раскоп", r"нашли|обнаруж|находк"))
     if local and category in {"city", "economy", "events"} and _all(
         title, r"\b(?:cen|kost|koliko|skuplj|jeftin)\w*", r"\bbeograd\w*",
     ) and _all(lead, r"\b(?:od|izmedju) \d+", r"\bdo \d+",
@@ -168,7 +259,7 @@ def recover_selection(
     for start in (0, 780):
         quote = article.body[start:start + 780].strip()
         if len(quote) < 8:
-            return None
+            break
         quotes.append(quote)
         lead = _clean(article.body[:start + 780])
         if re.search(r"\b(?:sponzoris\w*|placeni tekst|promo kod|demant\w*|"
@@ -177,6 +268,12 @@ def recover_selection(
         angle = _angle(title, lead, original.category, today)
         if angle:
             break
+    if (angle is None and original.category in {"culture", "sport"} and today
+            and not re.search(r"дубл|уже (?:опублик|сообщ|писал)|повтор публикац",
+                              original.rationale.casefold())):
+        found = _reported_angle(article, profile)
+        if found:
+            angle, quotes = found
     if angle is None or any(_all(
         (post.get("title", "") + " " + post.get("body", "")).casefold(), *angle.previous,
     ) for post in history[:20]):
