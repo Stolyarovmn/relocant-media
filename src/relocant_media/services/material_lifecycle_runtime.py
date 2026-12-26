@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from relocant_media.ai.citation_guidance import public_article
 from relocant_media.ai.models import EvidenceDocument, RankingResult
 from relocant_media.ai.provider import StructuredAIProvider
-from relocant_media.ai.rejection_review import audit_rejection
+from relocant_media.ai.rejection_review import RejectionReview, audit_rejection
 from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.policy import AUTO_PUBLISH_CATEGORIES
 from relocant_media.scheduler.models import SchedulerRun
@@ -28,6 +28,22 @@ from relocant_media.services.editorial_products import recent_publications
 from relocant_media.services.gpt_fallback import GEMINI_FAILURES, _registered_public, _registry
 from relocant_media.services.policy_reassessment import eligible_policy_reassessment
 from relocant_media.storage.models import EditorialRun, RawItem, Source
+
+
+def retry_review(session: Session, city: str, raw_id: int) -> RejectionReview | None:
+    """Одинаковое основание для основного и резервного проходов без создания журнала."""
+    record = core._find_record(session, city, raw_id)
+    if not record or record.details.get("state") in core.TERMINAL_STATES:
+        return None
+    value = record.details.get("rejection_review")
+    if (not isinstance(value, dict) or value.get("raw_item_id") != raw_id
+            or value.get("decision") != "retry_processing"
+            or record.details.get("rejection_review_history", [])[-1:] != [value]):
+        return None
+    try:
+        return RejectionReview.model_validate_json(json.dumps(value))
+    except ValueError:
+        return None
 
 
 class _FreshRankProvider:

@@ -11,9 +11,11 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ValidationError
 
+from relocant_media.ai.claim_scope import ScopedClaims, ScopedVerification
 from relocant_media.ai.models import ClaimSet, RankingResult, RussianDraft, VerificationResult
 from relocant_media.ai.package import canonical_json
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
+from relocant_media.ai.reconsider import ReconsideredRank
 
 _TASKS = frozenset({"rank", "claims", "verify", "draft"})
 _TTL = timedelta(hours=4)
@@ -74,12 +76,12 @@ class PublicPreparationCache:
     def _validate(task: str, response: str, schema: dict[str, Any]) -> None:
         try:
             json.loads(response)
-            models: dict[str, type[BaseModel]] = {
-                "rank": RankingResult, "claims": ClaimSet,
-                "verify": VerificationResult, "draft": RussianDraft}
-            model = models[task]
-            if schema.get("title") == model.__name__:
-                model.model_validate_json(response)
+            models: dict[str, tuple[type[BaseModel], ...]] = {
+                "rank": (RankingResult, ReconsideredRank), "claims": (ClaimSet, ScopedClaims),
+                "verify": (VerificationResult, ScopedVerification), "draft": (RussianDraft,)}
+            for model in models[task]:
+                if schema.get("title") == model.__name__:
+                    model.model_validate_json(response)
         except (ValueError, ValidationError) as error:
             raise StructuredOutputError("invalid preparation response; not cached") from error
 

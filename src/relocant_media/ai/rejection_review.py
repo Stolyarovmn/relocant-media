@@ -189,6 +189,8 @@ class RejectionReview(_Response):
     original_assessment: _Response | None = None
     reader_case: str | None = None
     copied_post_id: str | None = None
+    reviewed_category: str | None = None
+    article_sha256: str | None = None
     context_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     reviewed_at: datetime
 
@@ -353,7 +355,10 @@ def audit_rejection(
                                   r"кроме упоминания|вскользь|мимоходом|реклам|без подробностей",
                                   review.reason, re.I)):
             issues += ("practical_action_not_required",)
-        context = {"reader_case": review.reader_case, "copied_post_id": review.copied_post_id}
+        context = {"reader_case": review.reader_case, "copied_post_id": review.copied_post_id,
+                   "reviewed_category": ranking.category,
+                   "article_sha256": hashlib.sha256(
+                       documents[0].model_dump_json().encode()).hexdigest()}
         review = _Response.model_validate(review.model_dump(
             exclude={"reader_case", "copied_fact", "copied_post_id"}))
     original = None

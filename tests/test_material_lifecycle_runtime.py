@@ -391,6 +391,27 @@ def test_inapplicable_confirm_uses_existing_full_retry_without_new_budget_or_rea
         assert session.get(EditorialRun, 1).outcome["ranking"]["category"] == "sport"
 
 
+def test_retry_reads_only_latest_matching_review_without_reopening_history(engine):
+    from relocant_media.services.material_lifecycle_runtime import retry_review
+
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", Provider(engine), NOW)
+    runtime.reconcile()
+    with Session(engine) as session:
+        record = session.scalar(select(SchedulerRun))
+        review = dict(raw_item_id=1, decision="retry_processing", basis="unsupported_rejection",
+            rubric_id="city_life", criterion="unsupported_rejection", missing_required_details=[],
+            reason="Найден новый местный сюжет.", context_sha256="a" * 64, profile_sha256="b" * 64,
+            reviewed_at=NOW.isoformat(), evidence_refs=[
+                dict(source_id="media_nova", url="https://nova.rs/sport/", quote="Новая выставка")])
+        core.record_rejection_review(session, 1, review, now=NOW)
+        assert retry_review(session, "belgrade", 1).raw_item_id == 1
+        record.details = {**record.details, "rejection_review_history": [
+            review, {"decision": "audit_error"}]}
+        assert retry_review(session, "belgrade", 1) is None
+        core.record_rejection_review(session, 1, dict(review, raw_item_id=2), now=NOW)
+        assert retry_review(session, "belgrade", 1) is None
+
+
 def test_legacy_v1_saved_retry_still_invalidates_rank_cache_without_migration(engine):
     runtime = MaterialLifecycleRuntime(engine, "belgrade", Provider(engine), NOW)
     runtime.reconcile()

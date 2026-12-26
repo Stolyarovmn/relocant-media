@@ -104,6 +104,7 @@ class EditorialOutcome(BaseModel):
     draft: RussianDraft | None = None
     confidence: float = Field(ge=0.0, le=1.0)
     writing_matrix_version: str | None = Field(default=None, pattern=WRITING_MATRIX_VERSION_PATTERN)
+    excluded_claims: tuple[str, ...] = ()
 
     @model_serializer(mode="wrap")
     def serialize_compatible(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -111,4 +112,6 @@ class EditorialOutcome(BaseModel):
         # Historical packages bind the outcome in both their receipt and review context.
         if self.writing_matrix_version is None:
             payload.pop("writing_matrix_version", None)
+        if not self.excluded_claims:
+            payload.pop("excluded_claims", None)
         return payload
