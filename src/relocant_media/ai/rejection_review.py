@@ -242,6 +242,7 @@ def audit_rejection(
     now: datetime,
     already_published: bool = False,
     recent_publications: list[dict[str, str]] | None = None,
+    first_reserve: bool = False,
 ) -> RejectionReview:
     """Один вызов. Ошибка/недоступность модели не становится подтверждённым отказом.
 
@@ -272,7 +273,9 @@ def audit_rejection(
         raise RejectionReviewNotApplicable(freshness[0].reason)
     compatible = [r.id for r in profile.rubrics if ranking.category in r.categories]
     article = public_article(documents) if profile.city_id == "belgrade" else None
-    independent = article is not None
+    grouped = (first_reserve and profile.city_id == "belgrade" and len(documents) > 1
+               and all(public_article((d,)) is not None for d in documents))
+    independent = article is not None or grouped
     history = [{"id": row["id"], "title": row["title"][:200], "body": row["body"][:1200]}
                for row in (recent_publications or [])[:20]
                if row.get("status") == "published" and row.get("id", "").isdigit()
@@ -310,7 +313,10 @@ def audit_rejection(
     output = provider.generate_json(
         task="audit_rejection",
         system_instruction=profile_audience_policy(profile) + "\n\n" + _SYSTEM
-        + (_INDEPENDENT if independent else ""), prompt=prompt,
+        + (_INDEPENDENT if independent else "")
+        + (" Сопоставь все документы об одном событии. Оцени один сюжет в целом. "
+           "Совпадение источников между собой не означает, что канал уже выпускал новость."
+           if grouped else ""), prompt=prompt,
         response_schema=schema,
     )
     try:
@@ -358,7 +364,7 @@ def audit_rejection(
         context = {"reader_case": review.reader_case, "copied_post_id": review.copied_post_id,
                    "reviewed_category": ranking.category,
                    "article_sha256": hashlib.sha256(
-                       documents[0].model_dump_json().encode()).hexdigest()}
+                       article.model_dump_json().encode()).hexdigest() if article else None}
         review = _Response.model_validate(review.model_dump(
             exclude={"reader_case", "copied_fact", "copied_post_id"}))
     original = None

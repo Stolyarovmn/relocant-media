@@ -193,7 +193,9 @@ class MaterialLifecycleRuntime:
 
     def _audit(self, raw_id: int) -> bool:
         with Session(self.engine) as session:
-            self._state(session, raw_id)
+            state = self._state(session, raw_id)
+            first_reserve = bool(state.get("first_reserve_rejection_at")
+                                 and not state.get("attempt_records"))
             claimed = core.before_attempt(session, raw_id, now=self._time(),
                                           channel="rejection_audit")
             session.commit()
@@ -233,9 +235,13 @@ class MaterialLifecycleRuntime:
                 return state.get("next_action") == "retry_prepare"
             ranking = RankingResult.model_validate(run.outcome.get("ranking"))
             documents = self._documents(session, raw_id, run)
+            if first_reserve:
+                raw, source, _, _ = core._objects(session, raw_id)
+                if not core._same_public_media(session, raw, source, run):
+                    raise ValueError("Состав открытых источников отказа изменился")
             now = self._time()
             history = []
-            if self.city == "belgrade" and public_article(documents) is not None:
+            if self.city == "belgrade" and (first_reserve or public_article(documents) is not None):
                 history = [
                     {"id": str(row["id"]), "title": row["title"], "body": row["body"][:1200],
                      "status": "published"}
@@ -245,7 +251,7 @@ class MaterialLifecycleRuntime:
                 ][:20]
         review = audit_rejection(self.provider, raw_item_id=raw_id, ranking=ranking,
             documents=documents, profile=load_city_profile(self.city), now=now,
-            recent_publications=history)
+            recent_publications=history, first_reserve=first_reserve)
         with Session(self.engine) as session:
             self._state(session, raw_id)
             core.record_rejection_review(session, raw_id, review.model_dump(mode="json"),

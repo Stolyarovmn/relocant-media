@@ -250,6 +250,14 @@ def _closed_citation_blocks(materials: list[Any], calls: list[Any]) -> bool:
         return False
 
 
+def reserve_audit_scheduled(row: dict[str, Any]) -> bool:
+    """Решение сохранено для независимой проверки, резерв повторять нельзя."""
+    return (row.get("settled_for_queue") is True
+            and row.get("status") == "skipped" and row.get("reason") == "ranking_rejected"
+            and row.get("lifecycle_state") == "waiting"
+            and row.get("lifecycle_reason") == "rejection_requires_audit")
+
+
 def resolved_by_reserve(hosted: dict[str, Any], raw_id: int, calls: list[Any]) -> bool:
     """After a 5xx require an audited, committed decision for this exact item."""
     count = hosted.get("model_calls")
@@ -268,6 +276,9 @@ def resolved_by_reserve(hosted: dict[str, Any], raw_id: int, calls: list[Any]) -
             matches.append((row["status"], row.get("lifecycle_state"), row.get("lifecycle_reason")))
     if len(matches) != 1:
         return False
+    if matches[0] == ("skipped", "waiting", "rejection_requires_audit"):
+        return any(row["raw_item_id"] == raw_id and reserve_audit_scheduled(row)
+                   for row in materials)
     if matches[0] == ("blocked", "blocked", "separate_publication_approval_required"):
         return _closed_citation_blocks(materials, calls)
     if matches[0] == ("skipped", "blocked", "separate_publication_approval_required"):

@@ -1104,6 +1104,14 @@ def test_rank_quota_with_completed_reserve_and_pending_fresh_topics():
     report["hosted_gpt_fallback"] = {"status": "processed", "materials": rows,
                                      "model_calls": 13, "packet_sizes": [4]}
     assert reserve_target(report, calls) == [300, *range(11, 21)]
+    rejected = rows[-1]
+    rows[-1] = dict(rejected, status="skipped", reason="ranking_rejected",
+                    lifecycle_state="waiting", lifecycle_reason="rejection_requires_audit",
+                    settled_for_queue=True)
+    assert reserve_target(report, calls) == [300, *range(11, 21)]
+    rows[-1]["settled_for_queue"] = False
+    assert not reserve_target(report, calls)
+    rows[-1] = rejected
     for change in ({"quota_fallback_ids": [11]}, {"quota_deferred_count": 2},
                    {"lifecycle_fallback_ids": [16]}, {"quota_fallback_ids": [1]}):
         assert not reserve_target({**report, **change}, calls)
@@ -1925,6 +1933,11 @@ def test_ranked_extra_only_after_five_decisions_with_same_unstarted_group():
     tail = list(ids[5:])
     check = hosted_gpt_fallback._confirmed_tail
     assert check(report, rows, tail, 19, ids)
+    scheduled = dict(rows[2], settled_for_queue=True, lifecycle_state="waiting",
+                     lifecycle_reason="rejection_requires_audit", reason="ranking_rejected")
+    assert check(report, [*rows[:2], scheduled, *rows[3:]], tail, 19, ids)
+    scheduled["settled_for_queue"] = False
+    assert not check(report, [*rows[:2], scheduled, *rows[3:]], tail, 19, ids)
     assert not check(report, rows, tail, 19)
     for change in ({"queue_only": False}, {"queue_first": True}, {"processing_errors": [{}]},
                    {"lifecycle_fallback_ids": list(ids[:-1])}, {"processed_raw_item_ids": [1]}):
@@ -2178,6 +2191,49 @@ def _seed_unstarted_quota(database, count=1):
         session.add(run)
         session.commit()
         return run.id
+
+
+def test_hosted_gpt_refusal_schedules_audit_and_continues_next_article(database):
+    from relocant_media.ops.material_errors import resolved_by_reserve
+    from relocant_media.ops.queue_cadence import _assigned_decision
+    from relocant_media.services.editorial import _snapshot_member
+    from relocant_media.storage.models import Source
+
+    cycle = _seed_unstarted_quota(database, count=2)
+    started = []
+
+    def reject(key):
+        started.append(key)
+        with Session(database) as session:
+            item = session.get(RawItem, key)
+            source = session.get(Source, item.source_id)
+            outcome = dict(status="skipped", reason="ranking_rejected",
+                           ranking=dict(should_process=False, category="city", relevance=0.1,
+                                        confidence=0.8, rationale="Нет читательской ценности."))
+            session.add(EditorialRun(raw_item_id=key, created_at=NOW, delivery_status="pending",
+                outcome=outcome, evidence={"documents": [_snapshot_member(item, source)]}))
+            session.commit()
+        return {"raw_item_id": key, **outcome}
+
+    result = hosted_gpt_fallback.run_hosted_fallback(
+        database, cycle, prepare=reject, check_access=lambda: None,
+        can_start=lambda: True, clock=lambda: NOW, model_calls=lambda: len(started),
+        current_only=True,
+    )
+    assert sorted(started) == [2, 3]
+    result["model_calls"] = len(started)
+    calls = [dict(provider="openai", status="completed", task="rank") for _ in started]
+    for row in result["materials"]:
+        key = row["raw_item_id"]
+        assert row["lifecycle_reason"] == "rejection_requires_audit"
+        assert row["settled_for_queue"] and resolved_by_reserve(result, key, calls)
+        assert _assigned_decision(row, {key: ["rank"]})
+        assert not _assigned_decision(row, {key: ["claims"]})
+        with Session(database) as session:
+            assert lifecycle_state(session, key, now=NOW)["next_action"] == "audit_rejection"
+        row.pop("settled_for_queue")
+        assert not resolved_by_reserve(result, key, calls)
+        assert not _assigned_decision(row, {key: ["rank"]})
 
 
 @pytest.mark.parametrize("reason", ["time_budget", "call_budget"])

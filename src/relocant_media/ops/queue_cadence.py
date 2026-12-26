@@ -8,6 +8,7 @@ from relocant_media.ops.material_errors import (
     isolated_material_error,
     local_validation_failure,
     recovered_response,
+    reserve_audit_scheduled,
     resolved_by_reserve,
 )
 from relocant_media.queue_limits import MAX_PRIMARY_ITEMS, MIXED_PASS, SMALL_PASS
@@ -89,6 +90,8 @@ def isolated_format(report: dict[str, Any]) -> bool:
     row = matches[0]
     if type(row["raw_item_id"]) is not int:
         return False
+    if reserve_audit_scheduled(row):
+        return True
     if row.get("status") == "human_review" and row.get("lifecycle_state") == "waiting":
         # Подготовка ручного согласования остаётся отдельной задачей.
         return row.get("lifecycle_reason") in (
@@ -769,6 +772,7 @@ def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
                 and all(row.get("settled_for_queue") is True
                         and row.get("status") in ("skipped", "blocked", "human_review")
                         and (row.get("lifecycle_state") == "blocked"
+                             or reserve_audit_scheduled(row)
                              or (row["status"] == "human_review"
                                  and row.get("lifecycle_state") == "waiting"))
                         and tasks[row["raw_item_id"]][0] == "rank"
@@ -1111,7 +1115,9 @@ def reserve_target(report: dict[str, Any], calls: list[Any]) -> list[int] | None
             closed = (row.get("settled_for_queue") is True
                       and row.get("lifecycle_state") == "blocked"
                       and row.get("status") in ("skipped", "blocked", "human_review"))
-            if closed or _evidence_held(row, tasks) or _translation_held(row, tasks):
+            if (closed or _evidence_held(row, tasks) or _translation_held(row, tasks)
+                    or (reserve_audit_scheduled(row)
+                        and _assigned_decision(row, tasks, allow_rank_retry=True))):
                 continue
         if not ready and not held and not _assigned_decision(row, tasks):
             return None
@@ -1335,9 +1341,10 @@ def _assigned_decision(row: dict[str, Any], tasks: dict[int, list[str]], *,
     sequence = tasks.get(row["raw_item_id"], [])
     outcome = (row.get("status"), row.get("reason"),
                row.get("lifecycle_state"), row.get("lifecycle_reason"))
-    if (outcome[:3] == ("skipped", "ranking_rejected", "blocked")
-            and outcome[3] in ("separate_publication_approval_required",
-                               "fallback_editorial_rejection")):
+    if (reserve_audit_scheduled(row)
+            or (outcome[:3] == ("skipped", "ranking_rejected", "blocked")
+                and outcome[3] in ("separate_publication_approval_required",
+                                   "fallback_editorial_rejection"))):
         return sequence == ["rank"] or (allow_rank_retry and sequence == ["rank", "rank"])
     if (outcome[0] == "human_review"
             and outcome[2:] == ("blocked", "separate_publication_approval_required")):
@@ -1597,7 +1604,7 @@ def small_queue_recovered(report: dict[str, Any], calls: list[Any], *,
                 or not any(c.get("provider") == "gemini" and c.get("task") == "rank"
                            and c.get("error_phase") == "http_error_5xx" for c in calls)):
             return False
-    elif (rows[0].get("lifecycle_state") != "blocked"
+    elif (not (rows[0].get("lifecycle_state") == "blocked" or reserve_audit_scheduled(rows[0]))
           or not _assigned_decision(rows[0], tasks, allow_rank_retry=True)):
         return False
     done = report.get("processed_raw_item_ids")
@@ -1688,7 +1695,8 @@ def audit_backlog_after_outage(report: dict[str, Any], calls: list[Any]) -> bool
             or not all(type(i) is int for i in pending) or len(set(pending)) != len(pending)
             or not isinstance(hosted, dict) or not isinstance(hosted.get("materials"), list)
             or not all(isinstance(r, dict) and r.get("settled_for_queue") is True
-                       and r.get("lifecycle_state") == "blocked" and not r.get("failure_step")
+                       and (r.get("lifecycle_state") == "blocked" or reserve_audit_scheduled(r))
+                       and not r.get("failure_step")
                        and not r.get("retry_released") for r in hosted["materials"])):
         return False
     full = batch["full_review_ids"]
@@ -1853,9 +1861,9 @@ def _closed_audit_batch(report: dict[str, Any], tasks: dict[int, list[str]],
             or set(pending).difference(failed) != set(audit) or set(tasks) != set(failed + audit)
             or sum(seq[:2] == ["rank", "rank"] for seq in tasks.values()) != 1):
         return False
-    return all(row.get("lifecycle_state") == "blocked" and (
-        _assigned_decision(row, tasks, allow_rank_retry=True)
-        or _claim_blocked(row, tasks, allow_rank_retry=True)) for row in rows)
+    return all((row.get("lifecycle_state") == "blocked" or reserve_audit_scheduled(row))
+               and (_assigned_decision(row, tasks, allow_rank_retry=True)
+                    or _claim_blocked(row, tasks, allow_rank_retry=True)) for row in rows)
 
 
 def _confirmed_batch(report: dict[str, Any], calls: list[Any], hosted: dict[str, Any],
@@ -2242,7 +2250,8 @@ def _small_comparison_recovered(report: dict[str, Any], calls: list[Any]) -> boo
         if (failed not in batch["selected_ids"] or not isinstance(rows, list)
                 or len(rows) != 1 or not isinstance(rows[0], dict)
                 or rows[0].get("settled_for_queue") is not True
-                or rows[0].get("lifecycle_state") != "blocked"
+                or not (rows[0].get("lifecycle_state") == "blocked"
+                        or reserve_audit_scheduled(rows[0]))
                 or rows[0].get("status") not in ("human_review", "skipped", "blocked")
                 or rows[0].get("failure_step") or rows[0].get("retry_released")
                 or done != [i for i in batch["full_review_ids"] if i != failed]):
@@ -2365,7 +2374,9 @@ def recheck_gate(report: dict[str, Any], calls: list[Any],
                 return "material_error"
             # Черновик остаётся на согласовании. Разрешить проверку других
             # тем можно только после полного разбора этой группы резервом.
-            if resolved.get("lifecycle_state") != "blocked" and not (
+            settled = (resolved.get("lifecycle_state") == "blocked"
+                       or reserve_audit_scheduled(resolved))
+            if not settled and not (
                     _complete_reserve(hosted, tasks)
                     and tasks[format_id] == ["rank", "claims", "verify", "draft"]
                     and all(_assigned_decision(row, tasks) for row in materials)):
