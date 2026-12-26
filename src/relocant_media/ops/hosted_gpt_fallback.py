@@ -24,7 +24,7 @@ from relocant_media.ops.gpt_fallback_worker import (
     _fail_claimed_fallback,
     _owns_fallback_lease,
 )
-from relocant_media.ops.material_errors import material_failure
+from relocant_media.ops.material_errors import material_failure, reserve_audit_scheduled
 from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.gpt_fallback import (
     FallbackValidationError,
@@ -94,7 +94,7 @@ def _confirmed_tail(report: dict[str, Any], rows: list[dict[str, Any]],
         closed = decision in ("skipped", "human_review", "blocked") and state == "blocked"
         review = (decision == "human_review" and state == "waiting"
                   and row.get("lifecycle_reason") == "waiting_for_owner_review_preparation")
-        if (not (closed or review or decision == state == "ready")
+        if (not (closed or review or reserve_audit_scheduled(row) or decision == state == "ready")
                 or type(row.get("call_offset")) is not int or row["call_offset"] != offset
                 or type(size) is not int or size < 1):
             return False
@@ -111,6 +111,14 @@ def _settled_for_queue(raw_id: int, result: dict[str, Any], state: dict[str, Any
         return False
     if state.get("state") == "blocked" and state["next_action"] is None:
         return result.get("status") in ("skipped", "blocked", "human_review")
+    if result.get("status") == "skipped" and result.get("reason") == "ranking_rejected":
+        return (state.get("state") == "waiting" and state["next_action"] == "audit_rejection"
+                and state.get("reason") == "rejection_requires_audit"
+                and state.get("retry_authorized") is False
+                and state.get("attempt_kind") == "fallback"
+                and state.get("fallback_attempts") == 1 and state.get("audit_attempts") == 0
+                and isinstance(state.get("first_reserve_rejection_at"), str)
+                and state["first_reserve_rejection_at"] == state.get("next_attempt_at"))
     if result.get("status") != "human_review" or state.get("state") != "waiting":
         return False
     if state["next_action"] in ("owner_prepare", "owner_approval"):

@@ -233,6 +233,137 @@ def test_paused_audit_preserves_attempt_and_never_offers_rejection_to_fallback(e
     assert runtime.reconcile().rejection_audit_ids == (1,)
 
 
+def _reserve_rejection(engine, *, change=None, after_error=False):
+    from relocant_media.services.editorial import _snapshot_member
+
+    with Session(engine) as session:
+        source = Source(id="media_nova", city="belgrade", name="Nova", url="https://nova.rs",
+            source_type="news_media", ownership="media", trust=1, auto_publish=True,
+            enabled=True, high_risk=False)
+        session.add(source)
+        session.flush()
+        raw = session.get(RawItem, 1)
+        raw.source_id, raw.url = source.id, "https://nova.rs/vesti/notice/"
+        session.flush()
+        if after_error:
+            assert core.before_attempt(session, 1, now=NOW)
+            core.after_error(session, 1, "GeminiWorkerError", now=NOW)
+        else:
+            assert core.lifecycle_state(session, 1, now=NOW)["next_action"] == "prepare"
+            assert core.defer_for_quota(session, 1, now=NOW, seconds=900, offer_fallback=True)
+        assert core.adopt_fallback_request(session, 1, now=NOW)
+        assert core.before_attempt(session, 1, now=NOW, channel="fallback")
+        record = core._read_record(session, 1)
+        run = EditorialRun(raw_item_id=1, created_at=NOW, delivery_status="pending",
+            outcome=dict(status="skipped", reason="ranking_rejected", ranking=rank()),
+            evidence={"documents": [_snapshot_member(raw, source)]})
+        if change:
+            change(run, record)
+        session.add(run)
+        session.flush()
+        state = core.after_result(session, 1, now=NOW)
+        session.commit()
+        return state
+
+
+def _media_provider(engine, **kwargs):
+    return Provider(engine, audit_changes=dict(
+        reader_case="Местный читатель узнает о возможных задержках рейсов.",
+        copied_post_id=None, copied_fact=None,
+        evidence_refs=[dict(source_id="media_nova", url="https://nova.rs/vesti/notice/",
+                            quote=BODY)]), **kwargs)
+
+
+@pytest.mark.parametrize("after_error", [False, True])
+@pytest.mark.parametrize("confirm", [False, True])
+def test_first_reserve_refusal_gets_independent_review_without_another_gpt(
+    engine, after_error, confirm,
+):
+    first = _reserve_rejection(engine, after_error=after_error)
+    assert first["next_action"] == "audit_rejection" and first["audit_attempts"] == 0
+    assert first["first_reserve_rejection_at"] == NOW.isoformat()
+    provider = _media_provider(engine, decision="confirm_rejection" if confirm
+                               else "retry_processing")
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, NOW)
+    assert runtime.reconcile().rejection_audit_ids == (1,)
+    with Session(engine) as session:
+        assert not core.before_attempt(session, 1, now=NOW, channel="fallback")
+        assert session.get(EditorialRun, 1).outcome["reason"] == "ranking_rejected"
+
+    def delegate(key):
+        assert not confirm
+        with Session(engine) as session:
+            assert session.get(EditorialRun, key) is None
+            assert ledger(engine)["attempt_records"][0]["outcome"]["ranking"] == rank()
+        rejected(engine)
+        return dict(raw_item_id=key, status="skipped", reason="new_full_pipeline_rejection")
+
+    state = runtime.process(1, delegate)["lifecycle"]
+    assert [c["task"] for c in provider.calls] == ["audit_rejection"]
+    assert state["fallback_attempts"] == state["audit_attempts"] == 1
+    assert state["deadline_at"] == first["deadline_at"]
+    assert state["attempts"] == first["attempts"] + int(not confirm)
+    if confirm:
+        assert state["reason"] == "rejection_confirmed" and state["state"] == "blocked"
+    else:
+        assert state["next_action"] == "audit_rejection"
+    assert runtime.reconcile().fallback_ids == ()
+
+
+@pytest.mark.parametrize("change", [
+    lambda run, record: run.outcome.update(reason="draft_repeats_recent_story:17"),
+    lambda run, record: run.outcome.update(reason="gpt_ranking_rejected"),
+    lambda run, record: run.outcome.update(claims={"claims": []}),
+    lambda run, record: run.outcome.update(ranking={}),
+    lambda run, record: run.evidence["documents"][0].update(body="Другой текст"),
+    lambda run, record: setattr(run, "staging_message_id", 90),
+    lambda run, record: setattr(record, "details", dict(record.details, attempts=2)),
+    lambda run, record: setattr(record, "details", dict(record.details, audit_attempts=1)),
+    lambda run, record: setattr(record, "details", dict(record.details, attempt_records=[{}])),
+])
+def test_reserve_does_not_reopen_other_decisions_or_spent_budgets(engine, change):
+    state = _reserve_rejection(engine, change=change)
+    assert state["state"] == "blocked" and state["next_action"] is None
+    assert "first_reserve_rejection_at" not in state
+
+
+def test_reserve_review_survives_quota_and_one_technical_failure(engine):
+    first = _reserve_rejection(engine, after_error=True)
+    provider = _media_provider(engine, error=GeminiWorkerError("Сбой"))
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, NOW,
+                                       fallback_enabled=True, cooldown_remaining=lambda _: 60)
+    def forbidden(_):
+        pytest.fail("Повторный разбор пока не разрешён")
+
+    paused = runtime.process(1, forbidden)
+    assert paused["status"] == "quota_deferred" and not paused["offer_fallback"]
+    assert ledger(engine)["audit_attempts"] == 0 and not provider.calls
+    runtime.now = NOW + timedelta(minutes=1)
+    runtime.cooldown_remaining = None
+    failed = runtime.process(1, forbidden)
+    assert failed["reason"] == "rejection_audit_error"
+    runtime.now += core.RETRY_DELAY
+    provider.error = None
+    retry = runtime.process(1, forbidden, retry_refuted=False)
+    assert retry["reason"] == "rejection_not_justified"
+    assert retry["lifecycle"]["next_action"] == "retry_prepare"
+    assert retry["lifecycle"]["fallback_attempts"] == 1
+    assert retry["lifecycle"]["deadline_at"] == first["deadline_at"]
+    assert not runtime.reconcile().fallback_ids
+
+
+def test_reserve_review_cannot_reclaim_stale_evidence(engine):
+    _reserve_rejection(engine)
+    with Session(engine) as session:
+        session.get(RawItem, 1).body = "Источник изменился"
+        session.commit()
+    provider = _media_provider(engine)
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, NOW)
+    assert runtime.reconcile().rejection_audit_ids == ()
+    assert ledger(engine)["reason"] == "source_or_evidence_changed"
+    assert not provider.calls
+
+
 def test_refuted_rejection_archives_then_delegates_full_pipeline(engine):
     rejected(engine)
     provider = Provider(engine)

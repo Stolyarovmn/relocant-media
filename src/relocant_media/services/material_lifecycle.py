@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from relocant_media.ai.models import EvidenceDocument
+from relocant_media.ai.citation_guidance import public_article
+from relocant_media.ai.models import EvidenceDocument, RankingResult
 from relocant_media.ai.road_work_context import road_work_context
 from relocant_media.collectors.beograd_article import BELGRADE_TZ, parse_beograd_article
 from relocant_media.collectors.bgsaobracaj_notices import SOURCE_ID as SECRETARIAT_SOURCE_ID
@@ -983,6 +984,39 @@ def _adopt_visible_water_date(session: Session, record: SchedulerRun, *, now: da
     return True
 
 
+def _first_reserve_rejection(
+    session: Session, record: SchedulerRun, raw: RawItem, source: Source,
+    run: EditorialRun, post: Post | None, now: datetime,
+) -> bool:
+    """Первое решение отбора открытой статьи, когда основной разбор не дал решения."""
+    from relocant_media.services.editorial import _document, _snapshot_member
+
+    data = record.details
+    outcome = run.outcome
+    if (source.city != "belgrade" or source.ownership != "media"
+            or source.source_type != "news_media" or data["raw_item_id"] != raw.id
+            or data["reason"] != "attempt_completed" or data["attempts"] >= PRIMARY_ATTEMPTS
+            or data["delivery_attempts"] or data["audit_attempts"] or data["rejection_audits"]
+            or any(data.get(key) for key in (
+                "attempt_records", "rejection_review", "rejection_review_history",
+                "unconfirmed_rejection_fallback", "replacement_raw_item_id",
+                "lifecycle_root_raw_id", "flight_review_attempts", "first_reserve_rejection_at"))
+            or outcome.get("status") != "skipped" or outcome.get("reason") != "ranking_rejected"
+            or any(outcome.get(k) is not None for k in ("draft", "claims", "verification"))
+            or run.staging_message_id is not None
+            or not _retry_snapshot_allowed(session, raw, source, run, post, data, now=now)
+            or public_article((_document(raw),)) is None
+            or run.evidence.get("documents") != [_snapshot_member(raw, source)]
+            or any(r.payload.get("raw_item_id") == raw.id for r in _owner_reviews(session))):
+        return False
+    try:
+        ranking = RankingResult.model_validate(outcome.get("ranking"))
+    except ValueError:
+        return False
+    return (not ranking.should_process and ranking.selection is None
+            and ranking.category in AUTO_PUBLISH_CATEGORIES)
+
+
 def _refresh(session: Session, raw_id: int, now: datetime) -> SchedulerRun:
     raw, source, run, post = _objects(session, raw_id)
     record = _record(session, raw, source, now)
@@ -1111,11 +1145,16 @@ def _refresh(session: Session, raw_id: int, now: datetime) -> SchedulerRun:
     elif record.details["next_action"] in {"retry_prepare", "repair", "fallback"}:
         return record
     elif outcome.get("status") in {"skipped", "blocked"}:
+        if post is None and record.details["next_action"] == "audit_rejection":
+            return record
         if (record.details.get("attempt_kind") == "fallback"
                 and record.details["fallback_attempts"] == FALLBACK_ATTEMPTS):
+            if _first_reserve_rejection(session, record, raw, source, run, post, now):
+                _set(record, now=now, state="waiting", action="audit_rejection",
+                     reason="rejection_requires_audit", next_at=now,
+                     first_reserve_rejection_at=now.isoformat())
+                return record
             _block(session, record, run, post, now=now, reason="fallback_editorial_rejection")
-        elif post is None and record.details["next_action"] == "audit_rejection":
-            return record
         elif post is None and record.details["audit_attempts"] < AUDIT_ATTEMPTS:
             _set(record, now=now, state="waiting", action="audit_rejection",
                  reason="rejection_requires_audit", next_at=now)
@@ -1743,7 +1782,13 @@ def rejection_reviewed(session: Session, raw_id: int, *, justified: bool,
     if justified:
         _block(session, record, run, post, now=now, reason=confirmed_reason)
     elif (record.details["attempts"] < PRIMARY_ATTEMPTS
-            and record.details["audit_attempts"] < AUDIT_ATTEMPTS):
+            and (record.details["audit_attempts"] < AUDIT_ATTEMPTS
+                 # При сбое первого аудита у GPT уже нет резерва. Содержательное
+                 # опровержение всё ещё может использовать оставшийся основной слот.
+                 or (record.details.get("first_reserve_rejection_at")
+                     and record.details["fallback_attempts"] == FALLBACK_ATTEMPTS
+                     and record.details["rejection_audits"] == 1
+                     and not record.details.get("attempt_records")))):
         _set(record, now=now, state="waiting", action="retry_prepare",
              reason="rejection_not_justified", next_at=now)
     else:
