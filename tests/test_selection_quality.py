@@ -140,6 +140,58 @@ def test_new_profile_requires_selection_before_claims_or_draft() -> None:
     assert provider.calls == ["rank", "rank"]
 
 
+@pytest.mark.parametrize("multiple", [False, True])
+@pytest.mark.parametrize("supported", [False, True])
+def test_media_selection_focus_is_not_evidence_for_verification_or_draft(multiple, supported):
+    profile = load_city_profile("belgrade")
+    doc = _document().model_copy(update={
+        "source_id": "media_danas", "url": "https://www.danas.rs/servis/",
+    })
+    documents = (doc,)
+    if multiple:
+        documents += (doc.model_copy(update={
+            "source_id": "media_nova", "url": "https://nova.rs/servis/",
+            "body": "Obaveštenje se ne odnosi na celu opštinu.",
+        }),)
+    focus = brief(profile, doc)
+    provider = provider_for(profile, selection=focus)
+    claims = _claims()
+    claim = claims.claims[0]
+    provider._responses.update({
+        "claims": claims.model_copy(update={"claims": (claim.model_copy(update={
+            "citations": focus.evidence_refs,
+        }),)}),
+        "verify": _verification(supported=supported),
+    })
+    result = EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=documents, recent_publications=[])
+    extract = json.loads(provider.requests[1]["prompt"])
+    assert extract["selection_focus"] == focus.model_dump(
+        mode="json", include={"rubric_id", "novelty", "evidence_refs"})
+    assert extract["evidence"] == [d.model_dump(mode="json") for d in documents]
+    assert json.loads(provider.requests[2]["prompt"])["evidence"] == extract["evidence"]
+    for request in provider.requests[2:]:
+        assert "selection_focus" not in json.loads(request["prompt"])
+        assert focus.novelty not in request["prompt"]
+    assert provider.calls == ["rank", "claims", "verify"] + (["draft"] if supported else [])
+    if not supported:
+        assert result.reason == "unsupported_material_claim"
+
+
+@pytest.mark.parametrize("flag", ["official", "mixed", "reader_report", "source_update"])
+def test_claims_focus_only_for_registered_news(flag):
+    profile = load_city_profile("belgrade")
+    doc = _document() if flag == "official" else _document().model_copy(update={
+        "source_id": "media_danas", "url": "https://www.danas.rs/servis/",
+    })
+    provider = provider_for(profile, selection=brief(profile, doc))
+    EditorialPipeline(provider, city_profile=profile).run(
+        city="belgrade", documents=(doc, _document()) if flag == "mixed" else (doc,),
+        reader_report=flag == "reader_report", source_update=flag == "source_update")
+    requests = [req for req in provider.requests if req["task"] == "claims"]
+    assert requests and all("selection_focus" not in json.loads(req["prompt"]) for req in requests)
+
+
 @pytest.mark.parametrize("confidence,status", [
     (0.99, PublicationStatus.READY), (0.80, PublicationStatus.HUMAN_REVIEW),
 ])
