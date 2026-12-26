@@ -1,0 +1,136 @@
+"""Общий сюжет для подготовки одного текста. Не доказательство для отклонения."""
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from datetime import timedelta
+from functools import cached_property
+from zoneinfo import ZoneInfo
+
+from relocant_media.domain.dedup import EventCandidate
+from relocant_media.domain.event_facts import (
+    clock_ranges,
+    event_dates,
+    location_anchors,
+    transport_routes,
+)
+from relocant_media.domain.media_copies import _headline, _public_wire_source, article_text
+from relocant_media.domain.media_triage import _clean, _roots
+
+_CHANGE = re.compile(
+    r"\b(?:ne\b|nije\b|nisu\b|demant|opovrg|isprav|otkaz|otvor|zatvor|odloz|"
+    r"povuc|ukida|obnov|produz|nastav|ponovo|izmen|promen|potvrd|zavrs|opet|"
+    r"prekid|obustav|sutra\b|pomeren|odustan|odustao|otklonj|proradi)\w*")
+_CORRECTION = re.compile(r"\b(?:demant|opovrg|ispravk|netacn|neistin|azuriran|dopunjen)")
+_NUMBER = re.compile(r"[+-]?\d+(?:[.,:]\d+)*(?: *[%€$°])?")
+
+
+def _prices(title: str, body: str) -> tuple[str, str] | None:
+    """Цены на колонке, строго с привязкой к продукту, до сравнения с прошлой неделей."""
+    if (not re.search(r"\bgoriv", title)
+            or not re.search(r"\b(?:jeftin|pojeftin|poskup|nove cene)", title)
+            or re.search(r"\b(?:ne\b|nije\b|sutra|region|hrvatsk|crnoj|bosni|prognoz|mogl)",
+                         title + " " + body[:90])):
+        return None
+    lead = re.split(r"\b(?:prosle|prethodne|ranije|do sada|nekada|lani)\b", body[:300])[0]
+    prices = []
+    for product in (r"evrodizel\w*", r"benzin\w*"):
+        match = re.search(r"\b" + product + r"\b(?:(?!\b(?:benzin|evrodizel)).){0,70}?"
+                          r"\b(\d{3}) dinara?\b", lead)
+        if match is None:
+            return None
+        prices.append(match[1])
+    return prices[0], prices[1]
+
+
+class Story:
+    """Подготовленные признаки живут только до конца прохода по очереди."""
+
+    def __init__(self, item: EventCandidate):
+        self.item = item
+        self.title = _clean(_headline(item))
+        self.words = _roots(self.title)
+
+    @cached_property
+    def raw(self) -> str:
+        text = article_text(self.item.source_id, self.item.body)
+        if self.item.source_id != "media_danas" or self.item.published_at is None:
+            return text
+        # В Danas перед цитатой вклеивается заголовок старой статьи со спикером
+        # и датой. Исключаем его только при сравнении, полное evidence сохраняется.
+        day = self.item.published_at.astimezone(ZoneInfo("Europe/Belgrade")).date()
+        def historical(match: re.Match[str]) -> str:
+            dates = event_dates(match[0], day.year)
+            return "" if dates and max(dates) < (day - timedelta(days=30)).isoformat() else match[0]
+        return re.sub(r"(?<=\. )[A-ZČĆŠŽĐ][a-zčćšžđ]+ \([A-Z]{2,8}\): [^„“!?]{30,150} (?=„)",
+                      historical, text)
+
+    @cached_property
+    def body(self) -> str:
+        return _clean(self.raw)
+
+    @cached_property
+    def prices(self) -> tuple[str, str] | None:
+        return _prices(self.title, self.body)
+
+    @cached_property
+    def terms(self) -> set[str]:
+        return _roots(self.body)
+
+    @cached_property
+    def lead(self) -> set[str]:
+        return _roots(self.body[:600])
+
+    @cached_property
+    def numbers(self) -> list[str]:
+        return list(dict.fromkeys(_NUMBER.findall(self.raw)))
+
+    @cached_property
+    def details(self) -> tuple[object, ...]:
+        text = _headline(self.item) + "\n" + self.raw
+        return (clock_ranges(text), transport_routes(text), location_anchors(self.raw),
+                _CHANGE.findall(self.title + " " + self.body))
+
+    def matches(self, other: Story) -> bool:
+        a, b = self.item, other.item
+        zone = ZoneInfo("Europe/Belgrade")
+        shared = len(self.words & other.words)
+        if (not shared or a.source_id == b.source_id or a.published_at is None
+                or b.published_at is None or not _public_wire_source(a)
+                or not _public_wire_source(b)
+                or abs(a.published_at - b.published_at) > timedelta(hours=4)
+                or a.published_at.astimezone(zone).date() != b.published_at.astimezone(zone).date()
+                or _CORRECTION.search(self.title) or _CORRECTION.search(other.title)):
+            return False
+        if "goriv" in self.title and "goriv" in other.title:
+            first = event_dates(self.raw, a.published_at.year)
+            second = event_dates(other.raw, b.published_at.year)
+            return (self.prices is not None and self.prices == other.prices
+                    and not (first and second and first != second)
+                    and clock_ranges(self.raw) == clock_ranges(other.raw)
+                    and abs(a.published_at - b.published_at) <= timedelta(hours=1)
+                    and not _CORRECTION.search(self.body) and not _CORRECTION.search(other.body)
+                    and not (re.search(r"\bposkup", self.title) and "jeftin" in other.title
+                             or re.search(r"\bposkup", other.title) and "jeftin" in self.title))
+        if (shared < 3 or shared < .65 * min(len(self.words), len(other.words))
+                or len(self.lead & other.lead) < max(28, .75 * max(len(self.lead), len(other.lead)))
+                or len(self.terms & other.terms) < .87 * max(len(self.terms), len(other.terms))
+                or self.details != other.details
+                or _CORRECTION.search(self.body) or _CORRECTION.search(other.body)):
+            return False
+        # Разрешаем уточнение в одной версии. Замена значения или обмен местами
+        # двух сумм, разные сроки и разные номера маршрутов остаются отдельно.
+        short, long = sorted((self.numbers, other.numbers), key=len)
+        if (short != [n for n in long if n in short]
+                or (long and not short)
+                or not set(_NUMBER.findall(_headline(a))) <= set(long)
+                or not set(_NUMBER.findall(_headline(b))) <= set(long)):
+            return False
+        dates = event_dates(self.raw, a.published_at.year)
+        other_dates = event_dates(other.raw, b.published_at.year)
+        return dates == other_dates
+
+
+def compatible(stories: Iterable[Story], extra: Story) -> bool:
+    """Совпадение с каждым источником предотвращает объединения по цепочке."""
+    return all(story.matches(extra) for story in stories)

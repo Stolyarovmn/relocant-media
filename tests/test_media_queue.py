@@ -181,6 +181,83 @@ def test_one_queue_slot_and_two_sources_across_retries(db):
     assert [raw.id for raw, _ in sources] == [1, 2]
 
 
+@pytest.mark.parametrize("change", ["detail", "date", "street", "negation", "sum"])
+def test_shared_full_story_with_extra_detail_or_material_change(db, change):
+    title = "Obnova mosta i novi režim za putnike"
+    body = ("U Zemunu počinje obnova starog mosta preko reke, uz izmenjen režim saobraćaja. "
+            "Putnici tokom radova mogu da koriste redovne autobuse preko susednog mosta. "
+            "Radnici će proveriti nosače, zaštitnu ogradu i betonsku konstrukciju. "
+            "Gradski sekretarijat je saopštio da će se pešaci kretati obeleženim prolazom "
+            "kroz park pored obale, dok će biciklisti morati da koriste put nizvodno. "
+            "Radovi počinju 17. januara i koštaju 120 miliona dinara.")
+    other = body + " Dežurne ekipe rade u 3 smene."
+    if change == "date":
+        other = other.replace("17. januara", "18. januara")
+    if change == "street":
+        other = other.replace("U Zemunu", "U Rakovici")
+    if change == "negation":
+        other = other.replace("mogu da", "ne mogu da")
+    if change == "sum":
+        other = other.replace("120", "121")
+    a = news(1, title, body)
+    b = news(2, title + " u glavnom gradu", other)
+    db.add_all([a, b])
+    result = sweep(db)
+    if change != "detail":
+        assert set(result.first_attempt_deadlines) == {1, 2}
+        return
+    assert len(result.first_attempt_deadlines) == 1
+    leader = db.get(RawItem, next(iter(result.first_attempt_deadlines)))
+    rows = _event_items(db, anchor=leader, anchor_source=db.get(Source, leader.source_id))
+    assert {raw.body for raw, _ in rows} == {body, other}
+
+
+def test_three_compatible_editions_have_one_slot_and_all_evidence(db):
+    third = source()
+    third.id, third.url = "media_rts", "https://www.rts.rs/"
+    a = news(1, "Nove cene goriva na pumpama", "Cena evrodizela je 221 dinar, "
+             "a benzina 181 dinar. Nove cene važe od petka.")
+    b = news(2, "Pojeftinilo gorivo", "Litar evrodizela košta 221 dinar, a benzina 181 dinar. "
+             "Prethodne nedelje benzin je koštao 184 dinara.")
+    c = news(3, "Јефтиније гориво у Србији", "Евродизел кошта 221 динар, бензин 181 динар. "
+             "На пумпама ће бити истакнуте нове цене.")
+    c.source_id, c.url = third.id, third.url + "vest/3"
+    db.add(third)
+    db.flush()
+    db.add_all([a, b, c])
+    result = sweep(db)
+    assert len(result.first_attempt_deadlines) == 1
+    leader = db.get(RawItem, next(iter(result.first_attempt_deadlines)))
+    sources = _event_items(db, anchor=leader, anchor_source=db.get(Source, leader.source_id))
+    assert {raw.body for raw, _ in sources} == {a.body, b.body, c.body}
+    assert all(life._read_record(db, raw.id).details["media_group_method"] == "story"
+               for raw in (a, b, c) if raw != leader)
+
+
+@pytest.mark.parametrize("change", ["price", "swapped", "correction", "tomorrow", "domain",
+                                    "revision", "earlier", "direction", "other_day"])
+def test_similar_prices_do_not_prove_identity(db, change):
+    a = news(1, "Pojeftinilo gorivo", "Litar evrodizela je 222 dinara, a benzina 184 dinara.")
+    b = news(2, "Jeftinije gorivo na pumpama", "Evrodizel košta 222 dinara, benzin 184 dinara.")
+    if change == "domain":
+        b.url = "https://nova.rs.example.org/vest"
+    if change == "revision":
+        b.url += "?__source_revision=2"
+    if change == "other_day":
+        b.published_at -= timedelta(days=1)
+    if change == "direction":
+        b.title = "Poskupelo gorivo"
+    if change == "price":
+        b.body = b.body.replace("222", "221")
+    if change == "swapped":
+        b.body = "Evrodizel košta 184 dinara, benzin 222 dinara."
+    b.body = {"earlier": "Prethodne nedelje ", "tomorrow": "Sutra ",
+              "correction": "Ispravka: "}.get(change, "") + b.body
+    from relocant_media.domain.media_story import Story
+
+    assert not Story(_candidate(a)).matches(Story(_candidate(b)))
+
+
 def test_later_copy_is_released_if_leader_never_started(db):
     db.add_all([news(1), news(2)])
     sweep(db)

@@ -34,7 +34,7 @@ from relocant_media.ai.package import (
 )
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
 from relocant_media.ai.review_repair import review_with_repairs
-from relocant_media.bot.formatting import compact_source_link
+from relocant_media.bot.formatting import _validate_source_url, compact_source_link
 from relocant_media.bot.media_publisher import MediaBot, publish_media
 from relocant_media.bot.publisher import Publisher
 from relocant_media.domain.audience import audience_relevance_reason
@@ -86,9 +86,10 @@ from relocant_media.storage.models import EditorialRun, Post, RawItem, Source, S
 OWNER_REVIEW_KIND = "owner_editorial_review"
 _CALLBACK_RE = re.compile(r"^or:(publish|reject|skip|revise|draft):(\d+)$")
 _ACTIVE_REVIEW_STATUSES = frozenset({"sending", "pending", "approved", "revision_requested"})
-_FINAL_REVIEW_STATUSES = frozenset(
-    {"published", "rejected", "skipped", "cancelled", "publish_blocked", "send_uncertain"}
-)
+_FINAL_REVIEW_STATUSES = frozenset({
+    "published", "rejected", "skipped", "cancelled", "publish_blocked", "send_uncertain",
+    "story_replaced", "story_editing",
+})
 # "В черновик" postpones the decision: the same package returns as a new version once the next
 # editorial cycle is due; review age, freshness and the live source are checked again then.
 POSTPONE_FOR = timedelta(minutes=30)
@@ -211,6 +212,9 @@ def record_owner_callback(
     )
     if review is None:
         return OwnerUpdateResult(True, False, "Эта версия ревью не найдена.")
+    if review.status in {"story_replaced", "story_editing"}:
+        # У прежней и новой версии один message_id. Нельзя убирать новые кнопки.
+        return OwnerUpdateResult(True, False, "Карточка обновилась. Проверьте новый текст.")
     try:
         raw_id = review.payload.get("raw_item_id")
         if type(raw_id) is not int:
@@ -418,6 +422,24 @@ def _review_message(
     package: EditorialPackage, source_type: str = "", why: str = "",
 ) -> tuple[str, list[dict[str, object]]]:
     text, entities = compact_source_link(_publication_text(package, source_type))
+    event = package.event
+    labels = {"media_danas": "Danas", "media_n1_srbija": "N1",
+              "media_nova": "Nova", "media_rts": "РТС"}
+    if (event and len(event.documents) > 1 and len(entities) == 1
+            and all(d.ownership == "media" and d.source_id in labels for d in event.documents)):
+        start = entities[0]["offset"]
+        assert isinstance(start, int)
+        text = text.encode("utf-16-le")[:2*start].decode("utf-16-le") + "Источники: "
+        links: list[dict[str, object]] = []
+        for doc in event.documents:
+            _validate_source_url(doc.url)
+            if links:
+                text += " · "
+            label = labels[doc.source_id]
+            links.append({"type": "text_link", "offset": len(text.encode("utf-16-le")) // 2,
+                          "length": len(label), "url": doc.url})
+            text += label
+        entities = tuple(links)
     if not why:
         return text, list(entities)
     # Owner-only header: entity offsets (UTF-16) shift with it; the published text is unchanged.
@@ -433,6 +455,40 @@ def _review_message(
 
 def _official_url(package: EditorialPackage) -> str:
     return _primary_document(package).url
+
+
+def _story_predecessor(session: Session, package: EditorialPackage, user: int,
+                       chat: int) -> Submission | None:
+    from relocant_media.services.material_lifecycle import _find_record
+
+    record = _find_record(session, package.city, package.raw_item_id)
+    if not record or not record.details.get("media_context"):
+        return None
+    review = session.get(Submission, record.details["media_prior_review"], populate_existing=True)
+    if (not review or review.kind != OWNER_REVIEW_KIND or review.status != "pending"
+            or review.telegram_user_id != user or review.payload.get("owner_chat_id") != chat
+            or not review.telegram_message_id or review.payload.get("owner_decision")
+            or type(review.payload.get("raw_item_id")) is not int):
+        raise DeliveryBlockedError("предыдущая карточка уже не ожидает решения")
+    old_run, _, _, _, prior = _validated_pending_package(session, review.payload["raw_item_id"])
+    if (review.payload.get("post_id") != old_run.post_id or not prior.event
+            or not package.event or prior.raw_item_id == package.raw_item_id
+            or review.payload.get("package_sha256") != _package_sha256(prior)
+            or prior.city != package.city
+            or prior.outcome.ranking.category != package.outcome.ranking.category
+            or {str(d.raw_item_id) for d in prior.event.documents}
+            != set(record.details["media_context"])
+            or not all(d in package.event.documents for d in prior.event.documents)
+            or any(d.ownership != "media" or d.high_risk or not d.auto_publish
+                   for d in package.event.documents)):
+        raise DeliveryBlockedError("не все исходные документы прошли новую проверку")
+    for doc in package.event.documents:
+        item = session.get(RawItem, doc.raw_item_id, populate_existing=True)
+        source = session.get(Source, doc.source_id, populate_existing=True)
+        if not item or not source or not source.enabled or (
+                _snapshot_member(item, source) != doc.model_dump(mode="json")):
+            raise DeliveryBlockedError("источник изменился перед обновлением карточки")
+    return review
 
 
 async def queue_owner_reviews(
@@ -490,6 +546,20 @@ async def queue_owner_reviews(
                 for row in same
             ):
                 continue
+            try:
+                replaced = any(row.payload.get("replaces_review_id") and row.telegram_message_id
+                               for row in rows)
+                prior = (None if replaced else
+                         _story_predecessor(session, package, owner_user_id, owner_chat_id))
+                text, entities = _review_message(package, source_type, why)
+            except ValueError:
+                continue
+            if len(text.encode("utf-16-le")) // 2 > 4096:
+                continue
+            editing_id = prior.telegram_message_id if prior else None
+            prior_id = prior.id if prior else None
+            if prior:
+                prior.status = "story_editing"
             version = 1 + max(
                 (
                     int(row.payload["version"])
@@ -513,12 +583,12 @@ async def queue_owner_reviews(
                     "category": package.outcome.ranking.category,
                     "version": version,
                     "created_at": _now_iso(),
+                    **({"replaces_review_id": prior_id} if prior_id else {}),
                 },
             )
             session.add(review)
             session.commit()
             review_id = review.id
-        text, entities = _review_message(package, source_type, why)
         payload: dict[str, object] = {
             "chat_id": owner_chat_id,
             "text": text,
@@ -544,11 +614,14 @@ async def queue_owner_reviews(
             },
         }
         try:
-            result = await bot._call("sendMessage", payload)
+            if editing_id is not None:
+                payload["message_id"] = editing_id
+            result = await bot._call("editMessageText" if editing_id else "sendMessage", payload)
             if not isinstance(result, dict):
                 raise ValueError("owner review send returned no message")
             message_id = result.get("message_id")
-            if type(message_id) is not int or message_id <= 0:
+            if (type(message_id) is not int or message_id <= 0
+                    or editing_id is not None and message_id != editing_id):
                 raise ValueError("owner review send returned invalid message id")
         except BaseException as error:
             with Session(engine) as session:
@@ -556,6 +629,11 @@ async def queue_owner_reviews(
                 assert stored is not None
                 stored.status = "send_uncertain"
                 stored.payload = {**stored.payload, "error_type": type(error).__name__}
+                if prior_id is not None:
+                    previous = session.get(Submission, prior_id)
+                    assert previous is not None
+                    previous.status = "send_uncertain"
+                    previous.payload = {**previous.payload, "edit_review_id": review_id}
                 session.commit()
             uncertain += 1
             continue
@@ -564,6 +642,19 @@ async def queue_owner_reviews(
             assert stored is not None and stored.status == "sending"
             stored.telegram_message_id = message_id
             stored.status = "pending"
+            if prior_id is not None:
+                from relocant_media.services.material_lifecycle import _block, _find_record
+
+                previous = session.get(Submission, prior_id)
+                assert previous is not None and previous.status == "story_editing"
+                previous.status = "story_replaced"
+                previous.payload = {**previous.payload, "successor_review_id": review_id}
+                old_id = previous.payload["raw_item_id"]
+                record = _find_record(session, package.city, old_id)
+                assert record is not None
+                _block(session, record, session.get(EditorialRun, old_id),
+                       session.get(Post, previous.payload["post_id"]),
+                       now=datetime.now(UTC), reason="merged_into_owner_story")
             session.commit()
         queued += 1
     return {"status": "ready", "queued": queued, "uncertain": uncertain}
