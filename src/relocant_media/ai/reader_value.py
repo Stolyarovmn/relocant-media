@@ -40,6 +40,86 @@ def _all(text: str, *patterns: str) -> bool:
     return all(re.search(p, text) for p in patterns)
 
 
+_CLUB_ARTICLES = {
+    "basketball_crvena_zvezda": ("https://kkcrvenazvezda.rs/news/", "crvena zvezda"),
+    "basketball_partizan": ("https://www.partizan.basketball/vesti/", "partizan"),
+}
+
+
+def _local_club(article: EvidenceDocument, profile: CityEditorialProfile) -> str | None:
+    site = _CLUB_ARTICLES.get(article.source_id)
+    if (not site or profile.city_id != "belgrade" or not article.url.startswith(site[0])
+            or not re.fullmatch(r"[\w-]+/?", article.url[len(site[0]):])
+            or site[1] not in {_clean(a) for a in profile.geography.local_sports_club_aliases}):
+        return None
+    return site[1]
+
+
+def club_statement(article: EvidenceDocument, profile: CityEditorialProfile) -> list[str]:
+    """Вопрос и ответ из интервью руководителя на сайте местного клуба."""
+    club = _local_club(article, profile)
+    if not club:
+        return []
+    intro = article.body[:480].strip()
+    speaker = rf"\b(?:predsednik|sportski direktor) (?:kk )?{club}\b"
+    if not (re.search(speaker, _clean(article.title)) and re.search(speaker, _clean(intro))):
+        return []
+    for question in re.finditer(r"[^.?!\n]{8,200}\?", article.body[:32000]):
+        if not re.search(r"\b(?:transfer|odlask|odlaz|sastav|ostank)\w*", _clean(question[0])):
+            continue
+        answer = re.match(r"[^.?!\n]{8,499}[.!]", article.body[question.end():question.end()+500])
+        if not answer:
+            continue
+        normalized = _clean(answer[0])
+        if (re.match(r"\s*[A-ZČŠĐŽĆА-ЯЉЊЂЏЋЈ]\w+\s+[A-ZČŠĐŽĆА-ЯЉЊЂЏЋЈ]\w+", answer[0])
+                and re.search(r"\bostaj(?:e|u) (?:na okupu|u (?:timu|klubu|ekipi))\b", normalized)
+                and not re.search(r"\b(?:ne|nije|nisu|ako|mozda|navodno|nadam|zelimo|"
+                                  r"moguc\w*|demant\w*|netacn\w*)\b", normalized)):
+            return [intro, article.body[question.start():question.end()+answer.end()].strip()]
+    return []
+
+
+def repair_club_quotes(
+    ranking: RankingResult, profile: CityEditorialProfile, documents: tuple[EvidenceDocument, ...],
+) -> RankingResult:
+    """Вернуть дословную подстроку, когда клуб экранировал пунктуацию в разметке."""
+    brief = ranking.selection
+    if (not ranking.should_process or not brief or ranking.category != "sport"
+            or len(documents) != 1 or not _local_club(documents[0], profile)
+            or selection_reason(ranking, profile, documents) != "selection_ungrounded_evidence"):
+        return ranking
+    doc = documents[0]
+    # Пропускаем при поиске только одиночный служебный слеш перед знаком.
+    # В цитате сохраняем и знак, и исходное экранирование, в том числе внутри чисел.
+    escapes = {m.start() for m in re.finditer(r"(?<!\\)\\(?=[.!()-])", doc.body)}
+    if not escapes:
+        return ranking
+    offsets = [i for i in range(len(doc.body)) if i not in escapes]
+    plain = "".join(doc.body[i] for i in offsets)
+    refs = []
+    for ref in brief.evidence_refs:
+        if (ref.source_id, ref.url) != (doc.source_id, doc.url):
+            return ranking
+        if ref.quote in doc.body:
+            refs.append(ref)
+            continue
+        start = plain.find(ref.quote)
+        if start < 0 or plain.find(ref.quote, start+1) >= 0:
+            return ranking
+        left = offsets[start]
+        right = offsets[start+len(ref.quote)-1] + 1
+        exact = doc.body[left:right]
+        if len(exact) > 800:
+            return ranking
+        refs.append(SelectionCitation(source_id=doc.source_id, url=doc.url, quote=exact))
+    fixed = ranking.model_copy(update={
+        "selection": brief.model_copy(update={"evidence_refs": tuple(refs)}),
+        "confidence": min(ranking.confidence, BORDERLINE_CONFIDENCE),
+        "rationale": "Восстановлено экранирование цитат клуба. " + ranking.rationale,
+    })
+    return ranking if selection_reason(fixed, profile, documents) else fixed
+
+
 def _reported_angle(
     article: EvidenceDocument, profile: CityEditorialProfile,
 ) -> tuple[_Angle, list[str]] | None:
@@ -168,8 +248,45 @@ def _civic_angle(title: str, lead: str, category: str) -> _Angle | None:
     return None
 
 
+def _district_wages(title: str, lead: str) -> bool:
+    """Сопоставимые суммы из одного сообщения статистического ведомства."""
+    month = (r"(januar|februar|mart|april|maj|jun|jul|avgust|septemb|oktob|novemb|decemb)"
+             r"(?:ar|r)?(?:a|u|sk[iaeou]|skih|skog|skom)?")
+    amount = r"\b(?:\d{2,3} \d{3}|\d{5,6}) dinar\w*\b"
+    if (not re.search(r"\b(?:plat[aeu]|zarad[aeu])\b", title)
+            or re.search(r"\b(?:bruto|procena|prognoz\w*|ocekuj\w*|nije|ranije|prosle godine|"
+                         r"proslogodisnj\w*)\b", lead)
+            or not re.search(r"\b(?:rzs|republick\w+ zavod\w* za statistiku)\b", lead)):
+        return False
+    national = re.search(
+        rf"\bprosecn\w+ (?:{month} )?neto (?:plat\w*|zarad\w*) u srbiji .{{0,56}}?{amount}", lead)
+    if not national or not re.search(rf"\b{month}\b", national[0]):
+        return False
+    local = re.search(
+        r"\b(?:najvis[ia]|najniz[ia]|prosecn[ia]) (?:prosek|neto plat\w*|neto zarad\w*) "
+        r"(?:je )?(?:ostvaren\w* )?u beogradskoj opstini [a-z]+ (?:[a-z]+ )?" + amount, lead)
+    return bool(local and len(set(re.findall(rf"\b{month}\b", lead))) == 1
+                and len(set(re.findall(r"\b20\d{2}\b", lead))) <= 1)
+
+
 def _angle(title: str, lead: str, category: str, today: bool) -> _Angle | None:
     local = re.search(r"\bbeograd\w*", lead)
+    if category in {"economy", "jobs"} and today and _district_wages(title, lead):
+        return _Angle("city_changes", "city", "understanding", "Работающие жители Белграда",
+            "Сопоставить среднюю зарплату по муниципалитету с показателем по Сербии.",
+            "В данных за отчётный месяц есть местный ориентир. Сверить период и вид суммы.",
+            (r"зарплат|заработ", r"белград|район|муниципалитет|общин|стари[ -]град"))
+    if (category == "culture" and today and _all(title, r"\b(?:teatar|pozorist)\w*",
+                                                 r"\b(?:gostov|turnej|izve)\w*")
+            and _all(lead, r"\b(?:teatar|pozoriste) iz beograda\b",
+                     r"\bvrati(?:o|la|li) se sa turneje\b",
+                     r"\bu (?:[2-9]|[1-9]\d|dva|tri|cetiri|pet|sest|sedam|osam|devet|deset) "
+                     r"(?:[a-z]+ )?grad(?:a|ova)\b", r"\bizve\w* predstavu\b",
+                     r"\borganizova\w* .{0,55}\bsrpsk\w+ udruzenj\w*")):
+        return _Angle("city_life", "city", "connection", "Зрители белградских театров",
+            "Узнать, где выступила белградская труппа и кто организовал поездку.",
+            "Театр сообщил об итогах гастролей в нескольких городах при участии объединений.",
+            (r"театр|трупп|teatar", r"гастрол|турне|выступил"))
     if (category in {"economy", "jobs"} and today
             and _all(title, r"\b(?:plat|zarad)\w*", r"\bprosec\w*")
             and _all(lead, r"\brepublick\w+ zavod\w* za statistiku\b", r"\bprosec\w+ neto",
@@ -292,8 +409,10 @@ def recover_selection(
     documents: tuple[EvidenceDocument, ...], history: list[dict[str, str]] | None,
     now: datetime,
 ) -> RankingResult | None:
-    """Только дополнительный путь к проверке фактов для открытых СМИ."""
+    """Дополнительный путь к проверке фактов, с обязательным решением владельца."""
     if 1 < len(documents) <= 4:
+        if not all(public_article((d,)) for d in documents):
+            return None
         # Пакет уже связан редакцией. Требуем одно и то же основание во всех
         # источниках и оставляем их отдельные цитаты для последующих проверок.
         accepted = [recover_selection(original, profile, (d,), history, now) for d in documents]
@@ -307,6 +426,10 @@ def recover_selection(
         })})
         return None if selection_reason(merged, profile, documents) else merged
     article = public_article(documents)
+    club_quotes = (club_statement(documents[0], profile)
+                   if len(documents) == 1 and original.category == "sport" else [])
+    if club_quotes:
+        article = documents[0]
     if (original.should_process or profile.city_id != "belgrade" or article is None
             or history is None or article.published_at is None or now.tzinfo is None
             or article.published_at.tzinfo is None or article.published_at_precision != "instant"):
@@ -331,11 +454,25 @@ def recover_selection(
         if re.search(r"\b(?:sponzoris\w*|placeni tekst|promo kod|demant\w*|"
                      r"nije usvojen\w*|nece biti|otkazan\w*)", lead):
             return None
-        angle = _angle(title, lead, original.category, today)
+        if club_quotes:
+            if not today:
+                return None
+            quotes = club_quotes
+            angle = _Angle("city_life", "city", "understanding", "Болельщики местного клуба",
+                "Понять позицию клуба по поводу возможного ухода игроков.",
+                "Руководитель ответил на вопрос о составе. Сохранить атрибуцию и оговорки.",
+                (r"звезд|звёзд|zvezd|партизан|partizan", r"остаю|оста[её]тся|сохран\w* состав"))
+        else:
+            angle = _angle(title, lead, original.category, today)
         if angle is None and civic:
             angle = _civic_angle(title, lead, original.category)
         if angle:
             break
+    if (angle is not None and (club_quotes or original.category in {"culture", "economy", "jobs"})
+            and re.search(r"дубл|повтор публикации|уже (?:опублик|сообщ|писал)|"
+                          r"спонсор|реклам|устарел|(?:\bid|№)\s*[:=#]?\s*\d+",
+                          original.rationale, re.I)):
+        return None
     if (angle is None and original.category in {"culture", "sport"} and today
             and not re.search(r"дубл|уже (?:опублик|сообщ|писал)|повтор публикац",
                               original.rationale.casefold())):

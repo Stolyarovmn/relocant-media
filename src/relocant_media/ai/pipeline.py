@@ -52,7 +52,13 @@ from relocant_media.ai.prompts import (
     VERIFY_SYSTEM,
 )
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
-from relocant_media.ai.reader_value import reader_passages, recover_selection, repair_format
+from relocant_media.ai.reader_value import (
+    club_statement,
+    reader_passages,
+    recover_selection,
+    repair_club_quotes,
+    repair_format,
+)
 from relocant_media.ai.reconsider import RECONSIDER, ReconsideredRank, applicable_review, reconsider
 from relocant_media.ai.rejection_review import RejectionReview
 from relocant_media.ai.road_work_context import ROAD_WORK_CONTEXT_INSTRUCTION, road_work_context
@@ -296,6 +302,10 @@ class EditorialPipeline:
                            if recent_publications is not None else {}),
                         **({"content_type": "evergreen_guide"} if evergreen else {}),
                         **({"content_type": "reader_report"} if reader_report else {})}
+        club_quotes = (club_statement(documents[0], profile) if profile and len(documents) == 1
+                       and not (reader_report or evergreen or source_update) else [])
+        if club_quotes:
+            rank_payload["reader_passages"] = club_quotes
         if (profile and profile.city_id == "belgrade" and profile.geography.allow_country_scope
                 and article is not None):
             rank_payload["selection_calendar"] = selection_calendar(
@@ -371,6 +381,8 @@ class EditorialPipeline:
             expected_category = (
                 "utilities" if utility_notice else "transport" if flight_change else None
             )
+            if not (reader_report or evergreen or source_update):
+                ranking = repair_club_quotes(ranking, profile, documents)
             reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)
                       if ranking.should_process else None)
             corrections = []
@@ -454,6 +466,8 @@ class EditorialPipeline:
                     )
                 elif corrected.should_process or not ranking.should_process:
                     ranking = corrected
+                if not (reader_report or evergreen or source_update):
+                    ranking = repair_club_quotes(ranking, profile, documents)
                 reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)
                           if ranking.should_process else None)
             if expected_category and (not ranking.should_process
@@ -515,7 +529,8 @@ class EditorialPipeline:
         }
         if (profile and profile.city_id == "belgrade" and ranking.selection
                 and not (source_update or reader_report or evergreen)
-                and len(documents) <= 4 and all(public_article((d,)) for d in documents)):
+                and len(documents) <= 4 and (all(public_article((d,)) for d in documents)
+                                             or club_quotes and ranking.category == "sport")):
             # Отбор задаёт тему. Факты проверяются по полному комплекту, а проверяющий
             # не получает ни гипотезу, ни оценку, ни историю предыдущего решения.
             claims_payload["selection_focus"] = ranking.selection.model_dump(
