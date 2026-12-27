@@ -540,11 +540,13 @@ def owner_preparation_due(
     attempts = data.get("owner_prepare_attempts", 0)
     retry = (data.get("owner_prepare_interrupted") in _OWNER_RETRY_PHASES
              and data.get("raw_item_id") == raw_id and data.get("state") == "waiting")
-    if type(attempts) is not int or not 0 <= attempts < (3 if retry else 2):
+    # Длинная квота во второй попытке не выдаёт третью попытку Gemini.
+    # Для GPT ниже обязательны активная пауза и совпадение обеих версий.
+    if type(attempts) is not int or not 0 <= attempts < (3 if retry or quota_reserve else 2):
         return False
     if quota_reserve or "owner_gemini_until" in data:
         # В паузу Gemini резерву доступна вторая проверка после долгой
-        # квоты или уже назначенная третья после двух серверных сбоев.
+        # квоты или третья после двух подтверждённых технических сбоев.
         try:
             until = _stamp(data.get("owner_gemini_until"))
             after = _stamp(data.get("owner_prepare_after"))
@@ -555,7 +557,14 @@ def owner_preparation_due(
                    and data.get("owner_prepare_interrupted") == "http_error_5xx"
                    and isinstance(data.get("owner_quota_version"), str)
                    and data.get("owner_first_5xx_version") == data["owner_quota_version"])
-        if (not (quota or delayed)
+        repeated_quota = (
+            attempts == 2 and quota_reserve and until > after
+            and "owner_prepare_interrupted" not in data
+            and isinstance(data.get("owner_quota_version"), str)
+            and data["owner_quota_version"] in (
+                data.get("owner_first_quota_version"), data.get("owner_first_5xx_version"))
+        )
+        if (not (quota or delayed or repeated_quota)
                 or data.get("state") != "waiting" or data.get("raw_item_id") != raw_id
                 or not _validate(data) or (delayed and after >= _stamp(data["deadline_at"]))
                 or now < after - _OWNER_PREPARE_DELAY
@@ -573,6 +582,7 @@ def owner_preparation_due(
         claimed.pop("owner_quota_version", None)
         if attempts != 1:
             claimed.pop("owner_first_5xx_version", None)
+            claimed.pop("owner_first_quota_version", None)
         record.details = {**claimed, "owner_prepare_attempts": attempts+1,
                           "owner_prepare_after": (now + _OWNER_PREPARE_DELAY).isoformat()}
     return True

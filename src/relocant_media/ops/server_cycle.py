@@ -2212,7 +2212,13 @@ def _process_hosted_gpt(
                          and not result.get("not_started_count")
                          and all(row.get("status") in ("skipped", "blocked", "human_review")
                                  and not row.get("error_type") for row in rows))
-                if candidates is not None and (owner_retry or spare):
+                # При сбое Gemini могут остаться только обычные темы вне резерва.
+                # Если GPT никого не пропустил и срочных тем нет, используем
+                # пустой пакет только для одного отложенного черновика.
+                idle = (owner_retry_after_packet and not rows and before == 0
+                        and result["status"] == "no_pending_candidates"
+                        and not result.get("stop_reason") and not result.get("not_started_count"))
+                if candidates is not None and (owner_retry or spare or idle):
                     _retry_paused_owner_draft(engine, provider, reserve, result)
                     # Проверка отказа не вытесняет черновик, в резерве остаётся
                     # полный запас для следующей темы даже после этого вызова.

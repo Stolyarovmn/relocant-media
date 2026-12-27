@@ -395,7 +395,7 @@ def _live_fetcher(
 
 
 class _OwnerReviewAttempt:
-    """Учитываем только технические сбои первичной пары до содержательных правок."""
+    """Отличаем разрыв до первого решения от повтора после замечаний проверяющих."""
 
     def __init__(self, provider: StructuredAIProvider,
                  audit: Callable[[dict[str, Any]], None] | None) -> None:
@@ -406,16 +406,26 @@ class _OwnerReviewAttempt:
         self.interruption: GeminiWorkerError | None = None
         self.format_stage: str | None = None
         self.server_delay = False
+        self.early_repair = False
+        self.initial_round = 0
 
     def record(self, entry: dict[str, Any]) -> None:
         self.format_stage = None
-        if entry.get("repair_attempt") == 0:
+        if (not self.stages and entry.get("repair_attempt") == 0
+                and entry.get("role") in ("date_guard", "language_guard")):
+            self.early_repair = True
+        if entry.get("repair_attempt") == self.initial_round:
             if (entry.get("role") == "facts_format_retry"
                     and self.stages == ["independent_facts"]):
                 self.format_stage = "independent_facts"
             elif (entry.get("role") == "utility_format_retry" and self.facts_approved
                   and self.stages == ["independent_facts", "independent_utility"]):
                 self.format_stage = "independent_utility"
+            elif (entry.get("role") == "facts_answer_retry"
+                  and self.stages == ["independent_facts"]):
+                # Повтор сверки покрытия запрошен до окончательного вердикта
+                # по фактам. Отрицательное решение по пользе сюда не попадает.
+                self.stages.pop()
         if self.format_stage:
             # Повтор заменяет ответ без вердикта только при распознавании этапа.
             # Оба вызова остаются в бюджете и журнале, одобрение фактов сохраняется.
@@ -429,12 +439,18 @@ class _OwnerReviewAttempt:
             self.audit(entry)
 
     def generate_json(self, *, task: str, **kwargs: Any) -> str:
+        if (self.early_repair and self.stages == ["repair_draft"]
+                and task == "independent_facts"):
+            self.initial_round = 1
+            self.stages.clear()
         self.stages.append(task)
         try:
             return self.provider.generate_json(task=task, **kwargs)
         except GeminiWorkerError as error:
             self.server_delay = error.phase == "http_error_5xx" and error.server_delay is True
-            if (self.stages == ["independent_facts"] or self.facts_approved
+            if (self.stages == ["independent_facts"]
+                    or self.early_repair and self.stages == ["repair_draft"]
+                    or self.facts_approved
                     and self.stages == ["independent_facts", "independent_utility"]):
                 self.interruption = error
             raise
@@ -583,12 +599,13 @@ def _public_reserve_draft(
                    and data.get("fallback_attempts") == 0)
         if (after_attempts not in (1, 2) or data.get("owner_prepare_attempts") != after_attempts
                 or not (fallback or primary)
-                or (after_attempts == 2
-                    and data.get("owner_prepare_interrupted") != "http_error_5xx")):
+                or (after_attempts == 2 and data.get("owner_prepare_interrupted")
+                    not in ("http_error_5xx", None))):
             return False
     elif not fallback or any(k in data for k in (
         "owner_prepare_attempts", "owner_prepare_after",
         "owner_gemini_until", "owner_quota_version", "owner_first_5xx_version",
+        "owner_first_quota_version",
     )):
         return False
     run, post, item, source = _candidate_rows(session, raw_id)
@@ -613,11 +630,11 @@ def _public_reserve_draft(
 
 def _remember_owner_pause(
     session: Session, raw_id: int, claimed_at: datetime, failed_at: datetime,
-    error: GeminiWorkerError, version: str, *, delayed: bool,
+    error: GeminiWorkerError, version: str, *, delayed: bool, short_quota: bool,
 ) -> None:
     seconds = safe_quota(error.quota).get("retry_seconds", 0)
     quota = error.phase == "http_error_429" and seconds > _OWNER_PREPARE_DELAY.total_seconds()
-    if not (quota or delayed) or failed_at < claimed_at:
+    if not (quota or delayed or short_quota) or failed_at < claimed_at:
         return
     record = _read_record(session, raw_id)
     after = (failed_at if delayed else claimed_at) + _OWNER_PREPARE_DELAY
@@ -626,8 +643,14 @@ def _remember_owner_pause(
         return
     data = record.details
     attempts = data.get("owner_prepare_attempts")
-    if (type(attempts) is not int or attempts not in (1, 2)
-            or attempts == 2 and (not delayed or data.get("owner_first_5xx_version") != version)):
+    if type(attempts) is not int or attempts not in (1, 2):
+        return
+    if attempts == 2 and not (
+        delayed and data.get("owner_prepare_interrupted") == "http_error_5xx"
+        and data.get("owner_first_5xx_version") == version
+        or quota and "owner_prepare_interrupted" not in data
+        and version in (data.get("owner_first_quota_version"), data.get("owner_first_5xx_version"))
+    ):
         return
     try:
         if not _public_reserve_draft(session, raw_id, failed_at, after_attempts=attempts):
@@ -641,6 +664,11 @@ def _remember_owner_pause(
         # После одного 5xx Gemini повторяет сам, как прежде.
         record.details = {**data, "owner_first_5xx_version": version}
         return
+    if attempts == 1:
+        data = {**data, "owner_first_quota_version": version}
+        if short_quota:
+            record.details = data
+            return
     until = after if delayed else failed_at + timedelta(seconds=seconds)
     record.details = {**data, "owner_quota_version": version,
                       "owner_gemini_until": until.isoformat()}
@@ -766,7 +794,8 @@ def prepare_owner_decision_holds(
                     if (not quota_reserve and version and interruption
                             and (interruption.phase == "http_error_429" or delayed)):
                         _remember_owner_pause(session, raw_item_id, claimed_at, failed_at,
-                                              interruption, version, delayed=delayed)
+                                              interruption, version, delayed=delayed,
+                                              short_quota=phase == "http_error_429")
             if audit is not None:
                 detail = _block_detail(error, phase)
                 audit(

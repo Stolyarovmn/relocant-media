@@ -61,10 +61,12 @@ def review_with_repairs(
         claim.claim_id for claim in package.outcome.verification.claims if claim.supported
     } & {claim.claim_id for claim in package.outcome.claims.claims}
     focus_ids = set[str]()
+    public_owner_draft = False
     if (package.city == "belgrade" and package.event and not package.linked_update
             and all(doc.ownership == "media" for doc in package.event.documents)
             and (article := public_article(package.event.documents))
             and not sensitive_topic_reason([article.title, article.body])):
+        public_owner_draft = package.outcome.reason == "owner_review_candidate"
         focus_ids = central_claims(
             package.outcome.ranking, package.outcome.claims, supported, article.body,
         )
@@ -83,13 +85,19 @@ def review_with_repairs(
                 audit({**entry, "repair_attempt": repair_attempt})
 
         date_reason = draft_date_reason(current.outcome.draft.title, current.outcome.draft.body)
-        early_date_repair = (
-            date_reason is not None and attempt < max_repairs
+        language_reason = draft_language_reason(current.outcome.draft.title,
+                                               current.outcome.draft.body)
+        # Две независимые проверки нужны уже исправленному тексту. Для одной
+        # открытой статьи до них можно устранить обе машинные причины за раз.
+        early_repair = (
+            (date_reason is not None
+             or public_owner_draft and attempt == 0 and language_reason is not None)
+            and attempt < max_repairs
             and current.outcome.ranking.category in AUTO_PUBLISH_CATEGORIES | {"utilities"}
             and package_facts_scope(current) not in {"sensitive_substance", "uncertain"}
             and sensitive_topic_reason(_package_texts(current)) is None
         )
-        if early_date_repair:
+        if early_repair:
             profile = review_context_profile(current)
             assert current.event is not None
             require_unchanged_review_sources(current.event.documents, live_documents())
@@ -107,15 +115,15 @@ def review_with_repairs(
                 return current
             profile = load_city_profile(current.city) if current.outcome.ranking.selection else None
             review_time = current.reviews[0].reviewed_at
-        language_reason = draft_language_reason(current.outcome.draft.title,
-                                               current.outcome.draft.body)
         tanker_reason = draft_water_tanker_reason(
             current.evidence.url, current.evidence.title,
             current.outcome.draft.title, current.outcome.draft.body,
         )
         if language_reason:
             record({"role": "language_guard", "reason": language_reason,
-                    "instruction": "Перевести весь основной текст на русский, сохранив имена."})
+                    "instruction": "Переведи заголовок и основной текст на русский. "
+                    "Имена передай по-русски, исходное написание можно сохранить "
+                    "латиницей в скобках. Не оставляй сербскую кириллицу."})
         if date_reason:
             record({"role": "date_guard", "reason": date_reason,
                     "instruction": "Замени «сегодня», «завтра» и «послезавтра» в заголовке "
@@ -193,7 +201,7 @@ def review_with_repairs(
             record({"role": "repair_guard", "reason": "central_claim_missing",
                     "instruction": "Верни основную новость из central_claim_ids."})
             if attempt == max_repairs:
-                if early_date_repair:
+                if early_repair:
                     return reviewed_package(current, provider, live_documents, audit=record)
                 return current
         draft = draft.model_copy(update={"title": presentation_title(draft.title.strip())})
@@ -213,7 +221,7 @@ def review_with_repairs(
             if audit is not None:
                 audit({"role":"repair_guard","reason":"unchanged_draft",
                        "repair_attempt":attempt - 1})
-            if early_date_repair:
+            if early_repair:
                 return reviewed_package(current, provider, live_documents, audit=record)
             return current
         outcome = current.outcome.model_copy(update={
