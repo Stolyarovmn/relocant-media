@@ -1,8 +1,9 @@
 """Guarded reassessment of unresolved editorial decisions without a draft."""
 import hashlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.citation_guidance import public_article
@@ -22,9 +23,59 @@ from relocant_media.domain.audience import (
 from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.dedup import event_key
 from relocant_media.domain.freshness import evidence_freshness
+from relocant_media.scheduler.models import SchedulerRun
 from relocant_media.services.editorial import _candidate, _document, _event_items, _snapshot_member
 from relocant_media.storage.locks import lock_editorial_city
-from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
+from relocant_media.storage.models import (
+    EditorialRun,
+    Post,
+    RawItem,
+    Source,
+    Submission,
+)
+
+
+def due_media_draft(session: Session, *, now: datetime) -> int | None:
+    """Один наступивший повтор между сборами. Саму попытку открывает обычный обработчик."""
+    from relocant_media.services.material_lifecycle import PRIMARY_ATTEMPTS, _read_record, _stamp
+
+    details = SchedulerRun.details
+    rows = session.scalars(select(SchedulerRun).where(
+        SchedulerRun.city == "belgrade", SchedulerRun.task_type == "material_lifecycle",
+        details["state"].as_string() == "waiting",
+        details["next_action"].as_string() == "repair",
+        details["reason"].as_string() == "package_requires_review",
+    ).order_by(details["deadline_at"].as_string(), SchedulerRun.id))
+    for row in rows:
+        data = row.details
+        key = data.get("raw_item_id")
+        if (type(key) is not int or key <= 0 or _read_record(session, key) is not row
+                or data.get("delivery_attempts") != 0 or data.get("owner_prepare_attempts", 0)
+                or type(data.get("attempts")) is not int
+                or not 0 <= data["attempts"] < PRIMARY_ATTEMPTS
+                or "lifecycle_root_raw_id" in data or "replacement_raw_item_id" in data):
+            continue
+        try:
+            if (_stamp(data["next_attempt_at"]) > now
+                    or _stamp(data["deadline_at"]) < now + timedelta(minutes=5)):
+                continue
+        except (KeyError, ValueError, TypeError):
+            continue
+        item = session.get(RawItem, key)
+        source = session.get(Source, item.source_id) if item else None
+        run = session.get(EditorialRun, key)
+        if (not source or source.city != "belgrade" or source.ownership != "media"
+                or not source.auto_publish or source.high_risk
+                or source.source_type != "news_media" or not run
+                or "_reader_submission_id" in run.outcome
+                or len(run.evidence.get("documents") or []) != 1
+                or session.scalar(select(Submission.id).where(
+                    Submission.kind == "owner_editorial_review",
+                    Submission.payload["raw_item_id"].as_integer() == key).limit(1)) is not None):
+            continue
+        if eligible_reader_category_hold(session, key, now=now):
+            return key
+    return None
 
 
 def reassessment_route(run: EditorialRun) -> Literal["empty", "map", "reader"] | None:

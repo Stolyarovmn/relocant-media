@@ -198,6 +198,51 @@ def test_auto_mode_runs_editorial_when_due_then_intake_until_the_next_hour(
     assert context[0].state['last_editorial_at'] == recorded
 
 
+def test_auto_draft_recheck_does_not_move_full_collection_or_start_reserve(
+        context, tmp_path, monkeypatch):
+    store, memory = context
+
+    class PrivateSSH(runtime.SSHStateClient):
+        def __init__(self):
+            pass
+
+        def download(self, file_id):
+            return memory.download(file_id)
+
+        def upload(self, path, folder):
+            return memory.upload(path, folder)
+
+        def checkpoint(self, state, expected_sha, path):
+            return 'c' * 64
+
+    now = datetime.now(UTC)
+    full = (now - timedelta(minutes=10)).isoformat()
+    store.state.update(last_editorial_at=full, queue_pass_pending=False, last_exit_code=0,
+                       last_intake_ok_at=(now - timedelta(minutes=4)).isoformat(),
+                       last_cycle={"ai_calls": []})
+
+    def target(database, state, at):
+        assert store.state["status"] == "busy"
+        assert runtime._draft_window(state, at)
+        return 23
+
+    def run(command, env):
+        assert command[-3:] == ["--queue-only", "--queue-draft", "23"]
+        assert not any(k in env for k in ["OPENAI_API_KEY", "TYPESAFE_API_KEY"])
+        assert env["EDITORIAL_GPT_FALLBACK_ENABLED"] == "false"
+        return 0
+
+    monkeypatch.setattr(runtime, "_draft_target", target)
+    monkeypatch.setattr(runtime, "run_child", run)
+    env = dict(ACTIONS_CUTOVER_CONFIRMED="true", GITHUB_REPOSITORY=runtime.REPO,
+               GITHUB_REF="refs/heads/main", GITHUB_ACTIONS="true", GITHUB_RUN_ID="123",
+               GITHUB_RUN_ATTEMPT="2", OPENAI_API_KEY="fake", TYPESAFE_API_KEY="fake")
+    assert execute((store, PrivateSSH()), tmp_path, monkeypatch, mode="auto", environment=env) == 0
+    assert store.state["draft_recheck_for"] == store.state["last_editorial_at"] == full
+    assert not store.state["queue_pass_pending"]
+    assert not runtime._draft_window(store.state, datetime.now(UTC))
+
+
 def test_morning_reason_is_saved_with_the_normal_cycle(context, tmp_path, monkeypatch, capsys):
     store, memory = context
     drive = Mock(spec=runtime.SSHStateClient)

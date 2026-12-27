@@ -118,7 +118,7 @@ def review_with_repairs(
         # открытой статьи до них можно устранить обе машинные причины за раз.
         early_repair = (
             (date_reason is not None
-             or (public_owner_draft or bool(focus_ids))
+             or (public_owner_draft or bool(focus_ids) or route_source is not None)
              and attempt == 0 and language_reason is not None)
             and attempt < max_repairs
             and current.outcome.ranking.category in AUTO_PUBLISH_CATEGORIES | {"utilities"}
@@ -152,7 +152,9 @@ def review_with_repairs(
                     "instruction": "Переведи заголовок и основной текст на русский. "
                     "Имена передай по-русски, исходное написание можно сохранить "
                     "латиницей в скобках. Не оставляй сербскую кириллицу. "
-                    "Для беговых соревнований trka означает забег."})
+                    "Для беговых соревнований trka означает забег. В сообщении о дорогах "
+                    "magla означает туман, pojačan saobraćaj — плотное движение. "
+                    "Согласуй падежи и сохрани оговорки о вероятности."})
         if date_reason:
             record({"role": "date_guard", "reason": date_reason,
                     "instruction": "Замени «сегодня», «завтра» и «послезавтра» в заголовке "

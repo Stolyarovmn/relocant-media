@@ -1104,6 +1104,47 @@ def editorial_due(state: dict[str, Any], now: datetime) -> bool:
     return last is None or now - last >= EDITORIAL_INTERVAL
 
 
+def _draft_window(state: dict[str, Any], now: datetime) -> bool:
+    """Одно свободное окно после успешного приёма, без вытеснения очереди и сбора."""
+    full = parse_state_timestamp(state.get("last_editorial_at"), now)
+    intake = parse_state_timestamp(state.get("last_intake_ok_at"), now)
+    if (full is None or intake is None or not full < intake <= now
+            or now - intake > timedelta(minutes=8)
+            or not timedelta(minutes=5) <= now - full < timedelta(minutes=20)
+            or state.get("last_exit_code") != 0 or state.get("queue_pass_pending") is not False
+            or "queue_series" in state
+            or state.get("draft_recheck_for") == state["last_editorial_at"]):
+        return False
+    quota = state.get("last_quota_observation")
+    cycle = state.get("last_cycle")
+    calls = cycle.get("ai_calls") if isinstance(cycle, dict) else None
+    if not isinstance(calls, list):
+        return False
+    limited = any(isinstance(c, dict) and c.get("error_phase") == "http_error_429" for c in calls)
+    if quota is None:
+        return not limited
+    seen = parse_state_timestamp(quota.get("verified_at"), now) if isinstance(quota, dict) else None
+    if seen is None:
+        return False
+    if seen < full:
+        return not limited
+    return bool(queue_cadence._short_quota(quota)
+                and now >= seen + timedelta(seconds=quota["reports"][0]["retry_seconds"]))
+
+
+def _draft_target(database: Path, state: dict[str, Any], now: datetime) -> int | None:
+    if not _draft_window(state, now):
+        return None
+    from relocant_media.services.policy_reassessment import due_media_draft
+
+    engine = create_engine(f"sqlite:///{database.resolve().as_posix()}")
+    try:
+        with Session(engine) as session:
+            return due_media_draft(session, now=now)
+    finally:
+        engine.dispose()
+
+
 def queue_pass_due(state: dict[str, Any], now: datetime) -> bool:
     """Между любыми двумя разборами обязателен успешный приём заявок."""
     full = parse_state_timestamp(state.get("last_editorial_at"), now)
@@ -1621,6 +1662,8 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     queue_first = queue_check = False
     primary_probe = False
     reserve_target: list[int] = []
+    automatic = mode == "auto"
+    draft_target = None
     if mode == "auto":
         now = datetime.now(UTC)
         queue_only = queue_pass_due(state, now)
@@ -1766,14 +1809,26 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
         _runtime_phase("lifecycle_before_started")
         changed = _sweep_material_lifecycle(database)
         _runtime_phase("lifecycle_before_changed" if changed else "lifecycle_before_unchanged")
+    if (automatic and mode == "intake" and slot is None and isinstance(drive, SSHStateClient)
+            and environment.get("GITHUB_ACTIONS") == "true"):
+        try:
+            draft_target = _draft_target(database, state, datetime.now(UTC))
+        except Exception as error:
+            print(json.dumps({"draft_recheck_error": type(error).__name__}), flush=True)
+        if draft_target is not None:
+            mode, queue_only = "editorial", True
+            _runtime_phase("draft_recheck_selected")
     directory = database.parent
     intake_state = directory / "intake-batch-state.json"
     intake_state.write_text(json.dumps(state.get("intake_state", {})), encoding="utf-8")
     env = {**environment, "DATABASE_URL": f"sqlite:///{database.resolve().as_posix()}",
            "RELOCANT_RUNTIME_PLATFORM": "github-actions", "TELEGRAM_MTPROTO_ENABLED": "false",
            "EDITORIAL_ACTIONS_CHECKPOINT": "true"}
-    if mode != "editorial" or primary_probe:
+    if mode != "editorial" or primary_probe or draft_target:
         env.pop("OPENAI_API_KEY", None)
+    if draft_target:
+        env.pop("TYPESAFE_API_KEY", None)
+        env["EDITORIAL_GPT_FALLBACK_ENABLED"] = "false"
     for name in list(env):
         if name.startswith("EDITORIAL_SSH_") or name in {
             "EDITORIAL_STORAGE_BACKEND", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
@@ -1835,12 +1890,14 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     else:
         # The five-minute batch is the only update consumer; no second getUpdates poller.
         env["EDITORIAL_INTAKE_MODE"] = "batch"
-        if isinstance(drive, SSHStateClient) and mode == "editorial":
+        if isinstance(drive, SSHStateClient) and mode == "editorial" and not draft_target:
             env["EDITORIAL_GPT_FALLBACK_ENABLED"] = "true"
         command = [sys.executable, "-m", "relocant_media.ops.server_runtime",
                    "--output", str(run_dir)]
         if queue_only:
             command.append("--queue-only")
+            if draft_target:
+                command.extend(["--queue-draft", str(draft_target)])
             if queue_first:
                 command.append("--queue-first")
             if queue_check:
@@ -1965,7 +2022,10 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
     model_failure = observation_failed or _failed_calls(calls)
     if mode == "editorial":
         ready["queue_pass_pending"] = False
-        if observation_failed or observed_run is None or not isinstance(calls, list):
+        if draft_target:
+            ready["draft_recheck_for"] = state["last_editorial_at"]
+            queue_reason = "draft_recheck"
+        elif observation_failed or observed_run is None or not isinstance(calls, list):
             queue_reason = "model_or_observation_failure"
         elif code == 0:
             ready["queue_pass_pending"], queue_reason = _schedule_queue(
@@ -2005,7 +2065,7 @@ def execute(store: CanonicalStore, drive: SnapshotStore, *, work: Path, output: 
             "number": state.get("queue_series", {}).get("done", 0) + 1 if queue_only else 0}}),
             flush=True)
         _report_hosted_gpt(run_dir)
-    if (mode in {"editorial", "drain"} and code == 0 and not reserve_target
+    if (mode in {"editorial", "drain"} and code == 0 and not reserve_target and not draft_target
             and not queue_diagnostics.get("comparison_reserve_offered")
             and environment.get("GITHUB_ACTIONS") == "true"
             and environment.get("EDITORIAL_STORAGE_BACKEND") == "ssh"

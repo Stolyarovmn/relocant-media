@@ -2576,8 +2576,17 @@ def main() -> None:
     parser.add_argument("--queue-check", action="store_true")
     parser.add_argument("--queue-prior-calls", type=int, default=0)
     parser.add_argument("--queue-reserve", type=int, nargs="+")
+    parser.add_argument("--queue-draft", type=int)
     args = parser.parse_args()
     resume = args.queue_reserve
+    draft_id = args.queue_draft
+    if draft_id is not None and (
+            not args.queue_only or not 0 < draft_id < 2**63 or args.queue_first or resume
+            or args.queue_prior_calls or os.environ.get("EDITORIAL_INTAKE_MODE") != "batch"
+            or os.environ.get("EDITORIAL_ACTIONS_CHECKPOINT") != "true"
+            or os.environ.get("EDITORIAL_GPT_FALLBACK_ENABLED") == "true"
+            or os.environ.get("OPENAI_API_KEY")):
+        parser.error("Для проверки черновика нужен отдельный проход без резерва")
     if resume and (not args.queue_only or args.queue_first or not valid_reserve_target(resume)
                    or os.environ.get("EDITORIAL_ACTIONS_CHECKPOINT") != "true"
                    or not os.environ.get("OPENAI_API_KEY", "").strip()):
@@ -2658,6 +2667,8 @@ def main() -> None:
                 send_feedback()
             return stats
         def allowed_items() -> set[int]:
+            if draft_id:
+                return {draft_id} if scope.get("draft_allowed") else set()
             return set(scope.get("submission_raw_ids", []))
         def deferred_items(session: Session) -> set[int]:
             return pending_gpt_ids(session, now=datetime.now(UTC),
@@ -2695,6 +2706,13 @@ def main() -> None:
         def lifecycle_due() -> tuple[list[int], set[int]]:
             # Резерв открывает цикл, который формирует запрос после сохранения состояния.
             sweep = lifecycle.reconcile(reissue_event_fallback=gpt_fallback_enabled)
+            if draft_id and "draft_allowed" not in scope:
+                from relocant_media.services.policy_reassessment import due_media_draft
+
+                with Session(engine) as session:
+                    scope["draft_allowed"] = (draft_id in sweep.due_ids
+                                              and due_media_draft(session, now=datetime.now(UTC))
+                                              == draft_id)
             scope["lifecycle_fallback_ids"] = set(sweep.fallback_ids)
             scope["resumed_media_ids"] = sweep.resumed_media_ids
             first_deadlines.clear()
@@ -2716,7 +2734,8 @@ def main() -> None:
                     lifecycle.provider_for(selected_id), args.output)),
             lifecycle_due=lifecycle_due,
             rejection_audits=lambda: due_audits,
-            lifecycle_fallback_items=lambda: set(scope.get("lifecycle_fallback_ids", set())),
+            lifecycle_fallback_items=(None if draft_id else
+                                      lambda: set(scope.get("lifecycle_fallback_ids", set()))),
             renew_unstarted=bool(gpt_fallback_enabled and hosted_key),
             first_attempt_deadlines=lambda: first_deadlines,
             offer_waiting_media=lifecycle.offer_waiting_media if hosted_key else None,
@@ -2727,11 +2746,12 @@ def main() -> None:
                 (lambda key: lifecycle.offer_waiting_media(key, comparison_failed=True))
                 if args.queue_check and hosted_key else None),
             outside_headline_phrases=locality_hints.outside_headline_phrases,
-            limit=primary_limit(submissions=args.submissions_only, first_only=args.queue_first,
-                                probe=args.queue_check),
+            limit=1 if draft_id else primary_limit(
+                submissions=args.submissions_only, first_only=args.queue_first,
+                probe=args.queue_check),
             extend_media=not args.submissions_only and (not args.queue_first or args.queue_check),
             close_window=not args.queue_only,
-            preselect=None if args.submissions_only else preselect,
+            preselect=None if args.submissions_only or draft_id else preselect,
             locality_aliases=profile.geography.city_aliases,
             local_place_aliases=local_places,
             local_sports_club_aliases=profile.geography.local_sports_club_aliases,
@@ -2739,10 +2759,10 @@ def main() -> None:
             refresh_until=True, newest_first=True, allow_partial_ingest=True,
             priority_items=private_priorities,
             recent_source_counts=source_load,
-            reassessment_ids=(None if args.submissions_only
+            reassessment_ids=(None if args.submissions_only or draft_id
                               else lambda: policy_reassessment_ids(engine)),
             continue_on_error=True, submissions_only=args.submissions_only,
-            allowed_items=allowed_items if args.submissions_only else None,
+            allowed_items=allowed_items if args.submissions_only or draft_id else None,
             deferred_items=deferred_items if gpt_fallback_enabled else None,
             # Порядок советующий: ошибка сравнения не отменяет полный разбор выбранных тем.
             defer_failed_batch=False,
@@ -2758,7 +2778,7 @@ def main() -> None:
         if primary_ai.rank_recovery is not None and primary_ai.rank_recovery.validated:
             result["recovered_rank_at"] = primary_ai.rank_recovery.failed_at
         result["submissions_only"] = args.submissions_only
-        if not feedback_status and not resume:
+        if not feedback_status and not resume and not draft_id:
             send_feedback()
         result["private_feedback"] = feedback_status
         paused = result.get("queue_recovery_paused") is True
@@ -2826,7 +2846,7 @@ def main() -> None:
             blocked: list[dict[str, Any]] = []
             result["sent_message_ids"] = asyncio.run(
                 publish_pending(engine, enabled=enabled, blocked=blocked,
-                    only_raw_ids=allowed_items() if args.submissions_only else None,
+                    only_raw_ids=allowed_items() if args.submissions_only or draft_id else None,
                     scheduler_run_id=None if args.submissions_only else result["run_id"]))
             result["channel_blocked"] = blocked
             if any(item["reason"] == FLIGHT_REVIEW_REASON for item in blocked):
