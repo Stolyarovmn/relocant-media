@@ -9,6 +9,30 @@ from relocant_media.domain.draft_language import draft_language_reason, normaliz
 from relocant_media.ops import actions_runtime as runtime
 
 
+@pytest.mark.parametrize("case", [
+    "verified", "unsupported", "unrelated", "unused", "category", "quotation", "link",
+])
+def test_club_spelling_before_review_preserves_original_claim(case):
+    quote = "Olimpijakos vodi na tabeli." if case != "unrelated" else "Olimpijakosa nema."
+    claims = _claims(quote)
+    original = "В Евролиге «Олимпијакос» идёт первым."
+    if case == "quotation":
+        original = "Он сказал «Олимпијакос идёт первым»."
+    elif case == "link":
+        original = "Сайт https://example.rs/«Олимпијакос»"
+    draft = RussianDraft(title="Итоги тура", body=original,
+                         claim_ids=("c9" if case == "unused" else "c1",))
+    fixed = route_draft(draft, claims, set() if case == "unsupported" else {"c1"},
+                        "city" if case == "category" else "sport")
+    assert claims.claims[0].citations[0].quote == quote
+    if case == "verified":
+        assert fixed.body == "В Евролиге «Олимпиакос» идёт первым."
+        assert fixed.claim_ids == draft.claim_ids and draft.body == original
+        assert not draft_language_reason(fixed.title, fixed.body)
+    else:
+        assert fixed == draft
+
+
 @pytest.mark.parametrize("case", ["valid", "category", "unused", "unverified", "quoted",
                                   "unrelated", "link", "unknown"])
 def test_verified_road_terms(case):

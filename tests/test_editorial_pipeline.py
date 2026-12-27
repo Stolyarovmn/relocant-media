@@ -318,6 +318,7 @@ def test_draft_gets_overnight_schedule_without_changing_verified_claims() -> Non
 @pytest.mark.parametrize("body", [
     "Градоначелник је изјавио да ће радови крену током године.",
     "Кошаркаши Партизана победили су екипу Меге резултатом 94:79. Матч прошёл в Белграде.",
+    "«Олимпијакос» встретится с «Партизаном». «Олимпијакос» лидирует в таблице.",
 ])
 def test_serbian_draft_is_regenerated_once_in_russian(body: str) -> None:
     serbian = RussianDraft(
@@ -332,6 +333,13 @@ def test_serbian_draft_is_regenerated_once_in_russian(body: str) -> None:
         def generate_json(self, **kwargs: Any) -> str:
             if kwargs["task"] == "draft":
                 self.drafts += 1
+                payload = json.loads(kwargs["prompt"])
+                if self.drafts == 1 or "победили су" in body:
+                    assert "untranslated_words" not in payload
+                elif "Олимпијакос" in body:
+                    assert payload["untranslated_words"] == ["Олимпијакос"]
+                else:
+                    assert "је" in payload["untranslated_words"]
                 self._responses["draft"] = serbian if self.drafts == 1 else _draft()
             return super().generate_json(**kwargs)
 

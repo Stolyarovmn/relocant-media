@@ -32,10 +32,22 @@ def route_draft[Draft: RussianDraft](
     draft: Draft, claims: ClaimSet, supported: set[str], category: str,
 ) -> Draft:
     """Не трогаем утверждения и цитаты, исправляем только новый текст до ревью."""
-    if category != "transport" or not re.search("[ђћљ]|магл|magl", draft.title + draft.body):
+    if category not in {"sport", "transport"} or not re.search(
+        "[ђћљј]|магл|magl", draft.title + draft.body,
+    ):
         return draft
     ids = set(draft.claim_ids) & supported
     quotes = [ref.quote for c in claims.claims if c.claim_id in ids for ref in c.citations]
+    if category == "sport":
+        # Используем лишь известную пару названий при прямом подтверждении
+        # написания клуба в источнике. Имена игроков и дословная речь сохраняются.
+        if not any(re.search(r"\b(?:Olimpijakos|Олимпијакос)\b", q) for q in quotes):
+            return draft
+
+        def club(text: str) -> str:
+            return re.sub(r"(?<!\S)«Олимпијакос»(?=[.,!?:…]?(?:\s|$))", "«Олимпиакос»", text)
+
+        return draft.model_copy(update={"title": club(draft.title), "body": club(draft.body)})
     names = {name for quote in quotes for name in re.findall(
         r"\b(?:[A-ZČĆŽŠĐ][a-zčćžšđ]{3,45}|[А-ЯЉЊЂЋЈЏ][а-яљњђћјџ]{3,45})\b", quote)}
     fog = any(re.search(r"\b(?:magl[aeiu]|магл[аеиу])\b", quote)
