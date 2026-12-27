@@ -16,7 +16,7 @@ from relocant_media.ai.channel_style import (
     writing_instruction,
 )
 from relocant_media.ai.citation_guidance import public_article
-from relocant_media.ai.claim_scope import central_claims, keep_topic
+from relocant_media.ai.claim_scope import central_claims, keep_topic, route_draft
 from relocant_media.ai.independent_reviews import (
     require_unchanged_review_sources,
     review_context_profile,
@@ -224,6 +224,8 @@ def review_with_repairs(
                 raise StructuredOutputError(
                     "repaired draft violates editorial constraints", stage="repair_draft",
                 )
+            draft = route_draft(draft, current.outcome.claims, supported,
+                                current.outcome.ranking.category)
             if disputed:
                 same = any(
                     " ".join(part["text"].split()) in " ".join(

@@ -3,6 +3,37 @@ import pytest
 from relocant_media.domain.draft_language import draft_language_reason, normalize_draft_letters
 
 
+@pytest.mark.parametrize("case", ["exact", "other", "link", "no_proof", "unverified",
+                                  "unused", "spelling", "code"])
+def test_dual_script_route_only_uses_quoted_name_in_verified_draft(case):
+    from test_editorial_pipeline import _claims
+
+    from relocant_media.ai.claim_scope import route_draft
+    from relocant_media.ai.models import RussianDraft
+
+    text = "Автобусы идут через Карађорђево (Karađorđevo)."
+    if case == "spelling":
+        text = text.replace("Карађорђево", "Карођорђево")
+    if case in {"link", "code"}:
+        prefix = "https://example.rs/" if case == "link" else "@"
+        text = text.replace("Кара", prefix + "Кара")
+    claims = _claims()
+    claim = claims.claims[0]
+    quote = "Kroz Karađorđevo." if case != "no_proof" else "Kroz Karađorđevo2."
+    ref = claim.citations[0].model_copy(update={"quote": quote})
+    claims = claims.model_copy(update={"claims": (claim.model_copy(update={"citations": (ref,)}),)})
+    draft = RussianDraft(title="Изменение маршрута", body=text,
+                        claim_ids=("other" if case == "unused" else claim.claim_id,))
+    fixed = route_draft(draft, claims, set() if case == "unverified" else {claim.claim_id},
+                        "sport" if case == "other" else "transport")
+    if case != "exact":
+        assert fixed == draft
+        return
+    assert fixed.body == "Автобусы идут через Караджорджево (Karađorđevo)."
+    assert fixed.claim_ids == draft.claim_ids
+    assert not draft_language_reason(fixed.title, fixed.body)
+
+
 def test_letter_cleanup_keeps_links_codes_names_and_ambiguous_spellings():
     keep = ("На Bulevar kralja Aleksandra, у Barič. СУ-27 мурaлы-2 мурaлы.rs "
             "https://primer.rs/мурaлы @мурaлы #мурaлы дoм Мурaлы мурaлx мурaлoм.")

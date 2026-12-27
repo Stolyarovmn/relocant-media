@@ -28,6 +28,7 @@ from relocant_media.ai.claim_scope import (
     ScopedVerification,
     central_claims,
     keep_topic,
+    route_draft,
     separate_topic,
 )
 from relocant_media.ai.gemini_process import GeminiWorkerError
@@ -736,11 +737,13 @@ class EditorialPipeline:
                 "границы. Форму «было → стало» используй только для фактов, подтверждённых "
                 "текстом текущего источника. Не додумывай прежние условия."
             )
-        draft = self._ask_draft(draft_payload, style)
+        draft = route_draft(self._ask_draft(draft_payload, style), claims,
+                            supported_claim_ids, ranking.category)
         if draft_language_reason(draft.title, draft.body) is not None:
             draft = self._ask_draft(
                 {**draft_payload, "correction": DRAFT_LANGUAGE_RETRY_NOTE}, style,
             )
+            draft = route_draft(draft, claims, supported_claim_ids, ranking.category)
         if (not set(draft.claim_ids).issubset(supported_claim_ids)
                 or (anchors and anchors.isdisjoint(draft.claim_ids))):
             return EditorialOutcome(

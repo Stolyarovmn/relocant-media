@@ -30,6 +30,21 @@ _SERBIAN_PERFECT = re.compile(
 )
 _LOOKALIKES = str.maketrans("aceopxy", "асеорху")
 _MIXED_WORD = re.compile(r"(?<!\S)([а-яё]+)[aceopxy]([а-яё]+)(?=[,.!?…]?(?:\s|$))")
+_ROUTE_PAIR = re.compile(
+    r"(?<!\S)([А-ИК-Ш][а-ик-шђћ]{3,45}) \(([A-ZČĆŽŠĐ][a-zčćžšđ]{3,45})\)(?=[,.!?…]?(?:\s|$))"
+)
+_SERBIAN_LATIN = str.maketrans("абвгдђежзиклмнопрстћуфхцчш", "abvgdđežziklmnoprstćufhcčš")
+
+
+def normalize_route_names(text: str, quoted_names: set[str]) -> str:
+    """Только однозначные пары, где исходное написание уже стоит рядом."""
+    def replace(m: re.Match[str]) -> str:
+        name, latin = m.groups()
+        if latin not in quoted_names or name.lower().translate(_SERBIAN_LATIN) != latin.lower():
+            return m[0]
+        return name.replace("ђ", "дж").replace("ћ", "ч") + " (" + latin + ")"
+
+    return _ROUTE_PAIR.sub(replace, text)
 
 
 def normalize_draft_letters(text: str) -> str:
