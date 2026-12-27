@@ -84,7 +84,10 @@ def repair_club_quotes(
 ) -> RankingResult:
     """Вернуть дословную подстроку, когда клуб экранировал пунктуацию в разметке."""
     brief = ranking.selection
-    if (not ranking.should_process or not brief or ranking.category != "sport"
+    # На одном сайте так оформляют и интервью о бюджете, и анонсы матчей.
+    # Восстанавливаем только разметку. Категория и её правила согласования сохраняются.
+    if (not ranking.should_process or not brief
+            or ranking.category not in {"sport", "economy", "events"}
             or len(documents) != 1 or not _local_club(documents[0], profile)
             or selection_reason(ranking, profile, documents) != "selection_ungrounded_evidence"):
         return ranking
