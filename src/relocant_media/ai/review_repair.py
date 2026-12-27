@@ -31,7 +31,11 @@ from relocant_media.ai.package import (
     package_facts_scope,
 )
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
-from relocant_media.ai.road_work_context import ROAD_WORK_CONTEXT_INSTRUCTION, road_work_context
+from relocant_media.ai.road_work_context import (
+    ROAD_WORK_CONTEXT_INSTRUCTION,
+    restore_daily_start,
+    road_work_context,
+)
 from relocant_media.domain.city_profile import load_city_profile
 from relocant_media.domain.draft_language import draft_language_reason
 from relocant_media.domain.freshness import draft_date_reason, publication_date_context
@@ -81,12 +85,15 @@ def review_with_repairs(
         claim.claim_id for claim in package.outcome.verification.claims if claim.supported
     } & {claim.claim_id for claim in package.outcome.claims.claims}
     focus_ids = set[str]()
+    route_source = None
     public_owner_draft = False
     if (package.city == "belgrade" and package.event and not package.linked_update
             and all(doc.ownership == "media" for doc in package.event.documents)
             and (article := public_article(package.event.documents))
             and not sensitive_topic_reason([article.title, article.body])):
         public_owner_draft = package.outcome.reason == "owner_review_candidate"
+        if package.outcome.ranking.category == "transport":
+            route_source = article
         focus_ids = central_claims(
             package.outcome.ranking, package.outcome.claims, supported, article.body, repair=True,
         )
@@ -150,7 +157,9 @@ def review_with_repairs(
             record({"role": "date_guard", "reason": date_reason,
                     "instruction": "Замени «сегодня», «завтра» и «послезавтра» в заголовке "
                     "и тексте на подтверждённую календарную дату. Если дата уже стоит "
-                    "рядом, убери относительное слово. Сохрани подтверждённый график. "
+                    "рядом, убери относительное слово. В строке «Когда» с часами укажи "
+                    "подтверждённый календарный день. Для ежедневного графика сохрани дату "
+                    "начала из проверенного факта, одних часов недостаточно. "
                     "Используй часовой пояс города. Дата публикации — контекст для "
                     "относительных слов источника, она сама по себе не задаёт день работ."})
         if tanker_reason:
@@ -208,6 +217,16 @@ def review_with_repairs(
             **({"source_road_windows": source_road_windows} if source_road_windows else {}),
         }
         while True:
+            if (early_repair and date_reason and route_source and not language_reason
+                    and not tanker_reason and attempt == 0):
+                restored = restore_daily_start(
+                    current.outcome.draft, route_source, current.outcome.claims, supported,
+                )
+                if restored is not None:
+                    draft = restored
+                    attempt += 1
+                    record({"role": "date_guard", "reason": "verified_daily_start_restored"})
+                    break
             raw = provider.generate_json(
                 task="repair_draft", system_instruction=instruction,
                 prompt=canonical_json(payload), response_schema=repair_schema,
