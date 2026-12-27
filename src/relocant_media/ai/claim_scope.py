@@ -42,18 +42,24 @@ def keep_topic(category: str) -> str:
         instruction += (
             " Назови автора прогноза и отличай прогноз от результата. Не превращай обзор "
             "турнира в анонс следующей встречи. Названия клубов передавай по-русски как "
-            "имена собственные. Слово «дерби» среднего рода."
+            "имена собственные. Слово «дерби» среднего рода. Сербское trka передавай "
+            "по смыслу как забег или гонку, в том числе в названии."
         )
     return instruction
 
 
 def central_claims(
     ranking: RankingResult, claims: ClaimSet, supported: set[str], body: str,
+    *, repair: bool = False,
 ) -> set[str]:
     """Только существенные проверенные факты с общей дословной цитатой отбора."""
     selection = ranking.selection
-    if (not selection or selection.rubric_id != "city_life"
-            or ranking.category not in {"sport", "culture", "city"}):
+    if not selection:
+        return set()
+    allowed = {"city_life": {"sport", "culture", "city"}}
+    if repair:
+        allowed.update(city_changes={"city", "transport"}, weekend={"events"})
+    if ranking.category not in allowed.get(selection.rubric_id, set()):
         return set()
     body = " ".join(body.split())
     focus = [span for ref in selection.evidence_refs if (span := _spans(body, ref.quote))]

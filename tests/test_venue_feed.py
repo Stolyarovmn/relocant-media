@@ -20,6 +20,27 @@ from relocant_media.sources.registry import (
 )
 
 
+@pytest.mark.parametrize("name", ["media_nova", "media_danas"])
+def test_only_nova_discards_nested_news_cards(name):
+    from relocant_media.domain.sensitivity import sensitive_signals
+
+    src = load_source_file(Path(f"cities/belgrade/sources/{name}.yaml"))
+    html = """<article><div class="post-content content">
+    <h1>Običaji u Srbiji</h1>
+    <p>Priča o lokalnim običajima i porodičnim okupljanjima u Srbiji tokom praznika.</p>
+    <article class="related-news-block"><a href="/ime/"><h3 class="title">
+    Najlepša imena za dečake</h3></a></article>
+    <p>Porodice čuvaju uspomene na okupljanja pred novogodišnje praznike.</p>
+    <a href="/drugi/">Tekst priče</a>
+    </div></article>"""
+    url = str(src.url) + "vesti/test/"
+    item = _article(html, url, src, datetime.now(UTC))
+    assert "Tekst priče" in item.body and "Porodice" in item.body
+    assert ("minor" in sensitive_signals([item.body])) == (name != "media_nova")
+    real = _article(html.replace("Porodice", "Dečak i porodice"), url, src, datetime.now(UTC))
+    assert "minor" in sensitive_signals([real.body])
+
+
 @pytest.fixture
 def source() -> SourceConfig:
     original = load_source_registry(Path("cities/belgrade/sources"))[0]

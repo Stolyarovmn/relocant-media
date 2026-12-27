@@ -280,6 +280,72 @@ def _reserve_rejection(engine, *, change=None, after_error=False, grouped=False)
         return state
 
 
+@pytest.mark.parametrize("case", ["transient", "delayed", "quota", "changed", "deadline",
+                                  "prior_repair", "different_reason", "wrong_source",
+                                  "wrong_url", "already_exact", "missing_selection"])
+def test_one_technical_retry_for_exhausted_public_selection_only(engine, case):
+    from sqlalchemy.orm import object_session
+    from test_media_reader_value import PROFILE
+    from test_selection_quality import brief
+
+    from relocant_media.domain.dedup import event_key
+    from relocant_media.services.editorial import _candidate, _document
+
+    def empty(run, row):
+        item = object_session(row).get(RawItem, 1)
+        run.evidence = {**run.evidence, **_document(item).model_dump(mode="json"),
+                        "city": "belgrade", "event_key": event_key(_candidate(item))}
+        selection = brief(PROFILE, _document(item)).model_dump(mode="json")
+        ref = selection["evidence_refs"][0]
+        if case != "already_exact":
+            ref["quote"] = "Rečenica koja nije doslovno prepisana."
+        if case == "wrong_url":
+            ref["url"] += "wrong/"
+        run.outcome = dict(
+            status="human_review", reason="selection_ungrounded_evidence",
+            ranking={**rank(), "should_process": True,
+                     "selection": None if case == "missing_selection" else selection},
+        )
+
+    state = _reserve_rejection(engine, after_error=True, change=empty)
+    assert state["next_action"] == "repair"
+    when = NOW + core.RETRY_DELAY
+    with Session(engine) as session, session.begin():
+        assert core.before_attempt(session, 1, now=when)
+        run = session.get(EditorialRun, 1)
+        row = core._read_record(session, 1)
+        if case == "changed":
+            run.evidence = {**run.evidence, "body": "другая версия"}
+        if case == "prior_repair":
+            run.outcome = {**run.outcome, "_autonomous_assessment": True}
+        if case == "wrong_source":
+            run.evidence = {**run.evidence, "documents": []}
+        if case == "different_reason":
+            run.outcome = {**run.outcome, "reason": "selection_brief_missing"}
+        if case == "deadline":
+            end = (when + timedelta(minutes=8)).isoformat()
+            row.details = {**row.details, "deadline_at": end, "next_attempt_at": end}
+    error = GeminiWorkerError("unavailable")
+    error.phase = "http_error_429" if case == "quota" else "http_error_5xx"
+    error.server_delay = case == "delayed"
+    error.transient_http = not error.server_delay
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", Provider(engine), when)
+    result = runtime._error(1, error, channel="primary")
+    if case != "transient":
+        assert result["reason"] == "attempt_budget_exhausted"
+        return
+    assert result["reason"] == "selection_retry_after_5xx"
+    later = when + core.RETRY_DELAY
+    with Session(engine) as session, session.begin():
+        assert not core.before_attempt(session, 1, now=when)
+        assert not core.before_attempt(session, 1, now=later, channel="fallback")
+        assert core.before_attempt(session, 1, now=later)
+    runtime.now = later
+    assert runtime._error(1, error, channel="primary")["reason"] == "attempt_budget_exhausted"
+    assert ledger(engine)["attempts"] == 3
+    assert ledger(engine)["fallback_attempts"] == 1
+
+
 def _media_provider(engine, **kwargs):
     return Provider(engine, audit_changes=dict(
         reader_case="Местный читатель узнает о возможных задержках рейсов.",

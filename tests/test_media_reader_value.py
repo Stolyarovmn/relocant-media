@@ -231,6 +231,30 @@ def test_selection_typography_restores_the_exact_original_but_never_a_different_
             assert fixed.selection.evidence_refs[0].quote == doc.body
 
 
+@pytest.mark.parametrize("change", ["ok", "number", "duplicate", "middle", "wrong_url"])
+def test_direct_speech_cannot_create_a_quote_or_change_its_contents(change):
+    text = "U međuvremenu smo plan korigovali za još 17 miliona dinara."
+    body = "Klub je potvrdio. " + text
+    if change == "duplicate":
+        body += " " + text
+    if change == "middle":
+        body = "On kaže da " + text
+    doc = article(body=body)
+    rank = recover_selection(reject(), PROFILE, (article(),), [], NOW)
+    ref = rank.selection.evidence_refs[0].model_copy(update={
+        "quote": "„" + (text.replace("17", "18") if change == "number" else text),
+        "url": doc.url + ("other" if change == "wrong_url" else "")})
+    brief = rank.selection.model_copy(update={"evidence_refs": (ref,)})
+    original = rank.model_copy(update={"selection": brief})
+    fixed = repair_format(original, PROFILE, (doc,))
+    if change != "ok":
+        assert fixed is original
+        return
+    assert fixed.selection.evidence_refs[0].quote == text
+    assert fixed.confidence <= 0.6
+    assert not selection_reason(fixed, PROFILE, (doc,))
+
+
 def test_only_unique_rubric_with_verified_evidence_is_repaired():
     doc = article()
     before = recover_selection(reject(), PROFILE, (doc,), [], NOW)

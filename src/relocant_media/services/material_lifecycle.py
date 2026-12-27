@@ -312,7 +312,8 @@ def _block(session: Session, record: SchedulerRun, run: EditorialRun | None,
 
 
 def _primary_attempt_limit(data: dict[str, Any]) -> int:
-    return PRIMARY_ATTEMPTS + int(isinstance(data.get("review_format_recovered_at"), str))
+    return PRIMARY_ATTEMPTS + int(any(isinstance(data.get(k), str) for k in (
+        "review_format_recovered_at", "selection_retry_after_5xx_at")))
 
 
 def _validate(data: dict[str, Any]) -> bool:
@@ -553,6 +554,11 @@ def owner_preparation_due(
         except (TypeError, ValueError):
             return False
         quota = attempts == 1 and "owner_prepare_interrupted" not in data and until > after
+        urgent = (attempts == 1 and until == after
+                  and "owner_prepare_interrupted" not in data
+                  and isinstance(data.get("owner_quota_version"), str)
+                  and data.get("owner_first_5xx_version") == data["owner_quota_version"]
+                  and after + RESERVE_MIN_REMAINING > _stamp(data["deadline_at"]))
         delayed = (attempts == 2 and until == after
                    and data.get("owner_prepare_interrupted") == "http_error_5xx"
                    and isinstance(data.get("owner_quota_version"), str)
@@ -564,7 +570,7 @@ def owner_preparation_due(
             and data["owner_quota_version"] in (
                 data.get("owner_first_quota_version"), data.get("owner_first_5xx_version"))
         )
-        if (not (quota or delayed or repeated_quota)
+        if (not (quota or delayed or repeated_quota or urgent)
                 or data.get("state") != "waiting" or data.get("raw_item_id") != raw_id
                 or not _validate(data) or (delayed and after >= _stamp(data["deadline_at"]))
                 or now < after - _OWNER_PREPARE_DELAY
@@ -1204,10 +1210,59 @@ def lifecycle_state(session: Session, raw_id: int, *, now: datetime) -> dict[str
     return dict(_refresh(session, raw_id, _now(now)).details)
 
 
+def _retry_interrupted_selection(
+    session: Session, record: SchedulerRun, run: EditorialRun | None, post: Post | None,
+    now: datetime,
+) -> bool:
+    """Одна новая оценка пустого результата после 5xx. Резерв повторно не выдаётся."""
+    from relocant_media.ai.selection import selection_reason
+    from relocant_media.services.editorial import _document
+    from relocant_media.services.gpt_fallback import _registered_public, _registry
+    from relocant_media.services.policy_reassessment import eligible_policy_reassessment
+
+    data = record.details
+    if (run is None or record.city != "belgrade" or data.get("primary_5xx") is not True
+            or data["attempts"] != PRIMARY_ATTEMPTS or data["fallback_attempts"] != 1
+            or data["delivery_attempts"] or data.get("raw_item_id") != run.raw_item_id
+            or data.get("attempt_kind") not in {"primary", "fallback"}
+            or data.get("state") not in {"processing", "waiting"}
+            or any(k in data for k in ("selection_retry_after_5xx_at", "review_format_recovered_at",
+                                       "replacement_raw_item_id", "lifecycle_root_raw_id"))
+            or run.outcome.get("reason") != "selection_ungrounded_evidence"
+            or not isinstance(run.evidence.get("documents"), list)
+            or len(run.evidence["documents"]) != 1
+            or now + RETRY_DELAY + RESERVE_MIN_REMAINING > _stamp(data["deadline_at"])):
+        return False
+    raw, source, _, _ = _objects(session, run.raw_item_id)
+    try:
+        rank = RankingResult.model_validate(run.outcome.get("ranking"))
+        document = _document(raw)
+    except ValueError:
+        return False
+    if (source.ownership != "media" or source.source_type != "news_media"
+            or public_article((document,)) is None
+            or not _registered_public(raw, source, _registry().get(source.id))
+            or not rank.should_process or not rank.selection
+            or any((ref.source_id, ref.url) != (raw.source_id, raw.url)
+                   for ref in rank.selection.evidence_refs)
+            or selection_reason(rank, load_city_profile(source.city), (document,))
+            != "selection_ungrounded_evidence"
+            or not _retry_snapshot_allowed(session, raw, source, run, post, data, now=now)
+            or any(r.payload.get("raw_item_id") == raw.id for r in _owner_reviews(session))
+            or not eligible_policy_reassessment(session, raw.id, now=now)):
+        return False
+    _set(record, now=now, state="waiting", action="repair", next_at=now+RETRY_DELAY,
+         reason="selection_retry_after_5xx", selection_retry_after_5xx_at=now.isoformat(),
+         retry_authorized=False)
+    return True
+
+
 def _fallback_or_block(session: Session, record: SchedulerRun, run: EditorialRun | None,
                        post: Post | None, now: datetime, *,
                        reason: str = "primary_attempt_budget_exhausted") -> None:
     if record.details["fallback_attempts"] >= FALLBACK_ATTEMPTS:
+        if _retry_interrupted_selection(session, record, run, post, now):
+            return
         _block(session, record, run, post, now=now, reason="attempt_budget_exhausted")
     elif (record.details.get("review_format_recovered_at") is not None
           and _recover_official_review_after_format_error(session, record, now=now)):
@@ -1733,6 +1788,7 @@ def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime,
 def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime,
                 channel: Literal["primary", "fallback", "rejection_audit"] | None = None,
                 fallback_on_audit_error: bool = False,
+                primary_5xx: bool = False,
                 ) -> SchedulerRun:
     now = _now(now)
     raw, source, run, post = _objects(session, raw_id)
@@ -1743,6 +1799,9 @@ def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime
     kind = error_type if error_type.isidentifier() and len(error_type) <= 80 else "ProcessingError"
     attempt_kind = channel or data.get("attempt_kind", "primary")
     record.details = {**data, "last_error_type": kind}
+    if (primary_5xx and kind == "GeminiWorkerError" and attempt_kind == "primary"
+            and data.get("attempt_kind") == "primary" and data.get("state") == "processing"):
+        record.details = {**record.details, "primary_5xx": True}
     if _unsafe_delivery(run, post):
         _block(session, record, run, post, now=now, reason="delivery_reconciliation_required")
     elif now >= _stamp(data["deadline_at"]):

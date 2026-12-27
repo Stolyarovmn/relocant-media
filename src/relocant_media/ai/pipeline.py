@@ -383,6 +383,10 @@ class EditorialPipeline:
             )
             if not (reader_report or evergreen or source_update):
                 ranking = repair_club_quotes(ranking, profile, documents)
+                if (article is not None and ranking.should_process and expected_category is None
+                        and selection_reason(ranking, profile, documents)
+                        == "selection_ungrounded_evidence"):
+                    ranking = repair_format(ranking, profile, documents)
             reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)
                       if ranking.should_process else None)
             corrections = []
@@ -423,6 +427,9 @@ class EditorialPipeline:
                     "и короткий непрерывный фрагмент из его evidence.body. Сохрани исходные "
                     "язык, алфавит и знаки препинания. Перевод, пересказ, заголовок "
                     "и цитата из другого документа не пройдут проверку."
+                    " Не собирай фразу из подлежащего одного предложения и сказуемого другого. "
+                    "Достаточно одной точной цитаты о главном событии. Не включай "
+                    "второстепенную деталь, если её не получается подтвердить дословно."
                 )
             # Запросы независимы. Во втором запросе модель не видит первую категорию.
             compatible = [r.id for r in profile.rubrics if ranking.category in r.categories]

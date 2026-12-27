@@ -766,9 +766,15 @@ def test_sensitive_draft_from_media_cannot_reach_owner_without_official_source(e
     }
     assert audit[-1]["error_detail"] == "official_evidence_required"
     assert provider.calls == []
+    later = NOW + timedelta(minutes=35)
+    assert not pending_owner_decision_holds(engine, now=later)
+    assert prepare_owner_decision_holds(engine, provider, _live, now=later) == {
+        "prepared": 0, "blocked": 0,
+    }
     with Session(engine) as session:
+        assert lifecycle_state(session, raw_id, now=later)["owner_prepare_attempts"] == 1
         assert "_package" not in session.get(EditorialRun, raw_id).outcome
-        assert not before_delivery_attempt(session, raw_id, now=NOW)
+        assert not before_delivery_attempt(session, raw_id, now=later)
 
 
 def test_owner_cooldown_does_not_spend_a_review_attempt(engine):
@@ -819,6 +825,17 @@ def _two_owner_drafts(engine):
     return first, second
 
 
+def test_preparation_uses_remaining_deadline_before_arrival_order(engine):
+    from relocant_media.services.material_lifecycle import _read_record
+
+    first, second = _two_owner_drafts(engine)
+    with Session(engine) as session, session.begin():
+        record = _read_record(session, second)
+        end = (NOW + timedelta(minutes=19)).isoformat()
+        record.details = {**record.details, "deadline_at": end, "next_attempt_at": end}
+    assert pending_owner_decision_holds(engine, now=NOW) == [second, first]
+
+
 def test_sensitive_draft_without_official_source_does_not_displace_other_drafts(engine):
     first, second = _two_owner_drafts(engine)
     with Session(engine) as session:
@@ -863,6 +880,45 @@ def test_owner_preparation_checks_remaining_delay_between_drafts(engine, delay):
         assert state.get("owner_prepare_attempts", 0) == (0 if delay else 1)
         assert bool(state.get("owner_prepare_after")) == (not delay)
     assert pending_owner_decision_holds(engine, now=NOW) == ([second] if delay else [])
+
+
+@pytest.mark.parametrize("minutes,changed,allowed", [
+    (20, False, True), (34, False, True), (35, False, False),
+    (7, False, False), (20, True, False),
+])
+def test_one_delay_can_use_second_owner_attempt_if_no_time_after_pause(
+    engine, minutes, changed, allowed,
+):
+    from relocant_media.services.material_lifecycle import _read_record
+    from relocant_media.services.owner_review_prepare import paused_owner_draft
+
+    raw_id = _reserve_draft(engine)
+    end = (NOW + timedelta(minutes=minutes)).isoformat()
+    with Session(engine) as session, session.begin():
+        record = _read_record(session, raw_id)
+        record.details = {**record.details, "deadline_at": end, "next_attempt_at": end}
+    error = GeminiWorkerError("unavailable")
+    error.phase = "http_error_5xx"
+    error.server_delay = error.delay_within_30m = True
+    prepare_owner_decision_holds(
+        engine, InterruptedReview("independent_facts", error), _live, now=NOW)
+    if changed:
+        with Session(engine) as session, session.begin():
+            run = session.get(EditorialRun, raw_id)
+            run.outcome = {**run.outcome, "_extra": "changed"}
+    now = NOW + timedelta(minutes=4)
+    assert paused_owner_draft(engine, now) == (raw_id if allowed else None)
+    result = prepare_owner_decision_holds(
+        engine, ReviewProvider(), _live, now=now, reserve_raw_id=raw_id, quota_reserve=True,
+    )
+    assert result == {"prepared": int(allowed), "blocked": 0}
+    assert paused_owner_draft(engine, now) is None
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=now)
+        assert state["deadline_at"] == end
+        assert state["owner_prepare_attempts"] == 1 + int(allowed)
+        if allowed:
+            assert state["next_action"] == "owner_approval"
 
 
 class InterruptedReview(ReviewProvider):
