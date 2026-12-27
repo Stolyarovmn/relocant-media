@@ -5,6 +5,7 @@ _SERBIAN = set("крајњи завршетак изградње пропрат�
                "изјавио добијени локацијски године очекује током крену радови "
                "теренима такмичење препонском јахању бесплатан одржаће саопштено "
                "трка трку трке трци трком тркама "
+               "магла маглы магле маглу маглой magla magle magli maglu maglom "
                "дрес дреса дресу дресом дресове дресова дресы дресов dres dresa dresu "
                "dresom dresove dresova".split())
 
@@ -34,6 +35,44 @@ _ROUTE_PAIR = re.compile(
     r"(?<!\S)([А-ИК-Ш][а-ик-шђћ]{3,45}) \(([A-ZČĆŽŠĐ][a-zčćžšđ]{3,45})\)(?=[,.!?…]?(?:\s|$))"
 )
 _SERBIAN_LATIN = str.maketrans("абвгдђежзиклмнопрстћуфхцчш", "abvgdđežziklmnoprstćufhcčš")
+
+# Только известные формы топонимов. Окончание в сербской цитате зависит от предлога.
+_ROUTE_NAMES = {
+    "Ваљево": ("Валево", {"Valjevo", "Valjeva", "Valjevu", "Ваљево", "Ваљева", "Ваљеву"}),
+    "Мислођин": ("Мислоджин", {"Mislođin", "Mislođina", "Mislođinu", "Мислођин"}),
+    "Раља": ("Раля", {"Ralja", "Ralje", "Ralji", "Раља"}),
+}
+_PLACE = re.compile(r"(?<!\S)(Ваљево|Мислођин|Раља)(?=\s|[.,!?…](?:\s|$)|$)")
+_FOG = re.compile(
+    r"(?<!\S)(?:(?P<about>[Оо]) (?P<possible>возможной )?(?:магле|magl[ei])"
+    r"|(?P<cause>[Ии]з-за) (?:маглы|magle))(?=\s|[.,!?…](?:\s|$)|$)"
+)
+
+
+def normalize_road_terms(text: str, words: set[str], *, fog: bool) -> str:
+    """Исправляем только русскую прозу при наличии опоры в цитатах этого черновика."""
+    def place(m: re.Match[str]) -> str:
+        spelling, proof = _ROUTE_NAMES[m[0]]
+        return spelling if words & proof else m[0]
+
+    def weather(m: re.Match[str]) -> str:
+        if m["cause"]:
+            return m["cause"] + " тумана"
+        return m["about"] + (" возможном" if m["possible"] else "") + " тумане"
+
+    # Не меняем прямую речь, ссылки, хештеги и подписи чужих материалов.
+    pieces = re.split(r'(«[^»]*»|„[^“]*“|“[^”]*”|"[^"]*"|https?://\S+|^\s*[>—].*$)',
+                      text, flags=re.MULTILINE)
+    if any(re.search(r'[«»„“”"]', part) for part in pieces[::2]):
+        return text
+    for index in range(0, len(pieces), 2):
+        part = _PLACE.sub(place, pieces[index])
+        if fog:
+            part = _FOG.sub(weather, part)
+            part = re.sub(r"(?<!\S)Участникам движения просят\b",
+                          "Участников движения просят", part)
+        pieces[index] = part
+    return "".join(pieces)
 
 
 def normalize_route_names(text: str, quoted_names: set[str]) -> str:

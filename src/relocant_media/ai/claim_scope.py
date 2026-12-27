@@ -8,7 +8,7 @@ from relocant_media.ai.models import (
     SelectionBrief,
     VerificationResult,
 )
-from relocant_media.domain.draft_language import normalize_route_names
+from relocant_media.domain.draft_language import normalize_road_terms, normalize_route_names
 
 TOPIC_NOTE = (
     "\nВ other_topic_ids перечисли только идентификаторы утверждений о совершенно "
@@ -32,14 +32,23 @@ def route_draft[Draft: RussianDraft](
     draft: Draft, claims: ClaimSet, supported: set[str], category: str,
 ) -> Draft:
     """Не трогаем утверждения и цитаты, исправляем только новый текст до ревью."""
-    if category != "transport" or not re.search("[ђћ]", draft.title + draft.body):
+    if category != "transport" or not re.search("[ђћљ]|магл|magl", draft.title + draft.body):
         return draft
     ids = set(draft.claim_ids) & supported
-    names = {name for c in claims.claims if c.claim_id in ids for ref in c.citations
-             for name in re.findall(r"\b[A-ZČĆŽŠĐ][a-zčćžšđ]{3,45}\b", ref.quote)}
+    quotes = [ref.quote for c in claims.claims if c.claim_id in ids for ref in c.citations]
+    names = {name for quote in quotes for name in re.findall(
+        r"\b(?:[A-ZČĆŽŠĐ][a-zčćžšđ]{3,45}|[А-ЯЉЊЂЋЈЏ][а-яљњђћјџ]{3,45})\b", quote)}
+    fog = any(re.search(r"\b(?:magl[aeiu]|магл[аеиу])\b", quote)
+              and re.search(r"\b(?:putevima|vozače|mostovima|saobraćaju|"
+                            r"путевима|возаче|мостовима|саобраћају)\b", quote)
+              for quote in quotes)
+
+    def clean(text: str) -> str:
+        return normalize_road_terms(normalize_route_names(text, names), names, fog=fog)
+
     return draft.model_copy(update={
-        "title": normalize_route_names(draft.title, names),
-        "body": normalize_route_names(draft.body, names),
+        "title": clean(draft.title),
+        "body": clean(draft.body),
     })
 
 

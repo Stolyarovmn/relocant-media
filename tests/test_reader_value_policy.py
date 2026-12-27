@@ -172,6 +172,57 @@ def _legacy_category_hold(state, category="culture"):
     return session, package, run
 
 
+@pytest.mark.parametrize("case", ["eligible", "early", "late", "owner", "changed", "sent",
+                                  "attempts", "group", "private", "disabled"])
+def test_due_media_draft_rechecks_saved_version(state, case):
+    from relocant_media.services.material_lifecycle import (
+        RETRY_DELAY,
+        _read_record,
+        lifecycle_state,
+    )
+    from relocant_media.services.policy_reassessment import due_media_draft
+    from relocant_media.storage.models import Submission
+
+    session, initial, original, _ = state
+    source = session.get(Source, initial.source_id)
+    source.ownership = "media"
+    source.source_type = "news_media"
+    source.auto_publish = True
+    item = session.get(RawItem, 1)
+    snapshot = _snapshot_member(item, source)
+    original.evidence = {**original.evidence, "documents": [snapshot]}
+    payload = initial.model_dump(mode="json")
+    payload["event"]["documents"] = [snapshot]
+    bind_context(payload)
+    session.commit()
+    session, _, run = _legacy_category_hold((session, parse(payload), original, ()), "sport")
+    lifecycle_state(session, 1, now=NOW)
+    record = _read_record(session, 1)
+    assert record.details["next_action"] == "repair", record.details["reason"]
+    at = NOW + RETRY_DELAY
+    if case == "early":
+        at -= timedelta(seconds=1)
+    elif case == "late":
+        record.details = {**record.details, "deadline_at": at.isoformat()}
+    elif case == "owner":
+        session.add(Submission(kind="owner_editorial_review", payload={"raw_item_id": 1}))
+    elif case == "changed":
+        item.body += " Новые данные."
+    elif case == "sent":
+        run.delivery_status = "sent"
+    elif case == "attempts":
+        record.details = {**record.details, "attempts": 2}
+    elif case == "group":
+        record.details = {**record.details, "replacement_raw_item_id": 2}
+    elif case == "private":
+        run.outcome = {**run.outcome, "_reader_submission_id": 23}
+    elif case == "disabled":
+        source.enabled = False
+    session.commit()
+    assert due_media_draft(session, now=at) == (1 if case == "eligible" else None)
+    assert not session.dirty
+
+
 @pytest.mark.parametrize("category", ["culture", "sport", "city"])
 def test_legacy_reader_category_hold_requires_explicit_reviewed_import(state, category):
     session, package, run = _legacy_category_hold(state, category)

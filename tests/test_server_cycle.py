@@ -934,3 +934,46 @@ def test_queue_only_runs_real_selection_without_collection_or_closing_window(
     assert bool(report.get("queue_recovery_paused")) is check
     assert "collection_failures" not in report
     assert report["status"] == "PRIMARY_PARTIAL" and not report["window_complete"]
+
+
+@pytest.mark.parametrize("still_due", [True, False])
+def test_queue_draft_does_not_select_a_different_story(seeded, tmp_path, monkeypatch, still_due):
+    from relocant_media.services import policy_reassessment
+    from relocant_media.services.material_lifecycle_runtime import MaterialLifecycleRuntime
+
+    engine, key, _ = seeded
+    output = tmp_path / "queue"
+    monkeypatch.setenv("DATABASE_URL", str(engine.url))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("GEMINI_MODEL", "fake")
+    monkeypatch.setenv("EDITORIAL_INTAKE_MODE", "batch")
+    monkeypatch.setenv("EDITORIAL_ACTIONS_CHECKPOINT", "true")
+    monkeypatch.setenv("EDITORIAL_SEND_ENABLED", "false")
+    monkeypatch.setenv("EDITORIAL_GPT_FALLBACK_ENABLED", "false")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["server-cycle", "--output", str(output),
+                                      "--queue-only", "--queue-draft", str(key)])
+    monkeypatch.setattr(policy_reassessment, "due_media_draft",
+                        lambda *a, **kw: key if still_due else None)
+    orig = MaterialLifecycleRuntime.reconcile
+    called = []
+
+    def reconcile(self, **kw):
+        from dataclasses import replace
+        return replace(orig(self, **kw), due_ids=(key + 1, key), first_attempt_deadlines={})
+
+    def process(self, raw_id, delegate):
+        called.append(raw_id)
+        return {"raw_item_id": raw_id, "status": "skipped", "reason": "ranking_rejected"}
+
+    async def delivery(*a, **kw):
+        assert kw["only_raw_ids"] == ({key} if still_due else set())
+        return []
+
+    monkeypatch.setattr(MaterialLifecycleRuntime, "reconcile", reconcile)
+    monkeypatch.setattr(MaterialLifecycleRuntime, "process", process)
+    monkeypatch.setattr(server_cycle, "publish_pending", delivery)
+    server_cycle.main()
+    assert called == ([key] if still_due else [])
+    report = json.loads((output / "server-report.json").read_text(encoding="utf-8"))
+    assert report["queue_only"] and not report["window_complete"]
