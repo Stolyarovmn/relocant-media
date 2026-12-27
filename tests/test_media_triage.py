@@ -7,7 +7,12 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from test_queue_scan_cost import NOW, seed
 
-from relocant_media.domain.media_triage import MediaItem, rotate_media, spread_deadline_group
+from relocant_media.domain.media_triage import (
+    MediaItem,
+    can_defer_media,
+    rotate_media,
+    spread_deadline_group,
+)
 from relocant_media.ops.candidates_cli import select_candidates
 from relocant_media.ops.editorial_cycle_observation import _triage_counts
 from relocant_media.ops.primary_cycle import run_cycle
@@ -19,6 +24,16 @@ from relocant_media.storage.sqlite_schema import initialize_sqlite
 
 def item(key, title, *, local=False, movable=True, lead=""):
     return MediaItem(key, title, lead, NOW + timedelta(hours=4), local, movable)
+
+
+def test_voter_access_survives_political_label_while_speech_can_wait():
+    speech = item(1, "Izbori: poruke kandidata", lead="Kandidat je glasao.")
+    assert can_defer_media(speech, politics=True)
+    for detail in ("Uputstvo za glasanje van biračkog mesta.",
+                   "Премештена су бирачка места.", "Biračka mesta su premeštena."):
+        change = item(2, speech.title, lead=speech.lead + " " + detail)
+        assert not can_defer_media(change, politics=True)
+        assert not can_defer_media(change, noise=True)
 
 
 def history(ids, status="ranked"):

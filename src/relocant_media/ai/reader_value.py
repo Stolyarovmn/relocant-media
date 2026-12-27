@@ -18,7 +18,7 @@ from relocant_media.ai.selection import selection_reason
 from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import freshness_decision
 from relocant_media.domain.media_story import film_portrait
-from relocant_media.domain.media_triage import _DISTRICT, _clean
+from relocant_media.domain.media_triage import _DISTRICT, _clean, voting_access
 from relocant_media.domain.policy import AUTO_PUBLISH_CATEGORIES, BORDERLINE_CONFIDENCE
 
 RECOVERY = "Пересмотр читательской ценности. "
@@ -123,8 +123,47 @@ def repair_club_quotes(
     return ranking if selection_reason(fixed, profile, documents) else fixed
 
 
+def _league_leaders(
+    article: EvidenceDocument, profile: CityEditorialProfile,
+) -> tuple[_Angle, list[str]] | None:
+    """Промежуточная таблица с двумя лидерами из местных клубов в общем обзоре."""
+    first = article.body[:780].strip()
+    lead = _clean(first)
+    clubs = {_clean(alias) for alias in profile.geography.local_sports_club_aliases}
+    if (not {"partizan", "crvena zvezda"} <= clubs
+            or not re.search(r"\bevrolig", _clean(article.title))
+            or not re.search(r"\b(?:polovin\w*|kraj\w*) (?:regularnog dela |sezone )?evrolig", lead)
+            or not re.search(r"\b\d+ odigran\w* kola\b", lead)):
+        return None
+    body = article.body[:32000]
+    for marker in re.finditer(r"\b(?:prva dva mesta|прва два места)\b", body, re.I):
+        passage = body[max(0, marker.start()-90):marker.end()+400].strip()
+        text = _clean(passage)
+        if re.search(r"\b(?:nije|nisu|ne|prosle|ranije|mogli|mozda|prognoz\w*|"
+                     r"sponzoris\w*|promo|demant\w*|ispravk\w*)\b", text):
+            continue
+        pair = re.search(
+            r"\bprva dva mesta .{0,85}\bprvi (asistent|strelac|skakac) evrolige je "
+            r"[a-z ]{2,56} (partizan|crvena zvezda) sa \d+(?: \d+)? (\w+)"
+            r".{0,95}?\bprati ga [a-z ]{2,56} (partizan|crvena zvezda) sa \d+(?: \d+)? (\w+)",
+            text,
+        )
+        if not pair or pair[2] == pair[4]:
+            continue
+        units = {"asistent": ("asistencij", "dodavanj"), "strelac": ("poen",),
+                 "skakac": ("skok",)}[pair[1]]
+        if all(pair[i].startswith(units) for i in (3, 5)):
+            return _Angle("city_life", "city", "understanding", "Болельщики местных клубов",
+                "Узнать, по какому показателю игроки двух белградских клубов лидируют в лиге.",
+                "В итогах этапа указаны два первых места. Сверить показатель, период и игроков.",
+                (r"евролиг|evrolig|euroleague", r"передач|ассист|очк|подбор|asistenc|poen|skok",
+                 r"партизан|partizan|зв[её]зд|zvezd|белград")), [first, passage]
+    return None
+
+
 def _reported_angle(
     article: EvidenceDocument, profile: CityEditorialProfile,
+    *, sport: bool = True,
 ) -> tuple[_Angle, list[str]] | None:
     """Ищем в исходном body прямую речь, в том числе в глубине интервью."""
     title, body = _clean(article.title), article.body[:32000]
@@ -133,6 +172,8 @@ def _reported_angle(
                  title + " " + lead):
         return None
     first = body[:780].strip()
+    if sport and (leaders := _league_leaders(article, profile)):
+        return leaders
     if film_portrait(title, lead):
         role = re.search(r"\bigra(?:o|la) sam srpsk", body[:1600], re.I)
         if role is None:
@@ -183,7 +224,22 @@ def reader_passages(
     if profile.city_id != "belgrade" or not profile.geography.allow_country_scope:
         return []
     found = _reported_angle(article, profile)
-    return found[1] if found else []
+    if found:
+        return found[1]
+    # В повторной проверке модель цитирует последнюю выдержку. Держим условие
+    # в одном фрагменте, даже если оно пересекает границу первых 780 символов.
+    title = _clean(article.title)
+    access = voting_access(title + " " + _clean(article.body[:1560]))
+    for start in (0, 520, 780):
+        quote = article.body[start:start+780].strip()
+        lead = _clean(quote)
+        if len(quote) >= 8 and ((access and voting_access(lead)) or (
+            _DISTRICT.search(lead) and re.search(
+                r"\bpomaz\w* (?:\w+ ){0,5}u sanaciji (?:kuc|domov|stanov)", lead,
+            )
+        )):
+            return [quote]
+    return []
 
 
 def _civic_candidate(original: RankingResult, title: str, body: str) -> bool:
@@ -479,7 +535,7 @@ def recover_selection(
     if (angle is None and original.category in {"culture", "sport"} and today
             and not re.search(r"дубл|уже (?:опублик|сообщ|писал)|повтор публикац",
                               original.rationale.casefold())):
-        found = _reported_angle(article, profile)
+        found = _reported_angle(article, profile, sport=original.category == "sport")
         if found:
             angle, quotes = found
     if angle is None or any(_all(

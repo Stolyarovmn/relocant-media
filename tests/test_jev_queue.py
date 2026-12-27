@@ -179,7 +179,7 @@ def test_previous_criteria_cannot_apply_a_cached_screen(outcomes):
     old = history()
     data = old["jev_media"]
     digest = data["versions"]["60"]
-    data.update(version=3, stats={"status": "ok", "controls_passed": 18},
+    data.update(version=4, stats={"status": "ok", "controls_passed": 18},
                 screening={digest: None})
     panel = MediaPanel(assist=True, cached_only=True)
     panel.include(item(60), article(60), source())
@@ -195,7 +195,7 @@ def history(good=True):
     signals = {v: i < 5 for i, v in enumerate(versions.values())}
     labels = {v: (i < 3 if good else i >= 5) for i, v in enumerate(versions.values())}
     return {"jev_media": {"signals": signals, "comparisons": labels,
-                          "version": 4, "versions": versions}}
+                          "version": 5, "versions": versions}}
 
 
 def test_early_screen_keeps_changes_and_rechecks_full_versions(monkeypatch, outcomes):

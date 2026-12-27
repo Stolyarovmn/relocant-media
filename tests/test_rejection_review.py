@@ -93,6 +93,7 @@ def test_audit_uses_publication_day_without_inventing_an_exact_time():
     call, = provider.calls
     calendar = json.loads(call["prompt"])["selection_calendar"]
     assert calendar["review_date"] == "2026-11-19"
+    assert calendar["review_at"] == "2026-11-19T13:00:00+01:00"
     assert calendar["sources"][0]["published_on_local"] == "2026-11-19"
     assert calendar["sources"][0]["published_at_local"] is None
     assert "порядок выплат" in call["system_instruction"]
