@@ -51,6 +51,25 @@ def test_only_exact_tag_allows_rechecking_inconsistent_approval(tag, verdict, re
         assert repeated.reviews[0].verdict == "hold" and len(again.calls) == 3
 
 
+@pytest.mark.parametrize("verdict", ["approve", "hold"])
+def test_supported_detached_footer_needs_fresh_approval(verdict):
+    p = with_tag("#Транспорт")
+    provider = Provider()
+    facts, utility = provider.responses
+    check = facts_check_for(p.model_dump(mode="json"))
+    check["segments"][1]["text"] = check["segments"][1]["text"].removesuffix("#Транспорт")
+    check["segments"].append(dict(field="body", text="#Транспорт", assessment="supported",
+                                  claim_ids=[], citations=[]))
+    first = dict(facts, verdict=verdict, facts_check=check)
+    provider.responses = [first] + ([first] if verdict == "approve" else []) + [utility]
+    result = reviewed_package(p, provider, lambda: documents(p))
+    assert result.reviews[0].verdict == "hold" and result.outcome == p.outcome
+    if verdict == "approve":
+        assert "отдельным фрагментом" in provider.calls[1]["system_instruction"]
+    else:
+        assert len(provider.calls) == 2
+
+
 def sports():
     p = media_package()
     main = "Partizan je posle devetnaestog kola ostao u zoni plej-ina Evrolige."

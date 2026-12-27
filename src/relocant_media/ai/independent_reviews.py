@@ -628,6 +628,7 @@ def reviewed_package(
                 f" Последняя строка {footer} — навигация, автоматически добавленная "
                 "редакцией. Проверь её соответствие теме. Сохрани её и переносы в конце "
                 "последнего содержательного сегмента body с его доказательствами. "
+                "Не выделяй её в отдельный сегмент с пустыми claim_ids. "
                 "Не требуй хештега в первоисточнике. Прочие слова и числа проверяй полностью."
             )
         if article and package.outcome.ranking.category == "sport":
@@ -696,6 +697,14 @@ def reviewed_package(
                 "coverage_correction.allowed_claims. Если доказательств не хватает, "
                 "верни отказ с конкретным неподтверждённым фрагментом."
             )
+            if (coverage_reason == "draft_coverage_invalid_claim" and footer and any(
+                    s.field == "body" and s.text.strip() == footer and not s.claim_ids
+                    for s in response.facts_check.segments)):
+                correction_note += (
+                    f" В прошлой проверке {footer} оказался отдельным фрагментом без факта. "
+                    "Включи его с переносами в сегмент с последним предложением. Сверь само "
+                    "предложение целиком, не придумывай отдельного утверждения для рубрики."
+                )
             if coverage_reason == "draft_coverage_incomplete":
                 correction["draft_mismatches"] = _draft_mismatches(response.facts_check, package)
                 correction_note += (
