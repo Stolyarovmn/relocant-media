@@ -9,7 +9,7 @@ from test_rejection_review import Provider, response
 
 from relocant_media.ai.models import PublicationStatus, RussianDraft
 from relocant_media.ai.pipeline import EditorialPipeline
-from relocant_media.ai.reader_value import club_statement, recover_selection
+from relocant_media.ai.reader_value import club_statement, recover_selection, repair_club_quotes
 from relocant_media.ai.rejection_review import audit_rejection
 from relocant_media.ai.selection import selection_reason
 
@@ -122,3 +122,49 @@ def test_roster_confirmation_requires_a_named_answer_from_the_right_club(change)
     assert not club_statement(doc, PROFILE)
     assert not recover_selection(reject("sport"), PROFILE, (doc,), [], NOW)
     assert not recover_selection(reject("sport"), PROFILE, (doc, ROSTER), [], NOW)
+
+
+@pytest.mark.parametrize("case", ["valid", "number", "punctuation", "foreign", "wrong_id",
+                                  "other_url", "duplicate", "unchanged", "long", "different_word"])
+def test_club_escaping_is_restored_only_for_verbatim_unique_evidence(case):
+    first = "Domaće utakmice privlače publiku."
+    second = "Prosečna poseta je 12.345 po meču."
+    if case == "long":
+        second = "A." * 370
+    raw = (first + " " + second).replace(".", r"\.")
+    if case == "duplicate":
+        raw += raw
+    if case == "unchanged":
+        raw = first + " " + second
+    doc = ROSTER.model_copy(update={"body": raw})
+    if case == "foreign":
+        doc = doc.model_copy(update={"url": "https://example.com/vesti/intervju"})
+    rank = recover_selection(reject("sport"), PROFILE, (ROSTER,), [], NOW)
+    ref = rank.selection.evidence_refs[0].model_copy(update={"url": doc.url})
+    second = {"number": second.replace("345", "355"),
+              "punctuation": second.replace(".", ","),
+              "different_word": second.replace("meču", "danu")}.get(case, second)
+    refs = (ref.model_copy(update={"quote": first}), ref.model_copy(update={
+        "quote": second, "source_id": "media_nova" if case == "wrong_id" else ref.source_id,
+        "url": ref.url + "-other" if case == "other_url" else ref.url}))
+    previous = rank.model_copy(update={"confidence": 0.99, "selection": rank.selection.model_copy(
+        update={"evidence_refs": refs})})
+    fixed = repair_club_quotes(previous, PROFILE, (doc,))
+    if case != "valid":
+        assert fixed is previous
+        return
+    assert fixed.confidence == 0.6 and not selection_reason(fixed, PROFILE, (doc,))
+    assert [r.quote for r in fixed.selection.evidence_refs] == [
+        s.replace(".", r"\.") for s in (first, second)]
+    assert selection_reason(previous, PROFILE, (doc,)) == "selection_ungrounded_evidence"
+    claim = _claims().claims[0]
+    proof = claim.citations[0].model_copy(update={
+        "source_id": doc.source_id, "url": doc.url, "quote": raw})
+    claims = _claims().model_copy(update={"claims": (
+        claim.model_copy(update={"text": raw, "citations": (proof,)}),)})
+    provider = FakeProvider({"rank": previous, "claims": claims,
+                             "verify": _verification(supported=False)})
+    outcome = EditorialPipeline(provider, city_profile=PROFILE).run(
+        city="belgrade", documents=(doc,), now=NOW, recent_publications=[])
+    assert outcome.status == PublicationStatus.BLOCKED
+    assert provider.calls == ["rank", "claims", "verify"]

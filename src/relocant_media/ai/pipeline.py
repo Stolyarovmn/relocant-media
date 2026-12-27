@@ -56,6 +56,7 @@ from relocant_media.ai.reader_value import (
     club_statement,
     reader_passages,
     recover_selection,
+    repair_club_quotes,
     repair_format,
 )
 from relocant_media.ai.reconsider import RECONSIDER, ReconsideredRank, applicable_review, reconsider
@@ -380,6 +381,8 @@ class EditorialPipeline:
             expected_category = (
                 "utilities" if utility_notice else "transport" if flight_change else None
             )
+            if not (reader_report or evergreen or source_update):
+                ranking = repair_club_quotes(ranking, profile, documents)
             reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)
                       if ranking.should_process else None)
             corrections = []
@@ -463,6 +466,8 @@ class EditorialPipeline:
                     )
                 elif corrected.should_process or not ranking.should_process:
                     ranking = corrected
+                if not (reader_report or evergreen or source_update):
+                    ranking = repair_club_quotes(ranking, profile, documents)
                 reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)
                           if ranking.should_process else None)
             if expected_category and (not ranking.should_process

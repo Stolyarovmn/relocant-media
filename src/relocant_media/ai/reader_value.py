@@ -46,15 +46,22 @@ _CLUB_ARTICLES = {
 }
 
 
-def club_statement(article: EvidenceDocument, profile: CityEditorialProfile) -> list[str]:
-    """Вопрос и ответ из интервью руководителя на сайте местного клуба."""
+def _local_club(article: EvidenceDocument, profile: CityEditorialProfile) -> str | None:
     site = _CLUB_ARTICLES.get(article.source_id)
     if (not site or profile.city_id != "belgrade" or not article.url.startswith(site[0])
             or not re.fullmatch(r"[\w-]+/?", article.url[len(site[0]):])
             or site[1] not in {_clean(a) for a in profile.geography.local_sports_club_aliases}):
+        return None
+    return site[1]
+
+
+def club_statement(article: EvidenceDocument, profile: CityEditorialProfile) -> list[str]:
+    """Вопрос и ответ из интервью руководителя на сайте местного клуба."""
+    club = _local_club(article, profile)
+    if not club:
         return []
     intro = article.body[:480].strip()
-    speaker = rf"\b(?:predsednik|sportski direktor) (?:kk )?{site[1]}\b"
+    speaker = rf"\b(?:predsednik|sportski direktor) (?:kk )?{club}\b"
     if not (re.search(speaker, _clean(article.title)) and re.search(speaker, _clean(intro))):
         return []
     for question in re.finditer(r"[^.?!\n]{8,200}\?", article.body[:32000]):
@@ -70,6 +77,47 @@ def club_statement(article: EvidenceDocument, profile: CityEditorialProfile) -> 
                                   r"moguc\w*|demant\w*|netacn\w*)\b", normalized)):
             return [intro, article.body[question.start():question.end()+answer.end()].strip()]
     return []
+
+
+def repair_club_quotes(
+    ranking: RankingResult, profile: CityEditorialProfile, documents: tuple[EvidenceDocument, ...],
+) -> RankingResult:
+    """Вернуть дословную подстроку, когда клуб экранировал пунктуацию в разметке."""
+    brief = ranking.selection
+    if (not ranking.should_process or not brief or ranking.category != "sport"
+            or len(documents) != 1 or not _local_club(documents[0], profile)
+            or selection_reason(ranking, profile, documents) != "selection_ungrounded_evidence"):
+        return ranking
+    doc = documents[0]
+    # Пропускаем при поиске только одиночный служебный слеш перед знаком.
+    # В цитате сохраняем и знак, и исходное экранирование, в том числе внутри чисел.
+    escapes = {m.start() for m in re.finditer(r"(?<!\\)\\(?=[.!()-])", doc.body)}
+    if not escapes:
+        return ranking
+    offsets = [i for i in range(len(doc.body)) if i not in escapes]
+    plain = "".join(doc.body[i] for i in offsets)
+    refs = []
+    for ref in brief.evidence_refs:
+        if (ref.source_id, ref.url) != (doc.source_id, doc.url):
+            return ranking
+        if ref.quote in doc.body:
+            refs.append(ref)
+            continue
+        start = plain.find(ref.quote)
+        if start < 0 or plain.find(ref.quote, start+1) >= 0:
+            return ranking
+        left = offsets[start]
+        right = offsets[start+len(ref.quote)-1] + 1
+        exact = doc.body[left:right]
+        if len(exact) > 800:
+            return ranking
+        refs.append(SelectionCitation(source_id=doc.source_id, url=doc.url, quote=exact))
+    fixed = ranking.model_copy(update={
+        "selection": brief.model_copy(update={"evidence_refs": tuple(refs)}),
+        "confidence": min(ranking.confidence, BORDERLINE_CONFIDENCE),
+        "rationale": "Восстановлено экранирование цитат клуба. " + ranking.rationale,
+    })
+    return ranking if selection_reason(fixed, profile, documents) else fixed
 
 
 def _reported_angle(
