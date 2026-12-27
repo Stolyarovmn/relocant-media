@@ -224,7 +224,8 @@ def _media_owner_backlog(db: sqlite3.Connection, now: str) -> dict[str, int]:
             counts["past_deadline"] += 1
         elif action == "owner_approval":
             counts["owner_approval"] += 1
-        elif type(attempts) is int and attempts >= (3 if phase in _OWNER_RETRY_PHASES else 2):
+        elif type(attempts) is int and attempts >= (
+                3 if phase in _OWNER_RETRY_PHASES or paused else 2):
             counts["attempts_exhausted"] += 1
         elif paused:
             counts["gemini_paused"] += 1

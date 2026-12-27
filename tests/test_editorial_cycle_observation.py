@@ -123,6 +123,8 @@ def test_media_owner_backlog_separates_waiting_and_exhausted_across_midnight():
             {"deadline_at": now}, {"owner_prepare_after": later},
             {"owner_prepare_attempts": 2, "owner_prepare_interrupted": "http_error_5xx",
              "owner_prepare_after": later, "owner_gemini_until": later},
+            {"owner_prepare_attempts": 2, "owner_gemini_until": later},
+            {"owner_prepare_attempts": 2, "owner_gemini_until": now},
             {"owner_prepare_attempts": 3, "owner_prepare_interrupted": "http_error_5xx"},
             {"lifecycle_root_raw_id": 1}, {"next_action": "prepare"}, {"private": True},
         ), start=1):
@@ -132,8 +134,8 @@ def test_media_owner_backlog_separates_waiting_and_exhausted_across_midnight():
             db.execute("INSERT INTO scheduler_run VALUES ('belgrade','material_lifecycle',?,?)",
                        (row["state"], json.dumps(row)))
         assert observation._media_owner_backlog(db, now) == {
-            "past_deadline": 1, "attempts_exhausted": 2, "owner_approval": 1,
-            "gemini_paused": 1, "retry_later": 1, "awaiting_check": 1,
+            "past_deadline": 1, "attempts_exhausted": 3, "owner_approval": 1,
+            "gemini_paused": 2, "retry_later": 1, "awaiting_check": 1,
         }
 
 

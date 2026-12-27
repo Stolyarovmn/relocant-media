@@ -890,6 +890,132 @@ def _quota_interruption(engine, task="independent_facts", seconds=21600, reject=
     assert result == {"prepared": 0, "blocked": 1}
 
 
+@pytest.mark.parametrize("first", ["short", "long", "server", "reject", "unknown", "changed",
+                                    "tamper", "expired_pause", "changed_after", "second_reject"])
+def test_last_owner_slot_after_repeated_outage_is_only_for_matching_reserve(engine, first):
+    from relocant_media.services.material_lifecycle import _read_record
+    from relocant_media.services.owner_review_prepare import paused_owner_draft
+
+    raw_id = _reserve_draft(engine)
+    if first == "server":
+        error = GeminiWorkerError("HTTP")
+        error.phase = "http_error_5xx"
+        error.server_delay = error.delay_within_30m = True
+        prepare_owner_decision_holds(
+            engine, InterruptedReview("independent_facts", error), _live, now=NOW)
+    else:
+        _quota_interruption(engine, "independent_utility",
+                            {"long": 1860, "unknown": 0}.get(first, 45), reject=first == "reject")
+    second = NOW + timedelta(minutes=32)
+    with Session(engine) as session, session.begin():
+        deadline = _read_record(session, raw_id).details["deadline_at"]
+        if first == "changed":
+            run = session.get(EditorialRun, raw_id)
+            run.outcome = {**run.outcome, "_extra": "new"}
+    quota = GeminiWorkerError("HTTP")
+    quota.phase = "http_error_429"
+    quota.quota = {"retry_seconds": 2100}
+    assert prepare_owner_decision_holds(
+        engine, InterruptedReview("independent_utility", quota, reject=first == "second_reject"),
+        _live, now=second,
+    ) == {"prepared": 0, "blocked": 1}
+    with Session(engine) as session, session.begin():
+        record = _read_record(session, raw_id)
+        if first == "tamper":
+            record.details = {**record.details, "owner_first_quota_version": "changed"}
+        if first == "changed_after":
+            run = session.get(EditorialRun, raw_id)
+            run.outcome = {**run.outcome, "_extra": "new"}
+    due = second + timedelta(minutes=35 if first == "expired_pause" else 5)
+    allowed = first in ("short", "long", "server")
+    assert paused_owner_draft(engine, due) == (raw_id if allowed else None)
+    assert not pending_owner_decision_holds(engine, now=second + timedelta(minutes=36))
+    reviewer = ReviewProvider()
+    assert prepare_owner_decision_holds(
+        engine, reviewer, _live, now=due, reserve_raw_id=raw_id, quota_reserve=True,
+    ) == {"prepared": int(allowed), "blocked": 0}
+    # Заглушка отвечает полной схемой, поэтому после короткой схемы есть повтор.
+    assert reviewer.calls == (["independent_facts"] * 2 + ["independent_utility"]
+                              if allowed else [])
+    assert paused_owner_draft(engine, due) is None
+    with Session(engine) as session:
+        state = lifecycle_state(session, raw_id, now=due)
+        assert state["deadline_at"] == deadline
+        assert state["owner_prepare_attempts"] == 2 + int(allowed)
+        assert state["next_action"] == ("owner_approval" if allowed else "owner_prepare")
+        assert not session.scalar(select(func.count()).select_from(Submission))
+
+
+@pytest.mark.parametrize("stop", ["repair", "facts", "utility", "coverage", "after_reject"])
+def test_initial_translation_and_coverage_retry_survive_worker_interruption(engine, stop):
+    raw_id = _reserve_draft(engine)
+    with Session(engine) as session, session.begin():
+        run = session.get(EditorialRun, raw_id)
+        original = run.outcome["draft"]
+        if stop != "coverage":
+            body = "Саопштено је да почињу радови."
+            run.outcome = {**run.outcome, "draft": {**original, "body": body}}
+            session.get(Post, run.post_id).body = body
+
+    class Interrupted(ReviewProvider):
+        def generate_json(self, **kwargs):
+            task = kwargs["task"]
+            payload = json.loads(kwargs["prompt"])
+            if task == "repair_draft":
+                self.calls.append(task)
+                assert payload["review_comments"][0]["role"] == "language_guard"
+                if stop != "repair":
+                    return json.dumps(original)
+            else:
+                response = json.loads(super().generate_json(**kwargs))
+                if task == "independent_facts":
+                    if stop == "coverage" and "coverage_correction" not in payload:
+                        response["facts_check"]["segments"][1]["text"] += " Дополнение."
+                        return json.dumps(response)
+                    if stop == "after_reject":
+                        return json.dumps({**response, "verdict": "reject"})
+                    if stop == "utility":
+                        return json.dumps(response)
+            error = GeminiWorkerError("HTTP")
+            error.phase = "http_error_5xx"
+            error.server_delay = error.delay_within_30m = True
+            raise error
+
+    for minute in (0, 30):
+        broken, audit = Interrupted(), []
+        assert prepare_owner_decision_holds(
+            engine, broken, _live, now=NOW + timedelta(minutes=minute), audit=audit.append,
+        ) == {"prepared": 0, "blocked": 1}
+        if stop == "coverage":
+            assert "facts_answer_retry" in [row["role"] for row in audit]
+            assert broken.calls == ["independent_facts"] * 3
+        else:
+            assert broken.calls[0] == "repair_draft"
+    due = NOW + timedelta(minutes=60)
+    assert pending_owner_decision_holds(engine, now=due) == (
+        [] if stop == "after_reject" else [raw_id])
+    with Session(engine) as session:
+        assert "_package" not in session.get(EditorialRun, raw_id).outcome
+
+    class Restored(ReviewProvider):
+        def generate_json(self, **kwargs):
+            if kwargs["task"] == "repair_draft":
+                self.calls.append(kwargs["task"])
+                return json.dumps(original)
+            assert json.loads(kwargs["prompt"])["package"]["outcome"]["draft"] == original
+            return super().generate_json(**kwargs)
+
+    restored = Restored()
+    if stop != "after_reject":
+        assert prepare_owner_decision_holds(engine, restored, _live, now=due) == {
+            "prepared": 1, "blocked": 0}
+        assert restored.calls == ([] if stop == "coverage" else ["repair_draft"]) + [
+            "independent_facts", "independent_facts", "independent_utility"]
+    with Session(engine) as session:
+        assert session.get(EditorialRun, raw_id).outcome["status"] == "human_review"
+        assert not session.scalar(select(func.count()).select_from(Submission))
+
+
 @pytest.mark.parametrize("task", ["independent_facts", "independent_utility"])
 @pytest.mark.parametrize("primary", [False, True])
 def test_quota_preserves_second_review_for_one_fresh_public_draft(engine, task, primary):
@@ -967,6 +1093,7 @@ def test_quota_does_not_open_unverified_drafts_or_extend_deadlines(engine, case)
     "idle", "after_packet", "unfinished", "busy", "additional", "no_access", "spent",
     "unavailable", "no_marker", "unclaimed", "provider_error", "settled", "omitted",
     "unsettled", "interrupted", "spent_packet", "empty_packet", "extra_packet",
+    "empty_omitted", "empty_paused", "empty_unstarted", "empty_queue_only",
 ])
 def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, monkeypatch, case):
     from relocant_media.ai.openai_responses import MIN_CALLS_TO_START, OpenAIResponsesProvider
@@ -979,13 +1106,17 @@ def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, m
     reviewer = ReviewProvider()
     checked = []
     packet = case in ("settled", "omitted", "unsettled", "interrupted", "spent_packet",
-                      "extra_packet", "empty_packet")
-    initial = {"after_packet": 10, "spent": 19, "unfinished": 1, "spent_packet": 19,
-               "empty_packet": 0}.get(case, 10 if packet else 0)
+                      "extra_packet") or case.startswith("empty_")
+    initial = {"after_packet": 10, "spent": 19, "unfinished": 1, "spent_packet": 19}.get(
+        case, 10 if packet and not case.startswith("empty_") else 0)
 
     def run(*args, **kwargs):
-        if case in ("unclaimed", "omitted"):
+        if case in ("unclaimed", "omitted", "empty_omitted"):
             kwargs["selection"].decisions[raw_id + 2] = "capacity"
+        if case == "empty_paused":
+            return {"status": "no_pending_candidates", "materials": [], "stop_reason": "quota"}
+        if case == "empty_unstarted":
+            return {"status": "no_pending_candidates", "materials": [], "not_started_count": 1}
         if not initial:
             return {"status": "provider_unavailable" if case == "unavailable"
                     else "no_pending_candidates", "materials": []}
@@ -1013,17 +1144,19 @@ def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, m
     monkeypatch.setattr(OpenAIResponsesProvider, "check_access", access)
     monkeypatch.setattr(OpenAIResponsesProvider, "generate_json", generate)
     report = server_cycle._process_hosted_gpt(
-        engine, 1, tmp_path, "test-key", current_only=case in ("additional", "extra_packet"),
+        engine, 1, tmp_path, "test-key",
+        current_only=case in ("additional", "extra_packet", "empty_queue_only"),
         owner_retry=case != "busy" and not packet, owner_cooldown=lambda: 0,
         owner_retry_after_packet=packet,
     )
-    assert checked == ([0] if case in ("idle", "provider_error", "no_access") else [])
+    assert checked == ([0] if case in ("idle", "provider_error", "no_access", "empty_packet")
+                       else [])
     assert "PRIVATE" not in str(report)
     assert len(report["materials"]) == int(bool(initial))
     assert report["model_calls"] == initial + report.get("owner_retry_calls", 0)
     with Session(engine) as session:
         data = _read_record(session, raw_id).details
-    if case in ("idle", "after_packet", "settled"):
+    if case in ("idle", "after_packet", "settled", "empty_packet"):
         assert report["owner_retry_offset"] == initial
         assert data["owner_prepare_attempts"] == 2 and data["next_action"] == "owner_approval"
         assert report["owner_retry_prepared"] == 1 and not report["owner_retry_blocked"]
