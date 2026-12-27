@@ -52,6 +52,7 @@ from relocant_media.services.material_lifecycle import (
     _read_record,
     _stamp,
     defer_interrupted_owner_review,
+    delivery_deadline,
     owner_preparation_due,
 )
 from relocant_media.services.native_map import bind_native_map_draft
@@ -106,6 +107,20 @@ def _missing_official_source(run: EditorialRun) -> bool:
         isinstance(d, dict) and d.get("ownership") == "official" for d in documents)
 
 
+def _still_missing_official(session: Session, run: EditorialRun) -> bool:
+    """Не повторяем ту же проверку до появления обязательного подтверждения."""
+    if not _missing_official_source(run):
+        return False
+    record = _read_record(session, run.raw_item_id)
+    if not record or record.details.get("raw_item_id") != run.raw_item_id:
+        return False
+    failures = record.details.get("owner_prepare_failures")
+    return isinstance(failures, dict) and any(
+        isinstance(f, dict) and f.get("reason") == "official_evidence_required"
+        for f in failures.values()
+    )
+
+
 def pending_owner_decision_holds(
     engine: Engine, *, now: datetime | None = None, quota_reserve: bool = False,
 ) -> list[int]:
@@ -135,12 +150,8 @@ def pending_owner_decision_holds(
                 return []
             query = query.where(EditorialRun.raw_item_id.in_(ids))
         rows = session.execute(query).all()
-        # Сохраняем исходный порядок внутри групп. Черновики без обязательного
-        # подтверждения остаются видимыми и не вытесняют проверяемые материалы.
-        return [
-            run.raw_item_id
-            for run, post, item, source_type in sorted(
-                rows, key=lambda row: _missing_official_source(row[0]))
+        eligible = [
+            run for run, post, item, source_type in rows
             if "_package" not in run.outcome
             and run.outcome.get("reason") in OWNER_DECISION_REASONS
             and isinstance(run.outcome.get("draft"), dict)
@@ -154,7 +165,16 @@ def pending_owner_decision_holds(
             ).action == "keep"
             and owner_preparation_due(session, run.raw_item_id, now=checked_at,
                                       quota_reserve=quota_reserve)
+            and not _still_missing_official(session, run)
         ]
+        # При равных сроках остаётся исходный порядок. Ожидание официального
+        # подтверждения не должно вытеснять готовые к проверке черновики.
+        def priority(run: EditorialRun) -> tuple[bool, datetime]:
+            deadline = delivery_deadline(session, run.raw_item_id)
+            return (_missing_official_source(run),
+                    deadline or datetime.max.replace(tzinfo=UTC))
+
+        return [run.raw_item_id for run in sorted(eligible, key=priority)]
 
 
 def _candidate_rows(
@@ -661,10 +681,13 @@ def _remember_owner_pause(
     if not run or _owner_version(run) != version:
         return
     if delayed and attempts == 1:
-        # После одного 5xx Gemini повторяет сам, как прежде.
-        record.details = {**data, "owner_first_5xx_version": version}
-        return
-    if attempts == 1:
+        # Если после паузы уже не хватит времени, вторая штатная попытка
+        # доступна резерву только во время паузы и для этой же версии.
+        data = {**data, "owner_first_5xx_version": version}
+        if _stamp(data["deadline_at"]) >= after + RESERVE_MIN_REMAINING:
+            record.details = data
+            return
+    elif attempts == 1:
         data = {**data, "owner_first_quota_version": version}
         if short_quota:
             record.details = data

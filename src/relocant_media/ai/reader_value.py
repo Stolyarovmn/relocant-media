@@ -531,11 +531,18 @@ def repair_format(
         refs = []
         for ref in brief.evidence_refs:
             query = ref.quote.translate(table)
-            if (ref.source_id, ref.url) != (doc.source_id, doc.url) or query not in folded:
+            if (ref.source_id, ref.url) != (doc.source_id, doc.url):
                 return ranking
+            if query not in folded:
+                # Модель заново открыла кавычки в середине длинной прямой речи.
+                # Берём только уникальный текст с начала следующего предложения.
+                if (not query.startswith('"') or len(query) < 41 or query[1:] not in folded
+                        or not re.search(r"[.!?]\s+$", folded[:folded.index(query[1:])])):
+                    return ranking
+                query = query[1:]
             start = folded.index(query)
             exact = body[start:start+len(query)]
-            if len(exact) < 8 or folded.count(query) != 1:
+            if len(exact) < 8 or folded.find(query, start+1) >= 0:
                 return ranking
             refs.append(ref.model_copy(update={"quote": exact}))
         brief = brief.model_copy(update={"evidence_refs": tuple(refs)})

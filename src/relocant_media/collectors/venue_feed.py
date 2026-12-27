@@ -297,6 +297,12 @@ def _article(
             if article:
                 for unwanted in article.select("script,style,nav,header,footer,aside,form"):
                     unwanted.decompose()
+                if source.id == "media_nova" and source.extraction.page_text:
+                    # Внутри статьи Nova вставляет карточки других новостей.
+                    # Обычные ссылки, абзацы и подзаголовки самой статьи сохраняем.
+                    for card in article.select("article.related-news-block"):
+                        if card.select_one("a[href] h3.title"):
+                            card.decompose()
                 body = article.get_text(" ", strip=True)
                 break
     body = BeautifulSoup(body, "html.parser").get_text(" ", strip=True)

@@ -16,6 +16,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.citation_guidance import public_article
+from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.models import EvidenceDocument, RankingResult
 from relocant_media.ai.provider import StructuredAIProvider
 from relocant_media.ai.rejection_review import RejectionReview, audit_rejection
@@ -185,6 +186,9 @@ class MaterialLifecycleRuntime:
                 core.after_error(
                     session, raw_id, error_type, now=self._time(), channel=channel,
                     fallback_on_audit_error=fallback_on_audit_error,
+                    primary_5xx=(channel == "primary" and isinstance(error, GeminiWorkerError)
+                                 and error.phase == "http_error_5xx" and not error.quota
+                                 and error.transient_http is True and error.server_delay is False),
                 )
             state = self._state(session, raw_id)
             session.commit()

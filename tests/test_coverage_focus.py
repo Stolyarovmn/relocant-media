@@ -81,6 +81,47 @@ def sports():
         "event": p.event.model_copy(update={"documents": (doc,)})})
 
 
+def test_disputed_detail_repeated_once_is_rewritten_without_losing_the_main_story():
+    p = sports()
+    provider = Provider()
+    facts, utility = reviews(hold=True)
+    check = facts_check_for(p.model_dump(mode="json"))
+    body = check["segments"][1]
+    body["text"], side = body["text"].split(". ")
+    body["text"] += ". "
+    check["segments"].append(dict(field="body", text=side, assessment="unsupported",
+                                  claim_ids=["c2"], citations=[]))
+    facts.update(facts_check=check)
+    main = dict(title="«Партизан» остался в зоне плей-ин",
+                body="После 19-го тура «Партизан» остался в зоне плей-ин.", claim_ids=["c1"])
+    provider.responses = [facts, utility, p.outcome.draft.model_dump(mode="json"), main, *reviews()]
+    result = review_with_repairs(p, provider, lambda: documents(p))
+    assert [c["task"] for c in provider.calls] == [
+        "independent_facts", "independent_utility", "repair_draft", "repair_draft",
+        "independent_facts", "independent_utility"]
+    payload = json.loads(provider.calls[3]["prompt"])
+    assert payload["disputed_parts"] == [{"field": "body", "text": side, "claim_ids": ["c2"]}]
+    assert payload["review_comments"][-1]["reason"] == "disputed_text_repeated"
+    assert result.outcome.draft.claim_ids == ("c1",)
+    assert all(r.verdict == "approve" for r in result.reviews)
+
+
+def test_running_event_name_is_translated_before_both_reviews():
+    from relocant_media.domain.draft_language import draft_language_reason
+
+    p = sports()
+    draft = p.outcome.draft.model_copy(update={"title": "В Белграде завершили новогоднюю трку"})
+    p = p.model_copy(update={"outcome": p.outcome.model_copy(update={"draft": draft})})
+    assert draft_language_reason(draft.title, draft.body)
+    provider = Provider()
+    corrected = {**draft.model_dump(mode="json"), "title": "В Белграде прошёл новогодний забег"}
+    provider.responses = [corrected, *reviews()]
+    result = review_with_repairs(p, provider, lambda: documents(p))
+    assert [c["task"] for c in provider.calls] == [
+        "repair_draft", "independent_facts", "independent_utility"]
+    assert result.outcome.draft.title.endswith(corrected["title"])
+
+
 @pytest.mark.parametrize("limit", [1, 2])
 def test_repair_cannot_replace_round_analysis_with_derby_announcement(limit):
     p = sports()

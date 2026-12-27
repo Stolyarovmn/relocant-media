@@ -1,5 +1,14 @@
 """Сужение новости до подтверждённой темы без изменения вердиктов по фактам."""
-from relocant_media.ai.models import ClaimSet, RankingResult, SelectionBrief, VerificationResult
+import re
+
+from relocant_media.ai.models import (
+    ClaimSet,
+    RankingResult,
+    RussianDraft,
+    SelectionBrief,
+    VerificationResult,
+)
+from relocant_media.domain.draft_language import normalize_route_names
 
 TOPIC_NOTE = (
     "\nВ other_topic_ids перечисли только идентификаторы утверждений о совершенно "
@@ -17,6 +26,21 @@ class ScopedClaims(ClaimSet):
 
 class ScopedVerification(VerificationResult):
     other_topic_ids: tuple[str, ...] = ()
+
+
+def route_draft[Draft: RussianDraft](
+    draft: Draft, claims: ClaimSet, supported: set[str], category: str,
+) -> Draft:
+    """Не трогаем утверждения и цитаты, исправляем только новый текст до ревью."""
+    if category != "transport" or not re.search("[ђћ]", draft.title + draft.body):
+        return draft
+    ids = set(draft.claim_ids) & supported
+    names = {name for c in claims.claims if c.claim_id in ids for ref in c.citations
+             for name in re.findall(r"\b[A-ZČĆŽŠĐ][a-zčćžšđ]{3,45}\b", ref.quote)}
+    return draft.model_copy(update={
+        "title": normalize_route_names(draft.title, names),
+        "body": normalize_route_names(draft.body, names),
+    })
 
 
 def _spans(body: str, quote: str) -> range | None:
@@ -42,18 +66,24 @@ def keep_topic(category: str) -> str:
         instruction += (
             " Назови автора прогноза и отличай прогноз от результата. Не превращай обзор "
             "турнира в анонс следующей встречи. Названия клубов передавай по-русски как "
-            "имена собственные. Слово «дерби» среднего рода."
+            "имена собственные. Слово «дерби» среднего рода. Сербское trka передавай "
+            "по смыслу как забег или гонку, в том числе в названии."
         )
     return instruction
 
 
 def central_claims(
     ranking: RankingResult, claims: ClaimSet, supported: set[str], body: str,
+    *, repair: bool = False,
 ) -> set[str]:
     """Только существенные проверенные факты с общей дословной цитатой отбора."""
     selection = ranking.selection
-    if (not selection or selection.rubric_id != "city_life"
-            or ranking.category not in {"sport", "culture", "city"}):
+    if not selection:
+        return set()
+    allowed = {"city_life": {"sport", "culture", "city"}}
+    if repair:
+        allowed.update(city_changes={"city", "transport"}, weekend={"events"})
+    if ranking.category not in allowed.get(selection.rubric_id, set()):
         return set()
     body = " ".join(body.split())
     focus = [span for ref in selection.evidence_refs if (span := _spans(body, ref.quote))]

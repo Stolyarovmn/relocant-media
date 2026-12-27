@@ -28,6 +28,7 @@ from relocant_media.ai.claim_scope import (
     ScopedVerification,
     central_claims,
     keep_topic,
+    route_draft,
     separate_topic,
 )
 from relocant_media.ai.gemini_process import GeminiWorkerError
@@ -383,6 +384,10 @@ class EditorialPipeline:
             )
             if not (reader_report or evergreen or source_update):
                 ranking = repair_club_quotes(ranking, profile, documents)
+                if (article is not None and ranking.should_process and expected_category is None
+                        and selection_reason(ranking, profile, documents)
+                        == "selection_ungrounded_evidence"):
+                    ranking = repair_format(ranking, profile, documents)
             reason = (selection_reason(ranking, profile, documents, evergreen=evergreen)
                       if ranking.should_process else None)
             corrections = []
@@ -423,6 +428,9 @@ class EditorialPipeline:
                     "и короткий непрерывный фрагмент из его evidence.body. Сохрани исходные "
                     "язык, алфавит и знаки препинания. Перевод, пересказ, заголовок "
                     "и цитата из другого документа не пройдут проверку."
+                    " Не собирай фразу из подлежащего одного предложения и сказуемого другого. "
+                    "Достаточно одной точной цитаты о главном событии. Не включай "
+                    "второстепенную деталь, если её не получается подтвердить дословно."
                 )
             # Запросы независимы. Во втором запросе модель не видит первую категорию.
             compatible = [r.id for r in profile.rubrics if ranking.category in r.categories]
@@ -729,11 +737,13 @@ class EditorialPipeline:
                 "границы. Форму «было → стало» используй только для фактов, подтверждённых "
                 "текстом текущего источника. Не додумывай прежние условия."
             )
-        draft = self._ask_draft(draft_payload, style)
+        draft = route_draft(self._ask_draft(draft_payload, style), claims,
+                            supported_claim_ids, ranking.category)
         if draft_language_reason(draft.title, draft.body) is not None:
             draft = self._ask_draft(
                 {**draft_payload, "correction": DRAFT_LANGUAGE_RETRY_NOTE}, style,
             )
+            draft = route_draft(draft, claims, supported_claim_ids, ranking.category)
         if (not set(draft.claim_ids).issubset(supported_claim_ids)
                 or (anchors and anchors.isdisjoint(draft.claim_ids))):
             return EditorialOutcome(
