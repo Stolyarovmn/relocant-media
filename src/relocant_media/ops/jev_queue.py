@@ -29,7 +29,7 @@ from relocant_media.services.material_lifecycle import _owner_reviews
 from relocant_media.services.media_queue import close_screened
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 
-_VERSION = 4
+_VERSION = 5
 
 
 def _fingerprint(source: str, key: int, title: str, lead: str) -> str:

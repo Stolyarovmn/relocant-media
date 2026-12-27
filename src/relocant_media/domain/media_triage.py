@@ -238,10 +238,29 @@ def _roots(text: str) -> set[str]:
             if len(word) >= 3 and word not in _STOP and not word.isdigit()}
 
 
+def voting_access(text: str) -> bool:
+    """В нормализованном тексте есть условия доступа к голосованию для жителей."""
+    if re.search(r"\b(?:zatvorena (?:su )?biralista|biralista zatvorena|"
+                 r"zavrseno (?:je )?glasanje)\b", text) and re.search(
+                     r"\b(?:broj\w* (?:se )?glasov|rezultat\w* izbor)", text):
+        return False
+    return bool(
+        re.search(r"\b(?:glasanj\w* van birack\w* mesta|glasanj\w* od kuce)\b", text)
+        or re.search(
+            r"\b(?:premest|izmest|preselj|prebac|promenj|izmenj)\w* (?:\w+ ){0,4}"
+            r"(?:birack\w* mest|biralist)", text,
+        )
+        or re.search(r"\b(?:birack\w* mest\w*|biralist\w*) (?:\w+ ){0,3}"
+                     r"(?:premest|izmest|preselj|prebac)", text)
+        or (re.search(r"\b(?:glasaj|glasat|birac|biralist)", text)
+            and re.search(r"\b(?:nov|izmenjen|promenjen)\w* (?:su )?(?:adres|lokacij)", text))
+    )
+
+
 def _service(title: str, text: str) -> bool:
     medical = (re.search(r"\b(?:dom zdravlja|ambulant|bolnic)", text)
                and re.search(r"\b(?:zatvor|premesten|pacijent|dezurstv)", title))
-    return bool(medical or _SERVICE.search(title))
+    return bool(medical or _SERVICE.search(title) or voting_access(text))
 
 
 def _topics(texts: dict[int, tuple[str, str]]) -> dict[int, int]:

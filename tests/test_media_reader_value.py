@@ -12,7 +12,7 @@ from relocant_media.ai.models import (
     RussianDraft,
 )
 from relocant_media.ai.pipeline import EditorialPipeline
-from relocant_media.ai.reader_value import recover_selection, repair_format
+from relocant_media.ai.reader_value import reader_passages, recover_selection, repair_format
 from relocant_media.ai.rejection_review import audit_rejection
 from relocant_media.ai.selection import selection_reason
 from relocant_media.domain.city_profile import load_city_profile
@@ -36,6 +36,61 @@ def reject(category="city"):
     return _ranking(category).model_copy(update={
         "should_process": False, "relevance": .2, "rationale": "Прежнее решение без доказательств.",
     })
+
+
+LEADERS = article(
+    title="Pregled na polovini Evrolige",
+    body=("Polovina regularnog dela Evrolige posle 19 odigranih kola. "
+          + "Još iz lige. " * 100
+          + "Prva dva mesta drže igrači iz Beograda. Prvi asistent Evrolige je "
+          "Igrač A (Partizan) sa 7,2 dodavanja. Prati ga Igrač B (Crvena zvezda) "
+          "sa 6,4 asistencije."),
+)
+
+
+def test_league_table_requires_new_local_result_and_original_evidence():
+    quotes = reader_passages(LEADERS, PROFILE)
+    assert len(quotes) == 2 and "Prvi asistent" in quotes[-1]
+    assert all(q in LEADERS.body for q in quotes)
+    result = recover_selection(reject("sport"), PROFILE, (LEADERS,), [], NOW)
+    assert result and result.selection and result.category == "sport"
+    assert [c.quote for c in result.selection.evidence_refs] == quotes
+    for category in ("politics", "culture"):
+        assert recover_selection(reject(category), PROFILE, (LEADERS,), [], NOW) is None
+    history = [{"title": "Евролига", "body": "Баскетболисты из Белграда лидируют по передачам"}]
+    assert recover_selection(reject("sport"), PROFILE, (LEADERS,), history, NOW) is None
+    later = NOW + timedelta(days=1)
+    assert recover_selection(reject("sport"), PROFILE, (LEADERS,), [], later) is None
+
+
+@pytest.mark.parametrize("before,after", [
+    ("Crvena zvezda", "Partizan"), ("Partizan", "Real"), ("asistencije", "poena"),
+    ("Prva dva mesta drže", "Prva dva mesta ne drže"), ("19 odigranih kola", "najave"),
+    ("Prvi asistent", "Možda prvi asistent"), ("Prati ga", "Nekad ga je pratio"),
+    ("Polovina", "Sponzorisani tekst. Polovina"),
+])
+def test_incidental_club_or_speculation_does_not_recover(before, after):
+    doc = LEADERS.model_copy(update={"body": LEADERS.body.replace(before, after)})
+    assert reader_passages(doc, PROFILE) == []
+    assert recover_selection(reject("sport"), PROFILE, (doc,), [], NOW) is None
+
+
+@pytest.mark.parametrize("body", [
+    "Бирачка места су премештена у нову школу на подручју општине.",
+    "Stanari mogu da glasaju na izmenjenim lokacijama u opštini.",
+    "Komisija je usvojila novo uputstvo za glasanje van biračkog mesta.",
+    "Meštani Obrenovca međusobno pomažu u sanaciji domova.",
+])
+def test_concrete_action_is_a_hint_only_even_in_a_political_story(body):
+    doc = article(title="Izbori u Srbiji", body=body)
+    assert reader_passages(doc, PROFILE) == [body]
+    assert recover_selection(reject("politics"), PROFILE, (doc,), [], NOW) is None
+
+
+def test_turnout_summary_after_closure_does_not_revive_old_instructions():
+    doc = article(title="Zatvorena birališta, broje se glasovi",
+                  body="Izlaznost do 18 sati. Biračka mesta su premeštena jutros.")
+    assert not reader_passages(doc, PROFILE)
 
 
 POINTS = article(
