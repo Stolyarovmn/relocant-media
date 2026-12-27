@@ -14,7 +14,7 @@ from relocant_media.ai.audience_policy import profile_audience_policy, selection
 from relocant_media.ai.citation_guidance import bind_citation_source, public_article
 from relocant_media.ai.models import EvidenceDocument, RankingResult, SelectionCitation
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
-from relocant_media.ai.reader_value import reader_passages
+from relocant_media.ai.reader_value import club_statement, reader_passages
 from relocant_media.domain.audience import local_reader_interest
 from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import freshness_decision
@@ -304,6 +304,8 @@ def audit_rejection(
     if profile.city_id == "belgrade" and profile.geography.allow_country_scope:
         payload["selection_calendar"] = selection_calendar(profile, documents, now)
     focus = reader_passages(article, profile) if article else []
+    if not article and len(documents) == 1 and ranking.category == "sport":
+        focus = club_statement(documents[0], profile)
     if focus:
         payload["reader_passages"] = focus
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
