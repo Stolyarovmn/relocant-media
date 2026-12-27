@@ -124,6 +124,35 @@ def test_roster_confirmation_requires_a_named_answer_from_the_right_club(change)
     assert not recover_selection(reject("sport"), PROFILE, (doc, ROSTER), [], NOW)
 
 
+@pytest.mark.parametrize(("category", "rubric", "allowed"), [
+    ("sport", "city_life", True), ("economy", "city_changes", True),
+    ("events", "weekend", True), ("politics", "city_changes", False),
+    ("economy", "city_life", False),
+])
+def test_repairing_club_markup_preserves_category_and_checks_rubric(category, rubric, allowed):
+    sentences = (
+        "Prihod je 12.345 evra.", "Troškovi su 9.300 evra.",
+        "Prodato je 1.500 ulaznica.", "Sledeći meč je 12. januara.",
+    )
+    doc = ROSTER.model_copy(update={"body": " ".join(sentences).replace(".", r"\.")})
+    rank = recover_selection(reject("sport"), PROFILE, (ROSTER,), [], NOW)
+    refs = tuple(rank.selection.evidence_refs[0].model_copy(update={"quote": q})
+                 for q in sentences)
+    brief = rank.selection.model_copy(update={"rubric_id": rubric, "evidence_refs": refs})
+    old = rank.model_copy(update={"selection": brief, "category": category, "confidence": 0.91})
+    fixed = repair_club_quotes(old, PROFILE, (doc,))
+    if not allowed:
+        assert fixed is old
+        return
+    assert fixed.category == category and fixed.selection.rubric_id == rubric
+    assert fixed.confidence == 0.6 and selection_reason(fixed, PROFILE, (doc,)) is None
+    assert [r.quote for r in fixed.selection.evidence_refs] == [
+        q.replace(".", r"\.") for q in sentences]
+    assert repair_club_quotes(old, PROFILE, (doc, ROSTER)) is old
+    altered = doc.model_copy(update={"body": doc.body.replace("345", "350")})
+    assert repair_club_quotes(old, PROFILE, (altered,)) is old
+
+
 @pytest.mark.parametrize("case", ["valid", "number", "punctuation", "foreign", "wrong_id",
                                   "other_url", "duplicate", "unchanged", "long", "different_word"])
 def test_club_escaping_is_restored_only_for_verbatim_unique_evidence(case):
