@@ -18,7 +18,7 @@ from relocant_media.ai.selection import selection_reason
 from relocant_media.domain.city_profile import CityEditorialProfile
 from relocant_media.domain.freshness import freshness_decision
 from relocant_media.domain.media_story import film_portrait
-from relocant_media.domain.media_triage import _clean
+from relocant_media.domain.media_triage import _DISTRICT, _clean
 from relocant_media.domain.policy import AUTO_PUBLISH_CATEGORIES, BORDERLINE_CONFIDENCE
 
 RECOVERY = "Пересмотр читательской ценности. "
@@ -101,6 +101,71 @@ def reader_passages(
         return []
     found = _reported_angle(article, profile)
     return found[1] if found else []
+
+
+def _civic_candidate(original: RankingResult, title: str, body: str) -> bool:
+    # Сопутствующее «не входить в зону» не отрицает открытие приёмных пунктов.
+    # Проверяем отрицание самого результата и явные возражения против публикации.
+    if original.category not in {"city", "schools"} or re.search(
+        r"реклам|устар|дубликат|дубль|повтор публикации|уже (?:сообщал|писал)|"
+        r"уже (?:выш\w*|опубликован\w*) в (?:нашем )?канале|"
+        r"(?:\bid|№)\s*[:=#]?\s*\d+", original.rationale, re.I,
+    ):
+        return False
+    return not re.search(
+        r"\b(?:pr tekst|sponzoris\w*|reklamni tekst|placeni tekst|promo kod|"
+        r"otkaz\w*|odlozen\w*|demant\w*|ispravk\w*|nece|"
+        r"(?:ne|nije|nisu|nismo|nema|netacno|planira\w*)\b.{0,34}\b(?:otvor|prijav|vracen|smesten|"
+        r"podel|zavrs|pristup|uspostav)\w*)\b",
+        title + " " + _clean(body[:1560]),
+    )
+
+
+def _civic_angle(title: str, lead: str, category: str) -> _Angle | None:
+    """Новая процедура или измеримый результат для конкретной группы жителей."""
+    if category == "schools" and _all(
+        title, r"\b(?:esdnevnik|elektronsk\w* dnevnik)", r"\bpristup",
+    ) and _all(
+        lead, r"\bministarstvo prosvete\b", r"\besdnevnik", r"\bpripreme\b.{0,90}\bzavrsene\b",
+        r"\bpristup\w*.{0,65}\bpostepeno\b", r"\bnajpre\b.{0,24}\bdirektori skola\b",
+        r"\bnastavnic\w*\b", r"\bdo kraja (?:ove sedmice|(?:ovog )?meseca|januara|"
+        r"februara|marta|aprila|maja|juna|jula|avgusta|septembra|oktobra|novembra|decembra)\b",
+    ):
+        return _Angle("city_changes", "country", "understanding", "Семьи школьников Сербии",
+            "Разобраться в очерёдности восстановления доступа к электронному дневнику.",
+            "Министерство описало порядок доступа для сотрудников школ. Сроки для родителей "
+            "проверить отдельно.",
+            (r"дневник|esdnevnik", r"доступ|восстанов", r"директор|учител|педагог"))
+    if category != "city" or not _DISTRICT.search(title) or not _DISTRICT.search(lead):
+        return None
+    if (_all(title, r"\bpunkt\w*", r"\bprijav\w* stet")
+            and _all(lead, r"\b(?:opstin\w*|gradsk\w+ uprav\w*)\b",
+                     r"\b(?:objavi|saopsti)\w*", r"\botvoren\w* (?:(?:\d+|dva|tri) )?punkt",
+                     r"\b(?:prijav\w*|evidentir\w*) stet", r"\bu (?:zgradi|prostorijama|ulici) ",
+                     r"\b\d{1,2} (?:januar|februar|mart|april|maj|jun|jul|avgust|"
+                     r"septemb|oktob|novemb|decemb)")):
+        return _Angle("city_changes", "city", "action", "Жители пострадавшего района",
+            "Проверить, где и когда можно сообщить об ущербе.",
+            "Муниципалитет назвал место и дату работы пунктов приёма заявлений.",
+            (r"ущерб|поврежден", r"пункт|при[её]м заяв|подать заяв|сообщить об"))
+    if (_all(title, r"\b(?:zivotinj|pasa|macak)", r"\b(?:spasav|smesten|vracen|zbrin)")
+            and _all(lead, r"\b(?:veterin|prihvatilist|azil)\w*", r"\b\d+ (?:pasa|macak)",
+                     r"\bvracen\w* vlasnic\w*", r"\bsmesten\w* u privremene domove\b")):
+        return _Angle("city_life", "city", "connection", "Владельцы животных и волонтёры",
+            "Узнать, как в районе организовали помощь питомцам.",
+            "Сообщается о возврате животных владельцам и размещении во временных домах.",
+            (r"животн|питомц|собак|кош(ек|к)", r"вернул|возвращен|передерж|временн\w+ дом"))
+    if (_all(title, r"\b(?:klub|fk|udruzenj\w*|fondacij\w*|crveni krst)\b", r"\bpomoc")
+            and _all(lead, r"\bporodic\w*", r"\b(?:volonter|klub|udruzenj|fondacij|crven\w+ krst)",
+                     r"\bpodel(?:io|ila|ili|jeno)\b (?:preko |vise od |oko )?\d+ "
+                     r"(?:tih )?(?:paket\w*|ton[aeu]?) pomoci\b",
+                     r"\b(?:hran[aeiu]|higijen|odec|vod[aeiu])\w*")):
+        return _Angle("city_life", "city", "connection", "Жители района и волонтёры",
+            "Узнать, какая помощь уже дошла до семей и кто её передал.",
+            "Организаторы указали объём фактически розданной помощи семьям.",
+            (r"разда[лн]|выда[лн]|переда[лн]|распредел|получил",
+             r"тонн|пакет|набор", r"помощ|продукт"))
+    return None
 
 
 def _angle(title: str, lead: str, category: str, today: bool) -> _Angle | None:
@@ -250,6 +315,7 @@ def recover_selection(
                  r"скрытая реклама|спонсорск|персональн", original.rationale.casefold()):
         return None
     title = _clean(article.title)
+    civic = _civic_candidate(original, title, article.body)
     zone = ZoneInfo(profile.timezone)
     today = article.published_at.astimezone(zone).date() == now.astimezone(zone).date()
     quotes = []
@@ -266,6 +332,8 @@ def recover_selection(
                      r"nije usvojen\w*|nece biti|otkazan\w*)", lead):
             return None
         angle = _angle(title, lead, original.category, today)
+        if angle is None and civic:
+            angle = _civic_angle(title, lead, original.category)
         if angle:
             break
     if (angle is None and original.category in {"culture", "sport"} and today

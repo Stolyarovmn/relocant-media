@@ -38,8 +38,32 @@ def reject(category="city"):
     })
 
 
-def test_disputed_item_still_needs_facts_and_owner():
-    doc = article()
+POINTS = article(
+    title="У Обреновцу отворена два пункта за пријаву штете",
+    body=("Општина Обреновац објавила је да ће 4. јануара у згради општине бити "
+          "отворена два пункта где грађани могу да пријаве штету. Не улазите у зону."),
+)
+PETS = article(
+    title="Spasavanje životinja u Bariču",
+    body=("U Bariču je kroz punkt veterinara prošlo 60 pasa. Neki su vraćeni vlasnicima, "
+          "a ostali su smešteni u privremene domove. Jedan pas nije čipovan."),
+)
+RELIEF = article(
+    title="Klub iz Čukarice organizuje pomoć porodicama",
+    body=("Klub sa Čukarice je pomogao porodicama. " + "Izveštaj organizatora. "*34
+          + "Podelili su hranu ne samo članovima kluba. Volonteri su podelili 50 "
+          "paketa pomoći porodicama."),
+)
+SCHOOLS = article(
+    title="Ministarstvo o pristupu elektronskom dnevniku",
+    body=("Ministarstvo prosvete je saopštilo da su pripreme za esDnevnik završene. "
+          "Pristup će biti vraćen postepeno. Najpre direktori škola, a do kraja februara "
+          "i nastavnici."),
+)
+
+
+@pytest.mark.parametrize("doc", [article(), POINTS, PETS, RELIEF])
+def test_disputed_item_still_needs_facts_and_owner(doc):
     claim = _claims().claims[0]
     ref = claim.citations[0].model_copy(update={
         "source_id": doc.source_id, "url": doc.url, "quote": doc.body,
@@ -60,6 +84,91 @@ def test_disputed_item_still_needs_facts_and_owner():
                                  else PublicationStatus.BLOCKED)
         assert ("draft" in provider.calls) == supported
         assert provider.calls.count("claims") == provider.calls.count("verify") == 1
+
+
+@pytest.mark.parametrize(("doc", "category", "rubric", "known"), [
+    (POINTS, "city", "city_changes", "В общине открыли пункты приёма заявлений об ущербе."),
+    (PETS, "city", "city_life", "Собак вернули владельцам и устроили на передержку."),
+    (RELIEF, "city", "city_life", "Клуб передал 50 наборов продуктов семьям."),
+    (SCHOOLS, "schools", "city_changes", "Директорам восстановят доступ к дневнику."),
+])
+def test_distinct_result_for_residents_preserves_category_and_checks_history(
+    doc, category, rubric, known,
+):
+    decision = reject(category)
+    args = (decision, PROFILE, (doc,))
+    rank = recover_selection(*args, [{"body": "Начался обход домов. Собирают деньги."}], NOW)
+    assert rank and rank.should_process and rank.category == category
+    assert rank.selection.rubric_id == rubric
+    assert rank.selection.locality == ("country" if category == "schools" else "city")
+    assert selection_reason(rank, PROFILE, (doc,)) is None
+    assert all(ref.quote in doc.body for ref in rank.selection.evidence_refs)
+    if doc == RELIEF:
+        assert len(rank.selection.evidence_refs) == 2
+        assert "50 paketa" in rank.selection.evidence_refs[-1].quote
+    assert not recover_selection(*args, [{"title": known}], NOW)
+    assert not recover_selection(*args, None, NOW)
+    assert not recover_selection(reject("law"), PROFILE, (doc,), [], NOW)
+    for why in ("Повтор поста ID 25", "Материал уже опубликован в нашем канале",
+                "Рекламный материал", "Дубль"):
+        assert not recover_selection(decision.model_copy(update={"rationale": why}),
+                                     PROFILE, (doc,), [], NOW)
+
+
+@pytest.mark.parametrize(("doc", "before", "after"), [
+    (POINTS, "отворена", "нису отворена"),
+    (POINTS, "4. јануара", "ускоро"),
+    (POINTS, "згради", "општини"),
+    (PETS, "vraćeni", "nisu vraćeni"),
+    (PETS, "privremene domove", "azil"),
+    (PETS, "U Bariču", "U Novom Sadu"),
+    (RELIEF, "50 paketa", "nekoliko paketa"),
+    (RELIEF, "podelili 50", "spremili 50"),
+    (RELIEF, "Klub sa", "PR tekst. Klub sa"),
+    (SCHOOLS, "pripreme", "tehničke probe"),
+    (SCHOOLS, "završene", "nisu završene"),
+    (SCHOOLS, "do kraja februara", "kasnije"),
+])
+def test_civic_recovery_requires_attribution_stage_and_actual_result(doc, before, after):
+    assert before in doc.body
+    changed = doc.model_copy(update={"body": doc.body.replace(before, after)})
+    decision = reject("schools" if doc == SCHOOLS else "city")
+    assert not recover_selection(decision, PROFILE, (changed,), [], NOW)
+
+
+def test_school_access_groups_one_notice_with_both_sources_and_protects_updates():
+    first = ("Ministarstvo prosvete javlja da su pripreme za esDnevnik završene. "
+             "Pristup će se vraćati postepeno. Najpre će direktori škola imati pristup "
+             "esDnevniku kroz postupak provere identiteta i lične potvrde elektronskog naloga. "
+             "Do kraja ove sedmice dobiće uputstva za samostalni rad sa dokumentacijom. ")
+    last = ("Najkasnije do kraja februara 2027. godine svi nastavnici pristupe elektronskom "
+            "dnevniku i unesu ocene i druge podatke o učenicima za prethodni period. "
+            "Zatim će roditelji dobiti detaljne informacije o načinu korišćenja portala. "
+            "Školski koordinatori organizuju pojedinačne sastanke osoblja u zgradi svake "
+            "ustanove. Za pitanja o tehničkim postupcima dostupna je posebna služba podrške. "
+            "Nadležni objašnjavaju pravila i raspored preuzimanja opreme po odeljenjima.")
+    a = EventCandidate(1, "media_danas", "https://danas.rs/vesti/a",
+                       "Ministarstvo o pristupu elektronskom dnevniku za nastavnike "
+                       "do kraja februara", first + last, NOW)
+
+    def version(body=first + last, limit="februara", delay=5):
+        return EventCandidate(2, "media_nova", "https://nova.rs/vesti/b",
+            "Ministarstvo o esDnevniku, pristup nastavnicima do kraja " + limit, body,
+            NOW - timedelta(minutes=delay))
+
+    b = version("Vesti iz škola. " + first + last)
+    assert Story(a).matches(Story(b)) and Story(b).matches(Story(a))
+    docs = tuple(article(title=item.title, body=item.body, source_id=item.source_id,
+                         url=item.url) for item in (a, b))
+    grouped = recover_selection(reject("schools"), PROFILE, docs, [], NOW)
+    assert grouped and {r.source_id for r in grouped.selection.evidence_refs} == {
+        a.source_id, b.source_id}
+    for other in (version(limit="marta"), version(delay=61),
+                  version(first + last.replace("2027", "2028")),
+                  version(first.replace("direktori", "roditelji") + last),
+                  version(first + last + " Rok je odložen.")):
+        assert not Story(a).matches(Story(other))
+        assert not Story(other).matches(Story(a))
 
 
 @pytest.mark.parametrize("change", [

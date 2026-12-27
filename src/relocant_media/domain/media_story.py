@@ -106,6 +106,26 @@ class Story:
                 _CHANGE.findall(self.title + " " + self.body))
 
     @cached_property
+    def school_access(self) -> tuple[str, str, frozenset[str]] | None:
+        """Два дословных условия одного сообщения министерства, включая срок и адресата."""
+        if not re.search(r"\b(?:esdnevnik|elektronsk\w* dnevnik)", self.title):
+            return None
+        text = self.title + " " + self.body
+        if (not re.search(r"\bministarstvo prosvete\b", self.body[:600])
+                or _CORRECTION.search(text)
+                or re.search(r"\b(?:odloz|produz|promenjen|pomer|otkaz|nece|umesto roka|"
+                             r"nije zavrs|nisu zavrs|bez pristupa|demant)", text)):
+            return None
+        first = re.search(r"\bnajpre ce direktori skola imati pristup esdnevniku\b"
+                          r"(?: \w+){8}", self.body)
+        last = re.search(r"\bnajkasnije do kraja \w+ 20\d\d godine svi nastavnici "
+                         r"pristupe elektronskom dnevniku\b(?: \w+){10}", self.body)
+        if not first or not last:
+            return None
+        return (first[0], last[0], frozenset(re.findall(
+            r"\bdo (?:kraja|pocetka) (?:(?:ove|ovog|drugog|prvog|sledeceg) )?\w+", text)))
+
+    @cached_property
     def family_custom(self) -> str | None:
         """Объяснения одного семейного обычая. Отдельные мероприятия не объединяем."""
         name = re.search(r"\b(detinjci|materice|oci)\b", self.title)
@@ -158,6 +178,15 @@ class Story:
             return False
         if self.family_custom and self.family_custom == other.family_custom:
             return True
+        if self.school_access or other.school_access:
+            return (self.school_access == other.school_access and shared >= 4
+                    and abs(a.published_at - b.published_at) <= timedelta(hours=1)
+                    and self.numbers == other.numbers
+                    and self.details[:3] == other.details[:3]
+                    and event_dates(self.raw, a.published_at.year)
+                    == event_dates(other.raw, b.published_at.year)
+                    and len(self.terms & other.terms) >= max(
+                        60, .90 * min(len(self.terms), len(other.terms))))
         if (shared >= 4 and film_portrait(self.title, self.body)
                 and film_portrait(other.title, other.body)):
             # У двух интервью могут совпасть и актёр, и фильм. Требуем одинаковую
