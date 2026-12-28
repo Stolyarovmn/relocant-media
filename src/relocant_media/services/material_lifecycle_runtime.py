@@ -16,7 +16,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from relocant_media.ai.citation_guidance import public_article
-from relocant_media.ai.gemini_process import GeminiWorkerError
+from relocant_media.ai.gemini_process import GeminiCallTimeout, GeminiWorkerError
 from relocant_media.ai.models import EvidenceDocument, RankingResult
 from relocant_media.ai.provider import StructuredAIProvider
 from relocant_media.ai.rejection_review import RejectionReview, audit_rejection
@@ -183,8 +183,26 @@ class MaterialLifecycleRuntime:
                         and source.ownership in {"official", "media"}
                         and _registered_public(raw, source, _registry().get(source.id)),
                     )
+                reviewed_delay = None
+                if channel == "primary":
+                    if isinstance(error, GeminiCallTimeout):
+                        reviewed_delay = core.RETRY_DELAY
+                    elif isinstance(error, GeminiWorkerError):
+                        seconds = error.quota.get("retry_seconds")
+                        if (error.phase == "http_error_429"
+                                and isinstance(seconds, (int, float))
+                                and not isinstance(seconds, bool) and 0 < seconds <= 86400):
+                            reviewed_delay = max(core.RETRY_DELAY, timedelta(seconds=seconds))
+                        elif (not error.server_delay and not error.quota
+                              and (error.invalid_response or error.phase in {
+                                  "http_error_5xx", "http_error_429", "http_request",
+                              })):
+                            reviewed_delay = core.RETRY_DELAY
+                        elif error.phase == "http_error_5xx" and error.delay_within_30m:
+                            reviewed_delay = timedelta(minutes=30)
                 core.after_error(
                     session, raw_id, error_type, now=self._time(), channel=channel,
+                    reviewed_delay=reviewed_delay,
                     fallback_on_audit_error=fallback_on_audit_error,
                     primary_5xx=(channel == "primary" and isinstance(error, GeminiWorkerError)
                                  and error.phase == "http_error_5xx" and not error.quota

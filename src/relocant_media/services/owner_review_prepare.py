@@ -18,7 +18,12 @@ from sqlalchemy.orm import Session
 from relocant_media.ai.diagnostics import REVIEW_FORMAT_CODES
 from relocant_media.ai.gemini_process import GeminiWorkerError
 from relocant_media.ai.models import EditorialOutcome, EvidenceDocument, PublicationStatus
-from relocant_media.ai.package import EditorialPackage, canonical_json, evaluate_package
+from relocant_media.ai.package import (
+    EditorialPackage,
+    canonical_json,
+    evaluate_package,
+    package_facts_scope,
+)
 from relocant_media.ai.provider import StructuredAIProvider, StructuredOutputError
 from relocant_media.ai.quota_diagnostics import safe_quota
 from relocant_media.ai.review_repair import review_with_repairs
@@ -56,6 +61,7 @@ from relocant_media.services.material_lifecycle import (
     owner_preparation_due,
 )
 from relocant_media.services.native_map import bind_native_map_draft
+from relocant_media.services.owner_evidence import cultural_reference, late_official_evidence
 from relocant_media.storage.locks import lock_editorial_city
 from relocant_media.storage.models import EditorialRun, Post, RawItem, Source
 
@@ -68,7 +74,16 @@ REVIEWED_STATES = frozenset({
 
 
 def owner_reviewable(package: EditorialPackage, outcome: EditorialOutcome) -> bool:
-    """Only an official source can take a sensitivity hold to a human decision."""
+    """При ложном сигнале в культуре дополнительно требуем независимую оценку темы."""
+    if (package.event and package.outcome.reason == "owner_review_candidate"
+            and package.outcome.ranking.category == "culture"
+            and all(d.ownership == "media" and not d.high_risk for d in package.event.documents)
+            and cultural_reference("culture", [f"{d.title}\n{d.body}"
+                                               for d in package.event.documents],
+                                   f"{package.outcome.draft.title}\n{package.outcome.draft.body}")):
+        return (package_facts_scope(package) == "ordinary_local"
+                and (outcome.status, outcome.reason) in REVIEWED_STATES | {
+                    (PublicationStatus.HUMAN_REVIEW, SENSITIVE_TOPIC_REASON)})
     if (outcome.status, outcome.reason) in REVIEWED_STATES:
         return True
     return (outcome.status == PublicationStatus.HUMAN_REVIEW
@@ -107,7 +122,21 @@ def _missing_official_source(run: EditorialRun) -> bool:
         isinstance(d, dict) and d.get("ownership") == "official" for d in documents)
 
 
-def _still_missing_official(session: Session, run: EditorialRun) -> bool:
+def _cultural_hold(run: EditorialRun) -> bool:
+    if not _missing_official_source(run):
+        return False
+    docs = run.evidence["documents"]
+    draft = run.outcome.get("draft") or {}
+    rank = run.outcome.get("ranking") or {}
+    return bool(isinstance(draft, dict) and isinstance(rank, dict) and docs
+                and all(isinstance(d, dict) and d.get("ownership") == "media"
+                        and d.get("high_risk") is False for d in docs)
+                and cultural_reference(rank.get("category", ""),
+                    [f"{d.get('title', '')}\n{d.get('body', '')}" for d in docs],
+                    f"{draft.get('title', '')}\n{draft.get('body', '')}"))
+
+
+def _still_missing_official(session: Session, run: EditorialRun, now: datetime) -> bool:
     """Не повторяем ту же проверку до появления обязательного подтверждения."""
     if not _missing_official_source(run):
         return False
@@ -115,10 +144,18 @@ def _still_missing_official(session: Session, run: EditorialRun) -> bool:
     if not record or record.details.get("raw_item_id") != run.raw_item_id:
         return False
     failures = record.details.get("owner_prepare_failures")
-    return isinstance(failures, dict) and any(
+    waiting = isinstance(failures, dict) and any(
         isinstance(f, dict) and f.get("reason") == "official_evidence_required"
         for f in failures.values()
     )
+    if not waiting or _cultural_hold(run):
+        return False
+    try:
+        _, _, item, source = _candidate_rows(session, run.raw_item_id)
+        members = _event_items(session, anchor=item, anchor_source=source)
+        return not late_official_evidence(run, members, now)
+    except (DeliveryBlockedError, ValueError, OSError):
+        return True
 
 
 def pending_owner_decision_holds(
@@ -165,13 +202,13 @@ def pending_owner_decision_holds(
             ).action == "keep"
             and owner_preparation_due(session, run.raw_item_id, now=checked_at,
                                       quota_reserve=quota_reserve)
-            and not _still_missing_official(session, run)
+            and not _still_missing_official(session, run, checked_at)
         ]
         # При равных сроках остаётся исходный порядок. Ожидание официального
         # подтверждения не должно вытеснять готовые к проверке черновики.
         def priority(run: EditorialRun) -> tuple[bool, datetime]:
             deadline = delivery_deadline(session, run.raw_item_id)
-            return (_missing_official_source(run),
+            return (_missing_official_source(run) and not _cultural_hold(run),
                     deadline or datetime.max.replace(tzinfo=UTC))
 
         return [run.raw_item_id for run in sorted(eligible, key=priority)]
@@ -190,7 +227,7 @@ def _candidate_rows(
     return run, post, item, source
 
 
-def _build_package(session: Session, raw_item_id: int) -> EditorialPackage:
+def _build_package(session: Session, raw_item_id: int, *, now: datetime) -> EditorialPackage:
     run, post, item, source = _candidate_rows(session, raw_item_id)
     if (
         run.delivery_status != "pending"
@@ -213,12 +250,14 @@ def _build_package(session: Session, raw_item_id: int) -> EditorialPackage:
     members = _event_items(session, anchor=item, anchor_source=source)
     snapshots = [_snapshot_member(member, policy) for member, policy in members]
     frozen = run.evidence.get("documents")
-    if not isinstance(frozen, list) or frozen != snapshots:
+    if frozen != snapshots and not (
+        _missing_official_source(run) and late_official_evidence(run, members, now)
+    ):
         raise DeliveryBlockedError("high-risk evidence bundle changed before owner review")
     assert_primary_evidence(
         [policy.ownership for _, policy in members], outcome.ranking.category, outcome.draft,
         [f"{member.title}\n{member.body}" for member, _ in members],
-        independent_sensitive=outcome.reason == SENSITIVE_TOPIC_REASON,
+        independent_sensitive=outcome.reason == SENSITIVE_TOPIC_REASON and not _cultural_hold(run),
     )
     primary = EvidenceDocument.model_validate(run.evidence)
     normalized = outcome.model_copy(
@@ -289,9 +328,11 @@ def _persist_reviewed_package(
     raw_item_id: int,
     package: EditorialPackage,
     outcome: EditorialOutcome,
+    *, version: str | None = None,
 ) -> None:
     run, post, item, source = _candidate_rows(session, raw_item_id)
-    if "_package" in run.outcome or run.delivery_status != "pending":
+    if ("_package" in run.outcome or run.delivery_status != "pending"
+            or version is not None and _owner_version(run) != version):
         raise DeliveryBlockedError("high-risk candidate changed during review")
     lock_editorial_city(session, source.city)
     members = _event_items(session, anchor=item, anchor_source=source)
@@ -310,6 +351,10 @@ def _persist_reviewed_package(
             session, item.id, tuple(package.event.documents),
             document_ids=[member.id for member, _ in members], presentation=package.presentation,
         )
+    if run.evidence.get("documents") != current_snapshots:
+        if version is None or not _missing_official_source(run):
+            raise DeliveryBlockedError("evidence changed before review")
+        run.evidence = {**run.evidence, "documents": current_snapshots}
     metadata = {
         key: value for key, value in run.outcome.items() if key.startswith("_")
     }
@@ -584,6 +629,11 @@ def _record_owner_failure(
     failures[str(attempt)] = {"at": claimed_at.isoformat(), "reason": detail,
                               "provider": "reserve" if reserve else "primary"}
     record.details = {**data, "owner_prepare_failures": failures}
+    if detail == "official_evidence_required" and attempt == 1:
+        # Модель не вызывалась. Следующий проход проверит пополнение набора
+        # источников без запроса к модели и без списания второй попытки.
+        record.details = {**record.details, "reason": "waiting_for_official_evidence",
+                          "owner_prepare_after": claimed_at.isoformat()}
 
 
 def _owner_version(run: EditorialRun) -> str:
@@ -766,7 +816,7 @@ def prepare_owner_decision_holds(
                     continue
                 session.commit()
                 claimed = True
-                package = _build_package(session, raw_item_id)
+                package = _build_package(session, raw_item_id, now=claimed_at)
                 if reserve_raw_id is None:
                     run = session.get(EditorialRun, raw_item_id)
                     if run:
@@ -793,7 +843,7 @@ def prepare_owner_decision_holds(
             with Session(engine) as session:
                 _persist_reviewed_package(session, raw_item_id, package, evaluated.model_copy(
                     update={"status": PublicationStatus.HUMAN_REVIEW,
-                            "reason": "package_requires_review"}))
+                            "reason": "package_requires_review"}), version=version)
             prepared += 1
         except Exception as error:
             blocked += 1

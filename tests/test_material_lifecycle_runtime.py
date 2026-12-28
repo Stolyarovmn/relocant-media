@@ -282,7 +282,8 @@ def _reserve_rejection(engine, *, change=None, after_error=False, grouped=False)
 
 @pytest.mark.parametrize("case", ["transient", "delayed", "quota", "changed", "deadline",
                                   "prior_repair", "different_reason", "wrong_source",
-                                  "wrong_url", "already_exact", "missing_selection"])
+                                  "wrong_url", "already_exact", "missing_selection",
+                                  "refuted", "stale_audit"])
 def test_one_technical_retry_for_exhausted_public_selection_only(engine, case):
     from sqlalchemy.orm import object_session
     from test_media_reader_value import PROFILE
@@ -307,6 +308,32 @@ def test_one_technical_retry_for_exhausted_public_selection_only(engine, case):
                      "selection": None if case == "missing_selection" else selection},
         )
 
+    if case in {"refuted", "stale_audit"}:
+        _reserve_rejection(engine, after_error=True)
+        provider = _media_provider(engine, decision="retry_processing")
+        runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, NOW)
+        assert runtime._audit(1)
+        with Session(engine) as session, session.begin():
+            assert core.before_attempt(session, 1, now=NOW)
+            assert core.archive_for_retry(session, 1, now=NOW)
+            row = core._read_record(session, 1)
+            if case == "stale_audit":
+                row.details = {**row.details, "rejection_review_history": []}
+            run = EditorialRun(raw_item_id=1, created_at=NOW, delivery_status="pending",
+                               evidence=row.details["attempt_records"][0]["evidence"])
+            empty(run, row)
+            session.add(run)
+            session.flush()
+            state = core.after_result(session, 1, now=NOW)
+            if case == "stale_audit":
+                assert state["reason"] == "attempt_budget_exhausted"
+                return
+            assert state["reason"] == "reviewed_citation_retry"
+            assert core.before_attempt(session, 1, now=NOW+core.RETRY_DELAY)
+            final = core.after_result(session, 1, now=NOW+core.RETRY_DELAY)
+            assert final["reason"] == "attempt_budget_exhausted"
+            assert final["attempts"] == 3 and final["fallback_attempts"] == 1
+        return
     state = _reserve_rejection(engine, after_error=True, change=empty)
     assert state["next_action"] == "repair"
     when = NOW + core.RETRY_DELAY
@@ -352,6 +379,71 @@ def _media_provider(engine, **kwargs):
         copied_post_id=None, copied_fact=None,
         evidence_refs=[dict(source_id="media_nova", url="https://nova.rs/vesti/notice/",
                             quote=BODY)]), **kwargs)
+
+
+@pytest.mark.parametrize("case", [
+    "transient", "server_delay", "long_delay", "deadline", "source", "audit",
+    "second_failure", "permanent", "after_schedule", "prior_verdict", "quota", "beyond",
+])
+def test_one_empty_attempt_after_refuted_first_gpt_rejection(engine, case):
+    first = _reserve_rejection(engine, after_error=True)
+    runtime = MaterialLifecycleRuntime(engine, "belgrade",
+                                       _media_provider(engine, decision="retry_processing"), NOW)
+    error = GeminiWorkerError("unavailable")
+    error.phase = "http_error_403" if case == "permanent" else "http_error_5xx"
+    if case in {"quota", "beyond"}:
+        error.phase = "http_error_429"
+        error.quota = {"retry_seconds": 600 if case == "quota" else 86400}
+    error.server_delay = case in {"server_delay", "long_delay"}
+    error.delay_within_30m = case == "server_delay"
+
+    def fail(key):
+        with Session(engine) as session, session.begin():
+            assert session.get(EditorialRun, key) is None
+            row = core._read_record(session, key)
+            if case == "audit":
+                row.details = {**row.details, "rejection_review_history": []}
+            if case == "deadline":
+                end = (NOW + timedelta(minutes=6)).isoformat()
+                row.details = {**row.details, "deadline_at": end, "next_attempt_at": end}
+            if case == "source":
+                session.get(RawItem, key).body = "Другой текст"
+            if case == "prior_verdict":
+                row.details = {**row.details, "rejection_justified": True}
+        raise error
+
+    with pytest.raises(GeminiWorkerError):
+        runtime.process(1, fail)
+    state = ledger(engine)
+    if case not in {"transient", "second_failure", "server_delay", "after_schedule", "quota"}:
+        assert state["state"] == "blocked"
+        return
+    assert state["reason"] == "interrupted_reviewed_retry"
+    assert state["deadline_at"] == first["deadline_at"]
+    assert state["attempts"] == 2 and state["fallback_attempts"] == 1
+    assert len(state["attempt_records"]) == 1 and state["rejection_audits"] == 1
+    delay = {"server_delay": timedelta(minutes=30), "quota": timedelta(minutes=10)}.get(
+        case, core.RETRY_DELAY)
+    with Session(engine) as session, session.begin():
+        assert not core.before_attempt(session, 1, now=NOW+delay-timedelta(seconds=1))
+        assert not core.before_attempt(session, 1, now=NOW+delay, channel="fallback")
+        if case == "after_schedule":
+            row = core._read_record(session, 1)
+            row.details = {**row.details, "attempt_records": []}
+            assert not core.before_attempt(session, 1, now=NOW+delay)
+            return
+    runtime.now = NOW+delay
+    if case == "second_failure":
+        with pytest.raises(GeminiWorkerError):
+            runtime.process(1, fail)
+        assert ledger(engine)["reason"] == "attempt_budget_exhausted"
+    else:
+        def finish(key):
+            rejected(engine)
+            return {"raw_item_id": key}
+        runtime.process(1, finish)
+    assert ledger(engine)["attempts"] == 3
+    assert runtime.reconcile().fallback_ids == ()
 
 
 @pytest.mark.parametrize("after_error", [False, True])
