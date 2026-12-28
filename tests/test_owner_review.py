@@ -777,6 +777,119 @@ def test_sensitive_draft_from_media_cannot_reach_owner_without_official_source(e
         assert not before_delivery_attempt(session, raw_id, now=later)
 
 
+def _sensitive_public_story(engine, text):
+    with Session(engine) as session:
+        service, provider, raw_id = prepare_service(session, category="culture")
+        sync_source(session, "belgrade", load_source_file(
+            Path("cities/belgrade/sources/media_nova.yaml")))
+        item = session.get(RawItem, raw_id)
+        item.source_id, item.url = "media_nova", "https://nova.rs/vesti/grad/primer/"
+        item.title = "Izložba u muzeju grada Beograda kod Kalemegdana"
+        item.body = text
+        item.published_at, item.published_at_precision = NOW, "instant"
+        claims = _claims(text).model_dump()
+        claims["claims"][0]["citations"][0].update(source_id=item.source_id, url=item.url)
+        claims["claims"][0]["text"] = "В городском музее открылась выставка."
+        provider._responses["claims"] = type(_claims()).model_validate(claims)
+        provider._responses["draft"] = RussianDraft(
+            title="В музее Белграда открылась выставка",
+            body="В городском музее у Калемегдана открылась выставка.", claim_ids=("c1",))
+        session.commit()
+        run = service.prepare(raw_id)
+        assert run.outcome["reason"] == "sensitive_topic_requires_human_review"
+        assert lifecycle_state(session, raw_id, now=NOW)["next_action"] == "owner_prepare"
+        session.commit()
+        return raw_id
+
+
+@pytest.mark.parametrize("case", ["valid", "different", "changed", "disabled", "unregistered"])
+def test_late_matching_official_source_allows_live_checks_only(engine, case):
+    text = "U muzeju je otvorena izložba o umetniku koji je preminuo u Beogradu."
+    key = _sensitive_public_story(engine, text)
+    provider = ReviewProvider()
+    assert prepare_owner_decision_holds(engine, provider, _live, now=NOW)["blocked"] == 1
+    later = NOW + timedelta(minutes=5)
+    assert pending_owner_decision_holds(engine, now=later) == []
+    with Session(engine) as session, session.begin():
+        row = session.get(RawItem, key)
+        assert lifecycle_state(session, key, now=later)["owner_prepare_attempts"] == 1
+        city = session.get(Source, "city_beograd_news")
+        if case == "disabled":
+            city.enabled = False
+        if case == "changed":
+            row.body += " Nova informacija."
+        session.add(RawItem(source_id=city.id, external_id="supplement",
+                            url=("https://other.example/vesti/" if case == "unregistered"
+                                 else "https://www.beograd.rs/lat/vesti/12345/"),
+                            title=row.title, body=text.replace("umetniku", "piscu")
+                            if case == "different" else text, published_at=later,
+                            published_at_precision="instant", ingested_at=later))
+    result = prepare_owner_decision_holds(engine, provider, _live, now=later)
+    if case != "valid":
+        assert not provider.calls and result["prepared"] == 0
+        return
+    assert result == {"prepared": 1, "blocked": 0}
+    with Session(engine) as session:
+        run = session.get(EditorialRun, key)
+        assert [d["ownership"] for d in run.evidence["documents"]] == ["media", "official"]
+        assert run.outcome["_package"]["event"]["documents"] == run.evidence["documents"]
+        assert lifecycle_state(session, key, now=later)["next_action"] == "owner_approval"
+        assert not before_delivery_attempt(session, key, now=later)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "Izložba govori o umetnici koja je preminula 14. septembra 1487. godine.",
+    "Na izložbi su predstavljena stara imena za dečake i njihova značenja.",
+])
+async def test_cultural_reference_goes_to_owner_only_after_independent_review(engine, text):
+    key = _sensitive_public_story(engine, text)
+    provider = ReviewProvider()
+    assert prepare_owner_decision_holds(engine, provider, _live, now=NOW)["prepared"] == 1
+    # Тестовый провайдер возвращает полную схему на запрос сокращённой.
+    assert provider.calls == ["independent_facts", "independent_facts", "independent_utility"]
+    with Session(engine) as session:
+        assert lifecycle_state(session, key, now=NOW)["next_action"] == "owner_approval"
+        assert not before_delivery_attempt(session, key, now=NOW)
+    result = await queue_owner_reviews(
+        engine, ReviewBot(), owner_user_id=OWNER, owner_chat_id=OWNER_CHAT, enabled=True,
+    )
+    assert result["queued"] == 1
+
+
+@pytest.mark.parametrize("other", [
+    "Juče je preminula jedna osoba.", "Preminula 14. septembra 2026. godine.",
+    "Izložba o nestalom detetu, dečak je nestao.", "Deca su trpela nasilje.",
+])
+def test_cultural_reference_does_not_cancel_other_sensitive_signals(engine, other):
+    text = "Kraljica je preminula 14. septembra 1487. godine. " + other
+    _sensitive_public_story(engine, text)
+    provider = ReviewProvider()
+    assert prepare_owner_decision_holds(engine, provider, _live, now=NOW)["blocked"] == 1
+    assert not provider.calls
+
+
+def test_historical_date_cannot_overrule_independent_sensitive_decision(engine):
+    key = _sensitive_public_story(
+        engine, "Izložba govori o umetnici koja je preminula 14. septembra 1487. godine.")
+
+    class SensitiveProvider(ReviewProvider):
+        def generate_json(self, **kwargs):
+            output = super().generate_json(**kwargs)
+            if kwargs["task"] != "independent_facts":
+                return output
+            review = json.loads(output)
+            review["facts_check"].update(publication_scope="sensitive_substance",
+                                         scope_claim_ids=["c1"])
+            return json.dumps(review)
+
+    assert prepare_owner_decision_holds(engine, SensitiveProvider(), _live, now=NOW) == {
+        "prepared": 0, "blocked": 1}
+    with Session(engine) as session:
+        assert "_package" not in session.get(EditorialRun, key).outcome
+        assert not before_delivery_attempt(session, key, now=NOW)
+
+
 def test_owner_cooldown_does_not_spend_a_review_attempt(engine):
     raw_id = _manual_draft(engine, "policy_requires_human_review")
     with Session(engine) as session:

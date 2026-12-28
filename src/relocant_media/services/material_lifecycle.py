@@ -313,7 +313,8 @@ def _block(session: Session, record: SchedulerRun, run: EditorialRun | None,
 
 def _primary_attempt_limit(data: dict[str, Any]) -> int:
     return PRIMARY_ATTEMPTS + int(any(isinstance(data.get(k), str) for k in (
-        "review_format_recovered_at", "selection_retry_after_5xx_at")))
+        "review_format_recovered_at", "selection_retry_after_5xx_at",
+        "reviewed_citation_retry_at", "reviewed_retry_at")))
 
 
 def _validate(data: dict[str, Any]) -> bool:
@@ -1210,23 +1211,69 @@ def lifecycle_state(session: Session, raw_id: int, *, now: datetime) -> dict[str
     return dict(_refresh(session, raw_id, _now(now)).details)
 
 
+def _interrupted_review_matches(
+    session: Session, raw: RawItem, source: Source, data: dict[str, Any], now: datetime,
+) -> bool:
+    """Связываем потерянную попытку с конкретным проверенным отказом из архива."""
+    from relocant_media.services.editorial import _document
+    from relocant_media.services.gpt_fallback import _registered_public, _registry
+    from relocant_media.services.material_lifecycle_runtime import retry_review
+
+    archive = data.get("attempt_records")
+    if (data.get("raw_item_id") != raw.id or data.get("rejection_justified") is not False
+            or data.get("rejection_audits") != 1 or not data.get("first_reserve_rejection_at")
+            or data.get("attempts") != PRIMARY_ATTEMPTS or data.get("fallback_attempts") != 1
+            or data.get("delivery_attempts") != 0 or data.get("attempt_kind") != "primary"
+            or any(k in data for k in ("selection_retry_after_5xx_at", "review_format_recovered_at",
+                                       "replacement_raw_item_id", "lifecycle_root_raw_id"))
+            or not isinstance(archive, list) or len(archive) != 1
+            or not isinstance(archive[0], dict)
+            or not isinstance(archive[0].get("outcome"), dict)
+            or not isinstance(archive[0].get("evidence"), dict) or archive[0].get("post_id")
+            or not _registered_public(raw, source, _registry().get(source.id))):
+        return False
+    previous = EditorialRun(raw_item_id=raw.id, delivery_status="pending",
+                            outcome=archive[0]["outcome"], evidence=archive[0]["evidence"])
+    outcome = previous.outcome
+    if (outcome.get("status") != "skipped" or outcome.get("reason") != "ranking_rejected"
+            or any(outcome.get(k) is not None for k in ("draft", "claims", "verification"))
+            or not _retry_snapshot_allowed(session, raw, source, previous, None, data, now=now)
+            or not _same_public_media(session, raw, source, previous)
+            or any(r.payload.get("raw_item_id") == raw.id for r in _owner_reviews(session))):
+        return False
+    review = retry_review(session, source.city, raw.id)
+    if not review or review.profile_sha256 != load_city_profile(source.city).sha256:
+        return False
+    try:
+        rank = RankingResult.model_validate(outcome.get("ranking"))
+    except ValueError:
+        return False
+    return (not rank.should_process and rank.selection is None
+            and review.reviewed_category == rank.category
+            and review.article_sha256 == hashlib.sha256(
+                _document(raw).model_dump_json().encode()).hexdigest())
+
+
 def _retry_interrupted_selection(
     session: Session, record: SchedulerRun, run: EditorialRun | None, post: Post | None,
     now: datetime,
 ) -> bool:
-    """Одна новая оценка пустого результата после 5xx. Резерв повторно не выдаётся."""
+    """Исправить привязку цитаты после сбоя или опровержения отказа, без второго GPT."""
     from relocant_media.ai.selection import selection_reason
     from relocant_media.services.editorial import _document
     from relocant_media.services.gpt_fallback import _registered_public, _registry
+    from relocant_media.services.material_lifecycle_runtime import retry_review
     from relocant_media.services.policy_reassessment import eligible_policy_reassessment
 
     data = record.details
-    if (run is None or record.city != "belgrade" or data.get("primary_5xx") is not True
+    if (run is None or record.city != "belgrade"
+            or data.get("primary_5xx") is not True and data.get("rejection_justified") is not False
             or data["attempts"] != PRIMARY_ATTEMPTS or data["fallback_attempts"] != 1
             or data["delivery_attempts"] or data.get("raw_item_id") != run.raw_item_id
             or data.get("attempt_kind") not in {"primary", "fallback"}
             or data.get("state") not in {"processing", "waiting"}
             or any(k in data for k in ("selection_retry_after_5xx_at", "review_format_recovered_at",
+                                       "reviewed_citation_retry_at", "reviewed_retry_at",
                                        "replacement_raw_item_id", "lifecycle_root_raw_id"))
             or run.outcome.get("reason") != "selection_ungrounded_evidence"
             or not isinstance(run.evidence.get("documents"), list)
@@ -1251,9 +1298,19 @@ def _retry_interrupted_selection(
             or any(r.payload.get("raw_item_id") == raw.id for r in _owner_reviews(session))
             or not eligible_policy_reassessment(session, raw.id, now=now)):
         return False
+    if data.get("primary_5xx") is True:
+        reason, stamp = "selection_retry_after_5xx", "selection_retry_after_5xx_at"
+    else:
+        review = retry_review(session, source.city, raw.id)
+        if (not review or not data.get("attempt_records")
+                or review.reviewed_category != rank.category
+                or review.profile_sha256 != load_city_profile(source.city).sha256
+                or review.article_sha256 != hashlib.sha256(
+                    document.model_dump_json().encode()).hexdigest()):
+            return False
+        reason, stamp = "reviewed_citation_retry", "reviewed_citation_retry_at"
     _set(record, now=now, state="waiting", action="repair", next_at=now+RETRY_DELAY,
-         reason="selection_retry_after_5xx", selection_retry_after_5xx_at=now.isoformat(),
-         retry_authorized=False)
+         reason=reason, retry_authorized=False, **{stamp: now.isoformat()})
     return True
 
 
@@ -1416,6 +1473,11 @@ def before_attempt(session: Session, raw_id: int, *, now: datetime,
     if data["next_action"] not in allowed and not early_fallback:
         return False
     raw, source, run, post = _objects(session, raw_id)
+    if (channel == "primary" and "reviewed_retry_at" in data
+            and (run is not None or post is not None
+                 or not _interrupted_review_matches(session, raw, source, data, now))):
+        _block(session, record, run, post, now=now, reason="source_or_evidence_changed")
+        return False
     if _fresh(raw, source, now).action != "keep":
         _block(session, record, run, post, now=now, reason="source_freshness_not_confirmed")
         return False
@@ -1789,6 +1851,7 @@ def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime
                 channel: Literal["primary", "fallback", "rejection_audit"] | None = None,
                 fallback_on_audit_error: bool = False,
                 primary_5xx: bool = False,
+                reviewed_delay: timedelta | None = None,
                 ) -> SchedulerRun:
     now = _now(now)
     raw, source, run, post = _objects(session, raw_id)
@@ -1833,6 +1896,15 @@ def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime
                  retry_authorized=False)
     elif attempt_kind == "fallback":
         _block(session, record, run, post, now=now, reason="fallback_attempt_failed")
+    elif (reviewed_delay is not None and reviewed_delay >= RETRY_DELAY
+          and kind in {"GeminiWorkerError", "GeminiCallTimeout"}
+          and data.get("state") == "processing" and "reviewed_retry_at" not in data
+          and run is None and post is None
+          and now + reviewed_delay + RESERVE_MIN_REMAINING <= _stamp(data["deadline_at"])
+          and _interrupted_review_matches(session, raw, source, data, now)):
+        _set(record, now=now, state="waiting", action="retry_prepare",
+             reason="interrupted_reviewed_retry", next_at=now+reviewed_delay,
+             reviewed_retry_at=now.isoformat(), retry_authorized=False)
     elif data["attempts"] >= _primary_attempt_limit(data):
         _fallback_or_block(session, record, run, post, now)
     else:
