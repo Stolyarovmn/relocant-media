@@ -446,6 +446,97 @@ def test_one_empty_attempt_after_refuted_first_gpt_rejection(engine, case):
     assert runtime.reconcile().fallback_ids == ()
 
 
+@pytest.mark.parametrize("case", [
+    "extra", "remaining", "confirmed", "wrong_article", "same_context", "late", "changed",
+    "pending_draft", "deferred", "changed_before_claim", "error", "late_claim",
+])
+def test_two_refuted_refusals_share_one_final_preparation(engine, case):
+    _reserve_rejection(engine, after_error=case != "remaining")
+    provider = _media_provider(engine, decision="retry_processing")
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", provider, NOW)
+
+    def reject(key):
+        with Session(engine) as session, session.begin():
+            archive = ledger(engine)["attempt_records"]
+            assert session.get(EditorialRun, key) is None
+            session.add(EditorialRun(raw_item_id=key, created_at=NOW, delivery_status="pending",
+                outcome=dict(status="skipped", reason="ranking_rejected", ranking=rank()),
+                evidence=archive[0]["evidence"]))
+        return {"raw_item_id": key}
+
+    assert runtime.process(1, reject)["lifecycle"]["next_action"] == "audit_rejection"
+    runtime.now = NOW + timedelta(minutes=1)
+    if case == "confirmed":
+        provider.decision = "confirm_rejection"
+    with Session(engine) as session, session.begin():
+        row = core._read_record(session, 1)
+        if case == "late":
+            row.details = {**row.details, "deadline_at": (
+                runtime.now + core.RESERVE_MIN_REMAINING - timedelta(seconds=1)).isoformat()}
+        if case == "changed":
+            entry = row.details["attempt_records"][0]
+            entry["evidence"]["documents"][0]["body"] = "Изменённый текст"
+            row.details = {**row.details, "changed_for_test": True}
+        if case == "pending_draft":
+            session.get(EditorialRun, 1).staging_message_id = 123
+    if case == "wrong_article":
+        with Session(engine) as session, session.begin():
+            row = core._read_record(session, 1)
+            earlier = dict(row.details["rejection_review"], article_sha256="0"*64)
+            row.details = {**row.details, "rejection_review_history": [earlier]}
+    deferred = case in {"deferred", "changed_before_claim", "same_context", "error", "late_claim"}
+    deadline = ledger(engine)["deadline_at"]
+    state = runtime.process(1, reject, retry_refuted=not deferred)["lifecycle"]
+    assert state["deadline_at"] == deadline
+    if case == "pending_draft":
+        assert state["state"] == "blocked" and state["audit_attempts"] == 1
+        assert "repeated_review_retry_at" not in state
+        return
+    assert state["audit_attempts"] == state["rejection_audits"] == 2
+    assert state["fallback_attempts"] == 1
+    if case in {"confirmed", "changed", "wrong_article", "late"}:
+        assert state["state"] == "blocked"
+        assert "repeated_review_retry_at" not in state
+        if case == "confirmed":
+            assert state["reason"] == "rejection_confirmed"
+        return
+    if deferred:
+        assert state["reason"] == "repeated_review_retry"
+        assert runtime.reconcile().due_ids == (1,)
+        if case == "late_claim":
+            with Session(engine) as session, session.begin():
+                when = datetime.fromisoformat(deadline) - timedelta(minutes=1)
+                assert not core.before_attempt(session, 1, now=when)
+            assert ledger(engine)["reason"] == "review_retry_insufficient_time"
+            return
+        if case in {"changed_before_claim", "same_context"}:
+            with Session(engine) as session, session.begin():
+                row = core._read_record(session, 1)
+                if case == "same_context":
+                    row.details = {**row.details, "rejection_review_history": [
+                        row.details["rejection_review"]]*2}
+                else:
+                    run = session.get(EditorialRun, 1)
+                    run.evidence = {"documents": []}
+                assert not core.before_attempt(session, 1, now=runtime.now)
+            assert ledger(engine)["state"] == "blocked"
+            return
+        if case == "error":
+            def fail(key):
+                raise TimeoutError
+
+            with pytest.raises(TimeoutError):
+                runtime.process(1, fail)
+            assert ledger(engine)["state"] == "blocked"
+            return
+        state = runtime.process(1, reject)["lifecycle"]
+    assert state["attempts"] == (2 if case == "remaining" else 3)
+    assert len(state["attempt_records"]) == 2
+    assert state["state"] == "blocked"
+    assert len(provider.calls) == 2
+    assert runtime.reconcile().fallback_ids == ()
+
+
 @pytest.mark.parametrize("after_error", [False, True])
 @pytest.mark.parametrize("confirm", [False, True])
 def test_first_reserve_refusal_gets_independent_review_without_another_gpt(
