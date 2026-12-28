@@ -312,7 +312,9 @@ def _block(session: Session, record: SchedulerRun, run: EditorialRun | None,
 
 
 def _primary_attempt_limit(data: dict[str, Any]) -> int:
-    return PRIMARY_ATTEMPTS + int(any(isinstance(data.get(k), str) for k in (
+    repeated = (isinstance(data.get("repeated_review_retry_at"), str)
+                and data.get("repeated_review_extra") is True)
+    return PRIMARY_ATTEMPTS + int(repeated or any(isinstance(data.get(k), str) for k in (
         "review_format_recovered_at", "selection_retry_after_5xx_at",
         "reviewed_citation_retry_at", "reviewed_retry_at")))
 
@@ -1211,21 +1213,26 @@ def lifecycle_state(session: Session, raw_id: int, *, now: datetime) -> dict[str
     return dict(_refresh(session, raw_id, _now(now)).details)
 
 
-def _interrupted_review_matches(
+def _reviewed_refusal_matches(
     session: Session, raw: RawItem, source: Source, data: dict[str, Any], now: datetime,
+    *, repeated: bool = False,
 ) -> bool:
-    """Связываем потерянную попытку с конкретным проверенным отказом из архива."""
+    """Сверяем архив GPT и, при повторном отказе, оба решения по одной статье."""
+    from relocant_media.ai.rejection_review import RejectionReview
     from relocant_media.services.editorial import _document
     from relocant_media.services.gpt_fallback import _registered_public, _registry
     from relocant_media.services.material_lifecycle_runtime import retry_review
 
     archive = data.get("attempt_records")
     if (data.get("raw_item_id") != raw.id or data.get("rejection_justified") is not False
-            or data.get("rejection_audits") != 1 or not data.get("first_reserve_rejection_at")
-            or data.get("attempts") != PRIMARY_ATTEMPTS or data.get("fallback_attempts") != 1
-            or data.get("delivery_attempts") != 0 or data.get("attempt_kind") != "primary"
+            or data.get("rejection_audits") != (2 if repeated else 1)
+            or not data.get("first_reserve_rejection_at")
+            or data.get("fallback_attempts") != 1 or data.get("delivery_attempts") != 0
+            or data.get("attempt_kind") != ("rejection_audit" if repeated else "primary")
+            or (not repeated and data.get("attempts") != PRIMARY_ATTEMPTS)
             or any(k in data for k in ("selection_retry_after_5xx_at", "review_format_recovered_at",
-                                       "replacement_raw_item_id", "lifecycle_root_raw_id"))
+                                       "reviewed_citation_retry_at", "replacement_raw_item_id",
+                                       "lifecycle_root_raw_id"))
             or not isinstance(archive, list) or len(archive) != 1
             or not isinstance(archive[0], dict)
             or not isinstance(archive[0].get("outcome"), dict)
@@ -1248,10 +1255,38 @@ def _interrupted_review_matches(
         rank = RankingResult.model_validate(outcome.get("ranking"))
     except ValueError:
         return False
-    return (not rank.should_process and rank.selection is None
-            and review.reviewed_category == rank.category
-            and review.article_sha256 == hashlib.sha256(
-                _document(raw).model_dump_json().encode()).hexdigest())
+    if (rank.should_process or rank.selection is not None
+            or review.reviewed_category != rank.category
+            or review.article_sha256 != hashlib.sha256(
+                _document(raw).model_dump_json().encode()).hexdigest()):
+        return False
+    if not repeated:
+        return True
+    history = data.get("rejection_review_history", [])
+    _, _, run, post = _objects(session, raw.id)
+    if (data.get("audit_attempts") != AUDIT_ATTEMPTS or "reviewed_retry_at" in data
+            or data.get("attempts") not in (1, PRIMARY_ATTEMPTS)
+            or not isinstance(history, list) or len(history) != 2
+            or run is None or run.staging_message_id is not None
+            or run.outcome.get("status") != "skipped"
+            or run.outcome.get("reason") != "ranking_rejected"
+            or any(run.outcome.get(k) is not None for k in ("draft", "claims", "verification"))
+            or not _retry_snapshot_allowed(session, raw, source, run, post, data, now=now)
+            or not _same_public_media(session, raw, source, run)):
+        return False
+    try:
+        first = RejectionReview.model_validate_json(json.dumps(history[0]))
+        second_rank = RankingResult.model_validate(run.outcome.get("ranking"))
+    except ValueError:
+        return False
+    return (not second_rank.should_process and second_rank.selection is None
+            and second_rank.category == rank.category == first.reviewed_category
+            and first.raw_item_id == raw.id and first.article_sha256 == review.article_sha256
+            and first.profile_sha256 == review.profile_sha256
+            and first.context_sha256 != review.context_sha256
+            and first.decision == "retry_processing"
+            and first.criterion == review.criterion == "unsupported_rejection"
+            and bool(first.reader_case and review.reader_case))
 
 
 def _retry_interrupted_selection(
@@ -1274,6 +1309,7 @@ def _retry_interrupted_selection(
             or data.get("state") not in {"processing", "waiting"}
             or any(k in data for k in ("selection_retry_after_5xx_at", "review_format_recovered_at",
                                        "reviewed_citation_retry_at", "reviewed_retry_at",
+                                       "repeated_review_retry_at",
                                        "replacement_raw_item_id", "lifecycle_root_raw_id"))
             or run.outcome.get("reason") != "selection_ungrounded_evidence"
             or not isinstance(run.evidence.get("documents"), list)
@@ -1475,9 +1511,16 @@ def before_attempt(session: Session, raw_id: int, *, now: datetime,
     raw, source, run, post = _objects(session, raw_id)
     if (channel == "primary" and "reviewed_retry_at" in data
             and (run is not None or post is not None
-                 or not _interrupted_review_matches(session, raw, source, data, now))):
+                 or not _reviewed_refusal_matches(session, raw, source, data, now))):
         _block(session, record, run, post, now=now, reason="source_or_evidence_changed")
         return False
+    if channel == "primary" and "repeated_review_retry_at" in data:
+        if now + RESERVE_MIN_REMAINING > _stamp(data["deadline_at"]):
+            _block(session, record, run, post, now=now, reason="review_retry_insufficient_time")
+            return False
+        if not _reviewed_refusal_matches(session, raw, source, data, now, repeated=True):
+            _block(session, record, run, post, now=now, reason="source_or_evidence_changed")
+            return False
     if _fresh(raw, source, now).action != "keep":
         _block(session, record, run, post, now=now, reason="source_freshness_not_confirmed")
         return False
@@ -1901,7 +1944,7 @@ def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime
           and data.get("state") == "processing" and "reviewed_retry_at" not in data
           and run is None and post is None
           and now + reviewed_delay + RESERVE_MIN_REMAINING <= _stamp(data["deadline_at"])
-          and _interrupted_review_matches(session, raw, source, data, now)):
+          and _reviewed_refusal_matches(session, raw, source, data, now)):
         _set(record, now=now, state="waiting", action="retry_prepare",
              reason="interrupted_reviewed_retry", next_at=now+reviewed_delay,
              reviewed_retry_at=now.isoformat(), retry_authorized=False)
@@ -1937,6 +1980,13 @@ def rejection_reviewed(session: Session, raw_id: int, *, justified: bool,
                       "rejection_justified": justified}
     if justified:
         _block(session, record, run, post, now=now, reason=confirmed_reason)
+    elif (record.details["rejection_audits"] == AUDIT_ATTEMPTS
+          and "repeated_review_retry_at" not in record.details
+          and now + RESERVE_MIN_REMAINING <= _stamp(record.details["deadline_at"])
+          and _reviewed_refusal_matches(session, raw, source, record.details, now, repeated=True)):
+        _set(record, now=now, state="waiting", action="retry_prepare",
+             reason="repeated_review_retry", next_at=now, repeated_review_retry_at=now.isoformat(),
+             repeated_review_extra=record.details["attempts"] == PRIMARY_ATTEMPTS)
     elif (record.details["attempts"] < PRIMARY_ATTEMPTS
             and (record.details["audit_attempts"] < AUDIT_ATTEMPTS
                  # При сбое первого аудита у GPT уже нет резерва. Содержательное
