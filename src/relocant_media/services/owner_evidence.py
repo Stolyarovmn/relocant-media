@@ -8,6 +8,12 @@ from relocant_media.domain.sensitivity import sensitive_signals
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 
 _NAMES = re.compile(r"\bimena za dečake\b", re.I)
+_BIOGRAPHY = re.compile(
+    r"\bpreminu(?:o|la)(?:[ \t]+je)?(?:[ \t]+u[ \t]+Beogradu)?[ \t]+"
+    r"(?:(?:[1-9]|[12][0-9]|3[01])\.[ \t]+"
+    r"(?:januara|februara|marta|aprila|maja|juna|jula|avgusta|septembra|oktobra|"
+    r"novembra|decembra)[ \t]+)?(?:18|19)[0-9]{2}\.[ \t]+godine\b", re.I,
+)
 _HISTORICAL = re.compile(
     r"\b(?:preminu(?:o|la)|премину(?:о|ла)|скончал(?:ся|ась)|умер(?:ла)?)\s+"
     r"(?:[1-9]|[12][0-9]|3[01])\.?\s+"
@@ -24,6 +30,10 @@ def cultural_reference(category: str, sources: list[str], draft: str) -> bool:
     source = "\n".join(sources)
     if not sensitive_signals([source]):
         return False
+    # Год прямо относится к смерти в сербской биографической справке.
+    # Упоминания в черновике и любые другие сигналы требуют прежней проверки.
+    if _BIOGRAPHY.search(source):
+        return not sensitive_signals([_BIOGRAPHY.sub(" ", source), draft])
     source_years = set(_HISTORICAL.findall(source))
     draft_years = set(_HISTORICAL.findall(draft))
     if not draft_years <= source_years:

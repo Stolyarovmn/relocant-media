@@ -841,6 +841,8 @@ def test_late_matching_official_source_allows_live_checks_only(engine, case):
 @pytest.mark.parametrize("text", [
     "Izložba govori o umetnici koja je preminula 14. septembra 1487. godine.",
     "Na izložbi su predstavljena stara imena za dečake i njihova značenja.",
+    "Izložba je posvećena književnici. Preminula je u Beogradu 5. aprila 1958. godine.",
+    "Prikazana je istorija grada. Tito je preminuo 1980. godine.",
 ])
 async def test_cultural_reference_goes_to_owner_only_after_independent_review(engine, text):
     key = _sensitive_public_story(engine, text)
@@ -855,6 +857,20 @@ async def test_cultural_reference_goes_to_owner_only_after_independent_review(en
         engine, ReviewBot(), owner_user_id=OWNER, owner_chat_id=OWNER_CHAT, enabled=True,
     )
     assert result["queued"] == 1
+
+
+@pytest.mark.parametrize("suffix", [
+    "Juče je preminula jedna osoba.", "Preminuo je 2026. godine.",
+    "Dečak je nestao.", "Progovorila je o nasilju.", "Preminuo je u Beogradu.",
+    "Preminula je juče. Rođena je 1958. godine.",
+])
+def test_background_year_does_not_clear_other_sensitive_facts(suffix):
+    from relocant_media.services.owner_evidence import cultural_reference
+
+    background = "Preminula je u Beogradu 5. aprila 1958. godine."
+    assert not cultural_reference("culture", [background, suffix], "Открылась выставка.")
+    assert not cultural_reference("culture", [background], "Она умерла 5 апреля 1958 года.")
+    assert not cultural_reference("city", [background], "Открылась выставка.")
 
 
 @pytest.mark.parametrize("other", [
