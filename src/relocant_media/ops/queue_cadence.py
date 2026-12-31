@@ -668,6 +668,67 @@ def _verified_partial_packet(hosted: dict[str, Any], calls: list[Any],
     return True
 
 
+def probe_after_provider_outage(
+    report: dict[str, Any], calls: list[Any], quota: dict[str, Any] | None,
+) -> bool:
+    """Только свежее сравнение после сбоя Gemini и отказа первого запроса GPT."""
+    hosted = report.get("hosted_gpt_fallback")
+    errors = report.get("processing_errors")
+    if (not isinstance(hosted, dict) or hosted.get("materials") != []
+            or hosted.get("status") not in ("provider_quota_exceeded", "provider_unavailable",
+                                            "budget_or_provider_unavailable")
+            or type(hosted.get("model_calls")) is not int or hosted["model_calls"] not in (0, 1)
+            or hosted.get("stop_reason") not in (None, "provider_unavailable")
+            or (hosted.get("status") == "budget_or_provider_unavailable"
+                and hosted.get("stop_reason") != "provider_unavailable")
+            or hosted.get("decisions")
+            or not isinstance(errors, list) or len(errors) > MAX_PRIMARY_ITEMS
+            or not 0 < len(calls) < 200 or not all(isinstance(c, dict) for c in calls)
+            or (available_events(report) or 0) < LARGE_QUEUE
+            or report.get("flight_review_ids") or report.get("scheduled_audit_retry_ids")
+            or not verified_deferred_media(report, paused=True, quota=True)):
+        return False
+    primary = calls
+    if hosted["model_calls"]:
+        if (calls[-1].get("provider") != "openai" or calls[-1].get("status") != "failed"
+                or calls[-1].get("task") != "rank"):
+            return False
+        primary = calls[:-1]
+    if (not primary or any(c.get("provider") != "gemini" or not c.get("task") for c in primary)
+            or primary[0]["task"] != "batch_preselect"
+            or sum(c["task"] == "batch_preselect" for c in primary) != 1):
+        return False
+    batch = report["batch_preselection"]
+    failed = [c for c in primary if c.get("status") != "completed" or c.get("error_phase")]
+    if not failed or any(c.get("status") != "failed" for c in failed):
+        return False
+    if quota is not None:
+        # Сравнение в пробе начнётся не раньше чем через десять минут.
+        return (len(failed) == 1 and _short_quota(quota)
+                and failed[0].get("error_phase") == "http_error_429"
+                and not report.get("deferred_audit_ids")
+                and ((not errors and len(primary) == 1
+                      and gemini_preselection_phase(report) == "http_error_429")
+                     or (len(errors) == 1 and isinstance(errors[0], dict)
+                         and errors[0].get("error_type") == "GeminiWorkerError"
+                         and errors[0].get("error_phase") == "http_error_429"
+                         and errors[0].get("raw_item_id") in batch["full_review_ids"]
+                         and batch.get("status") == "ranked")))
+    if (report.get("quota_deferred_count") or report.get("quota_fallback_ids")
+            or (not errors and not _comparison_outage(batch))):
+        return False
+    ids = set()
+    for error in errors:
+        if (not isinstance(error, dict) or error.get("scope") != "gemini_5xx"
+                or error.get("error_type") != "GeminiWorkerError"
+                or error.get("error_phase") != "http_error_5xx"
+                or type(error.get("raw_item_id")) is not int
+                or error["raw_item_id"] not in batch["full_review_ids"]):
+            return False
+        ids.add(error["raw_item_id"])
+    return len(ids) == len(errors) and _outage_trace(report, primary)
+
+
 def primary_probe_after_stop(report: dict[str, Any], calls: list[Any], *,
                              settled_only: bool = False) -> bool:
     """Проверить только новые темы через Gemini, без повторов GPT."""

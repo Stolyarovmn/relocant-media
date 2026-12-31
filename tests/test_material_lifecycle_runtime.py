@@ -233,18 +233,138 @@ def test_paused_audit_preserves_attempt_and_never_offers_rejection_to_fallback(e
     assert runtime.reconcile().rejection_audit_ids == (1,)
 
 
+def _public_source(session):
+    source = Source(id="media_nova", city="belgrade", name="Nova", url="https://nova.rs",
+        source_type="news_media", ownership="media", trust=1, auto_publish=True,
+        enabled=True, high_risk=False)
+    session.add(source)
+    session.flush()
+    raw = session.get(RawItem, 1)
+    raw.source_id, raw.url = source.id, "https://nova.rs/vesti/notice/"
+    session.flush()
+    return raw, source
+
+
+@pytest.mark.parametrize("case", [
+    "provider", "late_release", "two_errors", "confirmed", "changed", "spent",
+    "deadline", "cooldown", "high_risk", "after_claim", "permanent", "budget",
+])
+def test_unused_reserve_returns_fresh_media_once(engine, case):
+    with Session(engine) as session, session.begin():
+        raw, source = _public_source(session)
+        assert core.before_attempt(session, 1, now=NOW)
+        core.after_error(session, 1, "GeminiWorkerError", now=NOW)
+        at = NOW + core.RETRY_DELAY
+        if case in ("two_errors", "cooldown", "permanent"):
+            assert core.before_attempt(session, 1, now=at)
+            delay = timedelta(minutes=45) if case == "cooldown" else None
+            core.after_error(session, 1, "GeminiWorkerError", now=at, reviewed_delay=delay,
+                             primary_5xx=case == "two_errors")
+        else:
+            assert core.adopt_fallback_request(session, 1, now=at)
+            start = at + core.FALLBACK_WAIT - timedelta(seconds=1)
+            assert core.before_attempt(session, 1, now=start, channel="fallback")
+            core.release_fallback_attempt(session, 1, now=(
+                start+timedelta(seconds=2) if case == "late_release" else start),
+                cycle_budget=case == "budget")
+        row = core._read_record(session, 1)
+        deadline = row.details["deadline_at"]
+        end = at + core.FALLBACK_WAIT + timedelta(seconds=2)
+        if case == "confirmed":
+            row.details = dict(row.details, rejection_justified=True)
+        if case == "spent":
+            row.details = dict(row.details, fallback_attempts=1)
+        if case == "deadline":
+            row.details = dict(row.details, deadline_at=(end+timedelta(minutes=1)).isoformat())
+        if case == "changed":
+            raw.body += " Druga vest."
+        if case == "high_risk":
+            source.high_risk = True
+        state = core.lifecycle_state(session, 1, now=end)
+        if case in {"confirmed", "changed", "spent", "deadline", "high_risk", "permanent"}:
+            assert state["state"] == "blocked"
+            return
+        if case == "budget":
+            assert state["reason"] == "processing_error"
+            assert core.before_attempt(session, 1, now=end)
+            return
+        assert state["reason"] == "media_resumed_after_reserve"
+        assert state["deadline_at"] == deadline and state["fallback_attempts"] == 0
+        assert not core.can_offer_fallback(session, 1, now=end)
+        assert not core.adopt_fallback_request(session, 1, now=end)
+        assert not core.before_attempt(session, 1, now=end, channel="fallback")
+        if case == "cooldown":
+            assert not core.before_attempt(session, 1, now=end)
+            end = at + timedelta(minutes=45)
+        if case == "after_claim":
+            source.high_risk = True
+            assert not core.before_attempt(session, 1, now=end)
+            return
+        assert core.before_attempt(session, 1, now=end)
+        assert not core.before_attempt(session, 1, now=end)
+        core.after_error(session, 1, "GeminiWorkerError", now=end, primary_5xx=True)
+        assert row.details["reason"] == "media_reserve_retry_exhausted"
+        assert row.details["attempts"] == (3 if case in ("two_errors", "cooldown") else 2)
+
+
+@pytest.mark.parametrize("case", ["reviewed", "changed", "audit", "wrong_hash"])
+def test_media_refusal_after_unavailable_reserve(engine, case):
+    from relocant_media.services.editorial import _snapshot_member
+
+    with Session(engine) as session, session.begin():
+        raw, source = _public_source(session)
+        assert core.before_attempt(session, 1, now=NOW)
+        session.add(EditorialRun(raw_item_id=1, created_at=NOW, delivery_status="pending",
+            outcome=dict(status="skipped", reason="ranking_rejected", ranking=rank()),
+            evidence={"documents": [_snapshot_member(raw, source)]}))
+        session.flush()
+        core.after_result(session, 1, now=NOW)
+    runtime = MaterialLifecycleRuntime(engine, "belgrade", _media_provider(engine), NOW)
+    if case == "audit":
+        with Session(engine) as session, session.begin():
+            assert core.before_attempt(session, 1, now=NOW, channel="rejection_audit")
+            core.after_error(session, 1, "GeminiWorkerError", now=NOW,
+                             channel="rejection_audit", fallback_on_audit_error=True)
+    else:
+        def fail(key):
+            error = GeminiWorkerError("unavailable")
+            error.phase = "http_error_5xx"
+            error.transient_http = True
+            raise error
+
+        with pytest.raises(GeminiWorkerError):
+            runtime.process(1, fail)
+    assert ledger(engine)["state"] == "waiting_fallback"
+    runtime.now = NOW + core.FALLBACK_WAIT
+    with Session(engine) as session, session.begin():
+        row = core._read_record(session, 1)
+        if case == "changed":
+            session.get(RawItem, 1).body = "Другой текст"
+        if case == "wrong_hash":
+            review = dict(row.details["rejection_review"], article_sha256="0"*64)
+            row.details = dict(row.details, rejection_review=review,
+                               rejection_review_history=[review])
+        state = core.lifecycle_state(session, 1, now=runtime.now)
+        if case in {"changed", "wrong_hash"}:
+            assert state["state"] == "blocked"
+            return
+        assert state["next_action"] == ("audit_rejection" if case == "audit" else "retry_prepare")
+        assert state["audit_attempts"] == 1 and not state["fallback_attempts"]
+        if case == "reviewed":
+            assert core.before_attempt(session, 1, now=runtime.now)
+            return
+    assert runtime._audit(1)
+    with Session(engine) as session, session.begin():
+        assert core.before_attempt(session, 1, now=runtime.now)
+        assert core.archive_for_retry(session, 1, now=runtime.now)
+    assert ledger(engine)["attempts"] == ledger(engine)["audit_attempts"] == 2
+
+
 def _reserve_rejection(engine, *, change=None, after_error=False, grouped=False):
     from relocant_media.services.editorial import _snapshot_member
 
     with Session(engine) as session:
-        source = Source(id="media_nova", city="belgrade", name="Nova", url="https://nova.rs",
-            source_type="news_media", ownership="media", trust=1, auto_publish=True,
-            enabled=True, high_risk=False)
-        session.add(source)
-        session.flush()
-        raw = session.get(RawItem, 1)
-        raw.source_id, raw.url = source.id, "https://nova.rs/vesti/notice/"
-        session.flush()
+        raw, source = _public_source(session)
         if after_error:
             assert core.before_attempt(session, 1, now=NOW)
             core.after_error(session, 1, "GeminiWorkerError", now=NOW)

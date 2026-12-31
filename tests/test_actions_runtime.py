@@ -5204,6 +5204,79 @@ def test_probe_only_when_primary_decisions_are_saved(tmp_path, limited, problem)
         assert not gate(report, calls[:-6] + calls[-4:], None)
 
 
+@pytest.mark.parametrize("case", [
+    "provider_quota", "no_access", "short_quota", "day", "bad_scope", "unreported",
+    "completed", "overlap", "budget", "bad_response", "small", "partial", "stopped",
+    "unavailable", "preselection", "deferred_audit",
+])
+def test_probe_for_unstarted_topics_when_gpt_and_gemini_fail(tmp_path, case):
+    report = _busy_report(54)
+    error = dict(raw_item_id=6, error_type="GeminiWorkerError",
+                 error_phase="http_error_5xx", scope="gemini_5xx")
+    batch = dict(status="ranked", selected_ids=[3, 4, 5, 6], deferred_ids=list(range(7, 27)),
+                 full_review_ids=list(range(1, 7)), submitted_count=24)
+    hosted = dict(status="provider_quota_exceeded", materials=[], model_calls=1, decisions={})
+    report.update(batch_preselection=batch, processing_errors=[error], hosted_gpt_fallback=hosted)
+    calls = [dict(provider="gemini", task="batch_preselect", status="completed"),
+             dict(provider="gemini", task="rank", status="completed"),
+             dict(provider="gemini", task="rank", status="failed", error_phase="http_error_5xx"),
+             dict(provider="openai", task="rank", status="failed")]
+    quota = None
+    if case == "no_access":
+        calls.pop()
+        hosted["model_calls"] = 0
+    if case == "unavailable":
+        hosted.update(status="budget_or_provider_unavailable", stop_reason="provider_unavailable")
+    if case == "preselection":
+        batch.update(status="fallback", error_phase="http_error_5xx", error_stage="provider",
+                     error_type="GeminiWorkerError")
+        calls[0].update(status="failed", error_phase="http_error_5xx")
+    if case == "deferred_audit":
+        report["deferred_audit_ids"] = [1]
+        calls.insert(1, dict(provider="gemini", status="failed", task="audit_rejection",
+                             error_phase="http_error_5xx"))
+    if case in ("short_quota", "day"):
+        error.update(error_phase="http_error_429", scope="gemini_quota")
+        calls[2]["error_phase"] = "http_error_429"
+        quota = {"reports": [{"retry_seconds": 60 if case == "short_quota" else 86400}]}
+    if case == "bad_scope":
+        report["scope_limited"] = True
+    if case == "unreported":
+        calls.pop(2)
+    if case == "completed":
+        calls[-1]["status"] = "completed"
+    if case == "overlap":
+        batch["deferred_ids"][0] = 6
+    if case == "budget":
+        hosted["model_calls"] = 24
+    if case == "bad_response":
+        error.update(scope="material_format", error_type="StructuredOutputError")
+    if case == "small":
+        report["remaining_eligible_count"] = 3
+    if case == "partial":
+        hosted["materials"] = [{"raw_item_id": 5, "status": "failed"}]
+    if case == "stopped":
+        hosted["stop_reason"] = "call_budget"
+    (tmp_path / "server-report.json").write_text(json.dumps(report))
+    now = datetime.now(UTC)
+    ready = {"last_editorial_at": now.isoformat(), "finished_at": now.isoformat()}
+    pending, reason = runtime._schedule_queue(
+        ready, tmp_path, queue_only=False, calls=calls, quota=quota)
+    if case not in ("no_access", "provider_quota", "short_quota", "unavailable",
+                    "preselection", "deferred_audit"):
+        assert not pending and "queue_series" not in ready
+        return
+    assert pending and reason == "primary_probe_after_provider_outage"
+    assert ready["queue_series"]["kind"] == "primary_probe"
+    ready["queue_pass_pending"] = True
+    assert not runtime.queue_pass_due(ready, now+timedelta(minutes=11))
+    ready["last_intake_ok_at"] = (now+timedelta(minutes=5)).isoformat()
+    assert not runtime.queue_pass_due(ready, now+timedelta(minutes=9))
+    assert runtime.queue_pass_due(ready, now+timedelta(minutes=11))
+    assert not runtime._schedule_queue(
+        ready, tmp_path, queue_only=True, calls=calls, quota=quota)[0]
+
+
 def test_two_gemini_5xx_only_allow_one_gated_comparison(tmp_path):
     report = _busy_report(47)
     report["processing_errors"] = [{"raw_item_id": i, "error_type": "GeminiWorkerError",

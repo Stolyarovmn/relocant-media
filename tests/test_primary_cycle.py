@@ -535,6 +535,33 @@ def test_public_preview_items_count_at_first_attempt_only(queue, tmp_path):
     assert "telegram_new_ids" not in json.loads((output / "ingest.json").read_text())
 
 
+@pytest.mark.parametrize("minutes", [45, 82])
+def test_crowded_first_attempts_get_places_before_last_half_hour(queue, tmp_path, minutes):
+    engine, process = queue
+    with Session(engine) as session:
+        media = load_source_file(Path("cities/belgrade/sources/media_nova.yaml"))
+        sync_source(session, "belgrade", media)
+        rows = []
+        for i in range(47):
+            stamp = NOW - timedelta(minutes=(360-minutes) if i < 12 else 10)
+            rows.append(RawItem(source_id=media.id, external_id=f"backlog-{i}", title=f"Vest {i}",
+                url=f"https://nova.rs/tema/{i}/", body=f"Podaci za sektor {i}",
+                published_at=stamp, ingested_at=stamp, published_at_precision="instant"))
+        session.add_all(rows)
+        session.flush()
+        keys = [row.id for row in rows]
+        session.commit()
+    deadlines = {k: NOW+timedelta(minutes=minutes if k in keys[:12] else 350) for k in keys}
+    result = run_cycle(engine, city="belgrade", output=tmp_path / "crowded", now=NOW,
+        ingest=ingest_ok, process=process, limit=8, newest_first=True,
+        lifecycle_due=lambda: ([], set()), first_attempt_deadlines=lambda: deadlines,
+        preselect=lambda pool, n: ([i for i in pool if i["raw_item_id"] not in keys[:12]][:n], {}),
+        freshness_timezone="Europe/Belgrade")
+    started = result["processed_raw_item_ids"]
+    assert len(started) == len(set(started)) == 8
+    assert set(keys[:4]) <= set(started)
+
+
 def test_extended_pass_saves_small_imminent_media_group_before_next_collection(queue, tmp_path):
     engine, process = queue
     with Session(engine) as session:
