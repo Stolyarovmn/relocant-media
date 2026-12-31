@@ -343,6 +343,20 @@ def select_candidates(
                           if key in representatives)
         crowded = len(ordinary) + len(media_due) > limit
         if crowded:
+            # На пике дополнительные проходы могут исчезнуть. Оцениваем, сколько
+            # первых попыток нужно за сбор, чтобы разобрать ближайшие сроки.
+            # Для остальных тем оставляем как минимум половину обычного пакета.
+            if not queue_only and len(early_media) >= MIXED_PASS:
+                within_hour = sum(stamp <= until + FIRST_ATTEMPT_WINDOW
+                                  for stamp, _ in early_media)
+                required = min(MIXED_PASS // 2, max((within_hour + 1) // 2,
+                                                    (len(early_media) + 2) // 3))
+                if required > 1:
+                    if rescue_id is None:
+                        rescue_id = early_media[0][1]
+                    first = {first_local, rescue_id, *pressure_ids}
+                    more = [key for _, key in early_media if key not in first]
+                    pressure_ids.extend(more[:max(0, required - 1 - len(pressure_ids))])
             backlog_ids = [key for stamp, key in ordinary if stamp > until + MEDIA_LOOKAHEAD]
             if backlog_ids:
                 nearest_stamp = ordinary_media[backlog_ids[0]]

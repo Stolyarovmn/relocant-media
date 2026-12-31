@@ -1502,7 +1502,11 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
             return True, "reserve_prior_media"
         return True, "reserve_call_budget"
     settled_probe = False
-    if gate == "eligible":
+    after_outage = (not queue_only and not pending
+                    and queue_cadence.probe_after_provider_outage(report, original, quota))
+    if after_outage:
+        kind = "primary_probe"
+    elif gate == "eligible":
         kind = "recheck"
     elif gate in ("audit_settled", "format_then_quota_settled", "quota_tail_settled",
                   "comparison_tail_settled"):
@@ -1538,6 +1542,8 @@ def _schedule_queue(ready: dict[str, Any], directory: Path, *, queue_only: bool,
             return True, "queue_pressure_after_format_error"
         return True, "queue_pressure_after_recovery"
     if kind == "primary_probe":
+        if after_outage:
+            return True, "primary_probe_after_provider_outage"
         if settled_probe:
             return True, "primary_probe_after_decisions"
         return True, "primary_probe_after_reserve_stop"

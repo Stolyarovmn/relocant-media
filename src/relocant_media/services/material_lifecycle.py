@@ -314,7 +314,9 @@ def _block(session: Session, record: SchedulerRun, run: EditorialRun | None,
 def _primary_attempt_limit(data: dict[str, Any]) -> int:
     repeated = (isinstance(data.get("repeated_review_retry_at"), str)
                 and data.get("repeated_review_extra") is True)
-    return PRIMARY_ATTEMPTS + int(repeated or any(isinstance(data.get(k), str) for k in (
+    resumed = (isinstance(data.get("media_resumed_at"), str)
+               and data.get("media_resume_extra") is True)
+    return PRIMARY_ATTEMPTS + int(repeated or resumed or any(isinstance(data.get(k), str) for k in (
         "review_format_recovered_at", "selection_retry_after_5xx_at",
         "reviewed_citation_retry_at", "reviewed_retry_at")))
 
@@ -1097,8 +1099,9 @@ def _refresh(session: Session, raw_id: int, now: datetime) -> SchedulerRun:
     if (record.details["state"] == "waiting_fallback"
             and session.info.get(_QUEUED_FALLBACK_SCOPE) != raw_id
             and now >= _stamp(record.details["fallback_deadline_at"])):
-        _block(session, record, run, post, now=now, reason="fallback_deadline_exceeded")
-        return record
+        if not _resume_expired_reserve(session, record, raw, source, run, post, now):
+            _block(session, record, run, post, now=now, reason="fallback_deadline_exceeded")
+            return record
     if (fresh.action == "keep" and fresh.event_expires_at is not None
             and source.ownership == "media" and source.source_type == "news_media"):
         sweep_cache = cast(_SweepCache | None, session.info.get("material_lifecycle_cache"))
@@ -1350,10 +1353,112 @@ def _retry_interrupted_selection(
     return True
 
 
+def _media_resume_action(
+    session: Session, raw: RawItem, source: Source, run: EditorialRun | None, post: Post | None,
+    data: dict[str, Any], now: datetime,
+) -> str | None:
+    """Только техническая пауза или проверяемый отказ без черновика и доставки."""
+    from relocant_media.services.editorial import _document
+    from relocant_media.services.gpt_fallback import _registered_public, _registry
+    from relocant_media.services.material_lifecycle_runtime import retry_review
+
+    if (source.city != "belgrade" or source.ownership != "media"
+            or source.source_type != "news_media" or not source.enabled or source.high_risk
+            or not source.auto_publish or data.get("raw_item_id") != raw.id
+            or data["attempts"] not in (1, PRIMARY_ATTEMPTS) or data["fallback_attempts"]
+            or data["delivery_attempts"] or post is not None
+            or data.get("rejection_justified") is True
+            or any(data.get(k) for k in (
+                "replacement_raw_item_id", "lifecycle_root_raw_id", "fallback_reply_lease",
+                "flight_review", "flight_review_attempts", "fallback_reissued_at",
+                "selection_retry_after_5xx_at", "review_format_recovered_at",
+                "reviewed_retry_at", "reviewed_citation_retry_at", "repeated_review_retry_at"))
+            or data.get("fingerprints", {}).get(str(raw.id)) != _fingerprint(raw)
+            or not _registered_public(raw, source, _registry().get(source.id))
+            or public_article((_document(raw),)) is None
+            or any(r.payload.get("raw_item_id") == raw.id for r in _owner_reviews(session))):
+        return None
+    fresh = _fresh(raw, source, now)
+    if (fresh.action != "keep" or now + RESERVE_MIN_REMAINING > _stamp(data["deadline_at"])
+            or fresh.event_expires_at and now + RESERVE_MIN_REMAINING > fresh.event_expires_at):
+        return None
+    archive = data.get("attempt_records", [])
+    if not isinstance(archive, list) or len(archive) + int(run is not None) > PRIMARY_ATTEMPTS:
+        return None
+    if not archive and run is None:
+        return "retry_prepare" if not data["audit_attempts"] else None
+    snapshots = []
+    for item in archive:
+        if (not isinstance(item, dict) or item.get("post_id")
+                or not isinstance(item.get("outcome"), dict)
+                or not isinstance(item.get("evidence"), dict)):
+            return None
+        snapshots.append(EditorialRun(raw_item_id=raw.id, delivery_status="pending",
+                                      outcome=item["outcome"], evidence=item["evidence"]))
+    if run is not None:
+        snapshots.append(run)
+    for snapshot in snapshots:
+        result = snapshot.outcome
+        if (result.get("status") != "skipped" or result.get("reason") != "ranking_rejected"
+                or any(result.get(k) is not None for k in ("draft", "verification", "claims"))
+                or snapshot.staging_message_id is not None
+                or not _retry_snapshot_allowed(session, raw, source, snapshot, None, data, now=now)
+                or not _same_public_media(session, raw, source, snapshot)):
+            return None
+        try:
+            rank = RankingResult.model_validate(result.get("ranking"))
+        except ValueError:
+            return None
+        if rank.should_process or rank.selection is not None:
+            return None
+    if (data.get("unconfirmed_rejection_fallback") is True
+            and data.get("rejection_justified") is not False):
+        if run is not None and data["audit_attempts"] < AUDIT_ATTEMPTS:
+            return "audit_rejection"
+        return None
+    review = retry_review(session, source.city, raw.id)
+    if (data.get("rejection_justified") is False and review is not None
+            and review.profile_sha256 == load_city_profile(source.city).sha256
+            and review.reviewed_category == rank.category
+            and review.article_sha256 == hashlib.sha256(
+                _document(raw).model_dump_json().encode()).hexdigest()):
+        return "retry_prepare"
+    return None
+
+
+def _resume_expired_reserve(
+    session: Session, record: SchedulerRun, raw: RawItem, source: Source,
+    run: EditorialRun | None, post: Post | None, now: datetime,
+) -> bool:
+    data = record.details
+    if ("media_resumed_at" in data or data.get("next_action") != "fallback"
+            or data.get("reason") not in {
+                "fallback_provider_quota_exceeded", "fallback_cycle_budget_exhausted",
+                "primary_attempt_budget_exhausted", "rejection_not_justified",
+                "rejection_audit_model_unavailable"}):
+        return False
+    if (data["reason"] == "primary_attempt_budget_exhausted"
+            and not data.get("primary_resume_after") and data.get("primary_5xx") is not True):
+        return False
+    after = now
+    for key in ("primary_resume_after", "interrupted_retry_at"):
+        if data.get(key):
+            after = max(after, _stamp(data[key]))
+    action = _media_resume_action(session, raw, source, run, post, data, after)
+    if not action:
+        return False
+    _set(record, now=now, state="waiting", action=action, reason="media_resumed_after_reserve",
+         next_at=after, media_resumed_at=now.isoformat(), retry_authorized=False,
+         media_resume_extra=action == "retry_prepare" and data["attempts"] == PRIMARY_ATTEMPTS)
+    return True
+
+
 def _fallback_or_block(session: Session, record: SchedulerRun, run: EditorialRun | None,
                        post: Post | None, now: datetime, *,
                        reason: str = "primary_attempt_budget_exhausted") -> None:
-    if record.details["fallback_attempts"] >= FALLBACK_ATTEMPTS:
+    if record.details.get("media_resumed_at"):
+        _block(session, record, run, post, now=now, reason="media_reserve_retry_exhausted")
+    elif record.details["fallback_attempts"] >= FALLBACK_ATTEMPTS:
         if _retry_interrupted_selection(session, record, run, post, now):
             return
         _block(session, record, run, post, now=now, reason="attempt_budget_exhausted")
@@ -1509,6 +1614,14 @@ def before_attempt(session: Session, raw_id: int, *, now: datetime,
     if data["next_action"] not in allowed and not early_fallback:
         return False
     raw, source, run, post = _objects(session, raw_id)
+    if "media_resumed_at" in data:
+        if channel == "fallback" and session.info.get(_QUEUED_FALLBACK_SCOPE) != raw_id:
+            return False
+        if (data["reason"] in {"media_resumed_after_reserve", "primary_quota_cooldown"}
+                and _media_resume_action(session, raw, source, run, post, data, now)
+                != data["next_action"]):
+            _block(session, record, run, post, now=now, reason="source_or_evidence_changed")
+            return False
     if (channel == "primary" and "reviewed_retry_at" in data
             and (run is not None or post is not None
                  or not _reviewed_refusal_matches(session, raw, source, data, now))):
@@ -1688,6 +1801,7 @@ def adopt_fallback_request(session: Session, raw_id: int, *, now: datetime) -> b
     record = _refresh(session, raw_id, now)
     data = record.details
     if (data.get("state") in TERMINAL_STATES or data.get("state") == "processing"
+            or data.get("media_resumed_at")
             or data.get("reason") == FLIGHT_REVIEW_REASON
             or data.get("next_action") not in {"prepare", "retry_prepare", "repair", "fallback"}
             or data["fallback_attempts"] >= FALLBACK_ATTEMPTS):
@@ -1859,10 +1973,6 @@ def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime,
     if (data["state"] != "processing" or data.get("attempt_kind") != "fallback"
             or not data["fallback_attempts"]):
         return
-    if now >= _stamp(data["fallback_deadline_at"]):
-        _, _, run, post = _objects(session, raw_id)
-        _block(session, record, run, post, now=now, reason="fallback_deadline_exceeded")
-        return
     if data.get("deferred_primary_at"):
         # Если оба провайдера на паузе, не оставляем новую тему только в резерве.
         _set(record, now=now, state="waiting", action="retry_prepare",
@@ -1888,6 +1998,8 @@ def release_fallback_attempt(session: Session, raw_id: int, *, now: datetime,
                  "fallback_provider_quota_exceeded"), next_at=now,
          attempt_kind=None, attempt_deadline_at=None, fallback_reply_lease=None,
          fallback_attempts=data["fallback_attempts"] - 1, retry_authorized=False)
+    if now >= _stamp(data["fallback_deadline_at"]):
+        _refresh(session, raw_id, now)
 
 
 def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime,
@@ -1905,6 +2017,9 @@ def after_error(session: Session, raw_id: int, error_type: str, *, now: datetime
     kind = error_type if error_type.isidentifier() and len(error_type) <= 80 else "ProcessingError"
     attempt_kind = channel or data.get("attempt_kind", "primary")
     record.details = {**data, "last_error_type": kind}
+    if attempt_kind == "primary":
+        record.details = {**record.details, "primary_resume_after": (
+            (now + reviewed_delay).isoformat() if reviewed_delay is not None else None)}
     if (primary_5xx and kind == "GeminiWorkerError" and attempt_kind == "primary"
             and data.get("attempt_kind") == "primary" and data.get("state") == "processing"):
         record.details = {**record.details, "primary_5xx": True}
@@ -1980,6 +2095,13 @@ def rejection_reviewed(session: Session, raw_id: int, *, justified: bool,
                       "rejection_justified": justified}
     if justified:
         _block(session, record, run, post, now=now, reason=confirmed_reason)
+    elif (record.details.get("media_resumed_at")
+          and record.details["attempts"] < PRIMARY_ATTEMPTS
+          and _media_resume_action(session, raw, source, run, post,
+                                   record.details, now) == "retry_prepare"):
+        _set(record, now=now, state="waiting", action="retry_prepare",
+             reason="media_resumed_after_reserve", next_at=now,
+             unconfirmed_rejection_fallback=False)
     elif (record.details["rejection_audits"] == AUDIT_ATTEMPTS
           and "repeated_review_retry_at" not in record.details
           and now + RESERVE_MIN_REMAINING <= _stamp(record.details["deadline_at"])
@@ -2151,8 +2273,11 @@ def can_admit_queued_fallback(
     )
     recovery_waiting = (
         record.status == data.get("state") == "waiting"
-        and data.get("reason") == _REVIEW_FORMAT_RECOVERY
-        and data.get("attempts") == PRIMARY_ATTEMPTS
+        and ((data.get("reason") == _REVIEW_FORMAT_RECOVERY
+              and data.get("attempts") == PRIMARY_ATTEMPTS)
+             or (data.get("reason") == "media_resumed_after_reserve"
+                 and data.get("next_action") == "retry_prepare"
+                 and not data.get("attempt_records")))
     )
     if not (closed_by_timer or recovery_waiting) and (
         record.status != "waiting_fallback" or data.get("state") != "waiting_fallback"
@@ -2245,7 +2370,8 @@ def can_offer_fallback(session: Session, raw_id: int, *, now: datetime) -> bool:
     if session.get(RawItem, raw_id) is None:
         return False
     record = _read_record(session, raw_id)
-    return not (fallback_attempt_spent(record) or _closed_record(session, raw_id, record, now))
+    return not (record is not None and record.details.get("media_resumed_at")
+                or fallback_attempt_spent(record) or _closed_record(session, raw_id, record, now))
 
 
 def _closed_record(

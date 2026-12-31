@@ -367,7 +367,7 @@ class MaterialLifecycleRuntime:
         offer = False
         if (self.fallback_enabled and run is None and not audit
                 and state.get("next_action") in {"prepare", "retry_prepare"}
-                and state["fallback_attempts"] == 0):
+                and state["fallback_attempts"] == 0 and not state.get("media_resumed_at")):
             raw, source, _, _ = core._objects(session, raw_id)
             offer = (source.ownership in {"official", "media"}
                      and _registered_public(raw, source, _registry().get(source.id)))
