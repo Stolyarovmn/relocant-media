@@ -92,6 +92,21 @@ def test_only_public_media_utility_review_compares_similar_published_texts(kind)
     assert result.outcome.draft == draft
 
 
+@pytest.mark.parametrize("category", ["economy", "utilities", "schools"])
+def test_media_review_separates_language_from_financial_and_legal_risk(category):
+    original = media_package()
+    ranking = original.outcome.ranking.model_copy(update={"category": category})
+    value = original.model_copy(update={
+        "outcome": original.outcome.model_copy(update={"ranking": ranking})})
+    provider = Provider()
+    reviewed_package(value, provider, lambda: documents(value))
+    facts, utility = (c["system_instruction"] for c in provider.calls)
+    for prompt in (facts, utility):
+        assert "русский рубричный хештег" in prompt and "source_local_dates" in prompt
+    assert "Правовые условия получения выплат" in facts
+    assert "Правовые условия получения выплат" not in utility
+
+
 def wrong_quote(original, facts):
     check = facts_check_for(original.model_dump(mode="json"))
     check["segments"][0]["citations"][0]["quote"] = "Не из статьи"

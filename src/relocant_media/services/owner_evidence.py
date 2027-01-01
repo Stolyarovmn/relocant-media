@@ -8,6 +8,21 @@ from relocant_media.domain.sensitivity import sensitive_signals
 from relocant_media.storage.models import EditorialRun, RawItem, Source
 
 _NAMES = re.compile(r"\bimena za dečake\b", re.I)
+_FICTIONAL_BOY = re.compile(r"\bdečak ([A-ZČĆŽŠĐ][a-zčćžšđ]{2,35})\b")
+_FAIRY_TALE = re.compile(r"\bglavni junak (?:ove |te )?bajke\b", re.I)
+
+
+def _without_story_character(text: str) -> str:
+    """В той же аннотации должны быть прямо названы герой и жанр книги."""
+    match = _FICTIONAL_BOY.search(text)
+    if (match and _FAIRY_TALE.search(text)
+            and re.search(r"\bknjig[aeiu]\b", text, re.I)
+            and re.search(rf"\b{re.escape(match[1])} je (?:heroj|junak)\b", text)
+            and not re.search(r"\b(?:stvarn\w*|istinit\w*|godina|godišnj\w*)\b", text, re.I)):
+        return text[:match.start()] + match[1] + text[match.end():]
+    return text
+
+
 _BIOGRAPHY = re.compile(
     r"\bpreminu(?:o|la)(?:[ \t]+je)?(?:[ \t]+u[ \t]+Beogradu)?[ \t]+"
     r"(?:(?:[1-9]|[12][0-9]|3[01])\.[ \t]+"
@@ -30,6 +45,9 @@ def cultural_reference(category: str, sources: list[str], draft: str) -> bool:
     source = "\n".join(sources)
     if not sensitive_signals([source]):
         return False
+    if _FAIRY_TALE.search(source):
+        # Разные публикации не могут подтвердить вымышленность персонажа друг друга.
+        return not sensitive_signals([*map(_without_story_character, sources), draft])
     # Год прямо относится к смерти в сербской биографической справке.
     # Упоминания в черновике и любые другие сигналы требуют прежней проверки.
     if _BIOGRAPHY.search(source):

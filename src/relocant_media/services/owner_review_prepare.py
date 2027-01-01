@@ -160,6 +160,7 @@ def _still_missing_official(session: Session, run: EditorialRun, now: datetime) 
 
 def pending_owner_decision_holds(
     engine: Engine, *, now: datetime | None = None, quota_reserve: bool = False,
+    primary_paused: bool = False,
 ) -> list[int]:
     """Return fresh drafted outcomes the editorial could not decide, still unreviewed."""
     checked_at = now if now is not None else datetime.now(UTC)
@@ -201,7 +202,7 @@ def pending_owner_decision_holds(
                 verified_at=item.ingested_at,
             ).action == "keep"
             and owner_preparation_due(session, run.raw_item_id, now=checked_at,
-                                      quota_reserve=quota_reserve)
+                                      quota_reserve=quota_reserve, primary_paused=primary_paused)
             and not _still_missing_official(session, run, checked_at)
         ]
         # При равных сроках остаётся исходный порядок. Ожидание официального
@@ -504,9 +505,10 @@ class _OwnerReviewAttempt:
             self.audit(entry)
 
     def generate_json(self, *, task: str, **kwargs: Any) -> str:
-        if (self.early_repair and self.stages == ["repair_draft"]
+        if (self.early_repair and self.stages in (["repair_draft"], ["repair_draft"] * 2)
                 and task == "independent_facts"):
-            self.initial_round = 1
+            self.initial_round = len(self.stages)
+            self.early_repair = False
             self.stages.clear()
         self.stages.append(task)
         try:
@@ -514,7 +516,7 @@ class _OwnerReviewAttempt:
         except GeminiWorkerError as error:
             self.server_delay = error.phase == "http_error_5xx" and error.server_delay is True
             if (self.stages == ["independent_facts"]
-                    or self.early_repair and self.stages == ["repair_draft"]
+                    or self.early_repair and self.stages in (["repair_draft"], ["repair_draft"] * 2)
                     or self.facts_approved
                     and self.stages == ["independent_facts", "independent_utility"]):
                 self.interruption = error
@@ -756,9 +758,12 @@ def _paused_version_matches(session: Session, raw_id: int, now: datetime) -> boo
                                       after_attempts=record.details["owner_prepare_attempts"]))
 
 
-def paused_owner_draft(engine: Engine, now: datetime) -> int | None:
+def paused_owner_draft(
+    engine: Engine, now: datetime, *, primary_paused: bool = False,
+) -> int | None:
     """Ближайший срок среди открытых черновиков, прерванных паузой Gemini."""
-    pending = pending_owner_decision_holds(engine, now=now, quota_reserve=True)
+    pending = pending_owner_decision_holds(engine, now=now, quota_reserve=True,
+                                          primary_paused=primary_paused)
     choices = []
     with Session(engine) as session:
         for raw_id in pending:
@@ -782,13 +787,15 @@ def prepare_owner_decision_holds(
     cooldown_remaining: Callable[[], float] | None = None,
     reserve_raw_id: int | None = None,
     quota_reserve: bool = False,
+    primary_paused: bool = False,
 ) -> dict[str, int]:
     """Attach two fresh independent reviews while preserving final HUMAN_REVIEW status."""
     prepared = 0
     blocked = 0
     if quota_reserve and (type(reserve_raw_id) is not int or reserve_raw_id <= 0):
         raise ValueError("Нужен номер открытой статьи для повторной проверки")
-    pending = pending_owner_decision_holds(engine, now=now, quota_reserve=quota_reserve)
+    pending = pending_owner_decision_holds(engine, now=now, quota_reserve=quota_reserve,
+                                          primary_paused=primary_paused)
     if reserve_raw_id is not None:
         pending = [i for i in pending if type(reserve_raw_id) is int and i == reserve_raw_id]
     for raw_item_id in pending[:limit]:
@@ -812,6 +819,7 @@ def prepare_owner_decision_holds(
                     continue
                 if not owner_preparation_due(
                     session, raw_item_id, now=claimed_at, claim=True, quota_reserve=quota_reserve,
+                    primary_paused=primary_paused,
                 ):
                     continue
                 session.commit()

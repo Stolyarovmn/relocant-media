@@ -22,7 +22,7 @@ from relocant_media.domain.audience import local_road_closure, local_utility_not
 from relocant_media.domain.event_map_policy import event_map_review_reason
 from relocant_media.domain.flight_notices import city_carriers
 from relocant_media.domain.map_links import is_map_event_url
-from relocant_media.domain.policy import OWNER_DECISION_REASONS
+from relocant_media.domain.policy import HIGH_RISK_CATEGORIES, OWNER_DECISION_REASONS
 from relocant_media.domain.quiet_hours import QUIET_END, QUIET_START, QUIET_ZONE
 from relocant_media.domain.roundup_receipt import ROUNDUP_RECEIPT, RoundupProof, confirmed_roundup
 from relocant_media.ops.collection_timing import COLLECTION_GROUPS
@@ -322,6 +322,33 @@ def _daily_queue_flow(db: sqlite3.Connection, bounds: tuple[str, str]) -> dict[s
             "stale_before_first_attempt": stale}
 
 
+def _approval_stop(outcome: dict[str, Any]) -> str:
+    """Общий запрет выпуска сам по себе не доказывает чувствительность сюжета."""
+    ranking = outcome.get("ranking")
+    category = ranking.get("category") if isinstance(ranking, dict) else None
+    if isinstance(category, str) and category in HIGH_RISK_CATEGORIES | {"health"}:
+        return "category_or_source"
+    block = outcome.get("_lifecycle_block")
+    prior = block.get("previous_reason") if isinstance(block, dict) else None
+    if isinstance(prior, str) and prior.startswith("draft_coverage_"):
+        return "coverage"
+    package = outcome.get("_package")
+    reviews = package.get("reviews") if isinstance(package, dict) else None
+    if not isinstance(reviews, list) or len(reviews) != 2 or not all(
+            isinstance(r, dict) for r in reviews):
+        return "category_or_source"
+    for review in reviews:
+        check = review.get("facts_check")
+        if review.get("role") == "facts" and isinstance(check, dict):
+            if check.get("publication_scope") == "sensitive_substance":
+                return "sensitive"
+            if check.get("publication_scope") == "uncertain":
+                return "uncertain"
+    if any(r.get("verdict") != "approve" or r.get("flags") for r in reviews):
+        return "review_blocked"
+    return "category_or_source"
+
+
 def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
     """Аудит календарного дня: только публичные номера, счётчики и коды причин.
 
@@ -378,6 +405,16 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                 standalone.add(message_id)
             else:
                 unconfirmed_roundups.append(message_id)
+        media_stops = Counter(_approval_stop(json.loads(o)) for (o,) in db.execute(
+            """SELECT e.outcome FROM editorial_run e
+               JOIN raw_item r ON r.id=e.raw_item_id JOIN source s ON s.id=r.source_id
+               WHERE s.city='belgrade' AND s.ownership='media' AND s.source_type='news_media'
+                 AND julianday(e.created_at) BETWEEN julianday(?) AND julianday(?)
+                 AND json_type(e.outcome,'$.draft')='object'
+                 AND json_type(e.outcome,'$._reader_submission_id') IS NULL
+                 AND json_extract(e.outcome,'$.status')='blocked'
+                 AND json_extract(e.outcome,'$.reason')=
+                    'lifecycle_separate_publication_approval_required'""", bounds))
         decisions = db.execute(
             """SELECT json_extract(editorial_run.outcome, '$.status'),
                       json_extract(editorial_run.outcome, '$.reason'),
@@ -550,6 +587,7 @@ def observe_day(snapshot: Path, now: datetime) -> dict[str, Any]:
                       for (status, reason), count in decision_counts.most_common(20)],
         # Current states of today's editorial runs, not a count of sends or approvals.
         "owner_review_flow": owner_flow,
+        "media_approval_stops": dict(media_stops),
         "unsupported_repair_closures": {
             "total": repair_closures[0], "now_source_changed": repair_closures[1],
             "before_selection": repair_closures[2],
