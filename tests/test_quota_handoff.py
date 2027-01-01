@@ -1335,7 +1335,8 @@ def test_spare_audit_yields_to_owner_and_to_incomplete_packet(tmp_path, monkeypa
                        lifecycle_reason="waiting_for_owner_review_preparation")
         return {"status": "processed", "materials": [row]}
 
-    def retry(engine, provider, reserve, result):
+    def retry(engine, provider, reserve, result, *, primary_paused):
+        assert not primary_paused
         if case == "paused_draft":
             reserve.calls += 2
             result["owner_retry_calls"] = 2

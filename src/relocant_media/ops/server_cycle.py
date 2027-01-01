@@ -2064,6 +2064,7 @@ def _public_owner_candidates(
 
 def _retry_paused_owner_draft(
     engine: Engine, provider: ServerAI, reserve: "OpenAIResponsesProvider", result: dict[str, Any],
+    *, primary_paused: bool,
 ) -> None:
     """Одна прерванная проверка из прошлых циклов, без нового прохода."""
     from relocant_media.ai.openai_responses import MIN_CALLS_TO_START
@@ -2077,7 +2078,7 @@ def _retry_paused_owner_draft(
     try:
         if not reserve.can_start():
             return
-        raw_id = paused_owner_draft(engine, datetime.now(UTC))
+        raw_id = paused_owner_draft(engine, datetime.now(UTC), primary_paused=primary_paused)
         if raw_id is None:
             return
         if not before:
@@ -2087,6 +2088,7 @@ def _retry_paused_owner_draft(
         reserve.call_limit = min(reserve.call_limit, before + MIN_CALLS_TO_START)
         summary = prepare_owner_decision_holds(
             engine, provider, fetch_documents, limit=1, reserve_raw_id=raw_id, quota_reserve=True,
+            primary_paused=primary_paused,
         )
         if summary["prepared"] or summary["blocked"]:
             result["owner_retry_prepared"] = summary["prepared"]
@@ -2221,7 +2223,9 @@ def _process_hosted_gpt(
                         and result["status"] == "no_pending_candidates"
                         and not result.get("stop_reason") and not result.get("not_started_count"))
                 if candidates is not None and (owner_retry or spare or idle):
-                    _retry_paused_owner_draft(engine, provider, reserve, result)
+                    _retry_paused_owner_draft(
+                        engine, provider, reserve, result, primary_paused=owner_cooldown() > 0,
+                    )
                     # Проверка отказа не вытесняет черновик, в резерве остаётся
                     # полный запас для следующей темы даже после этого вызова.
                     if (spare and audit_ids and not candidates and reserve.calls == before

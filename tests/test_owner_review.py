@@ -843,6 +843,7 @@ def test_late_matching_official_source_allows_live_checks_only(engine, case):
     "Na izložbi su predstavljena stara imena za dečake i njihova značenja.",
     "Izložba je posvećena književnici. Preminula je u Beogradu 5. aprila 1958. godine.",
     "Prikazana je istorija grada. Tito je preminuo 1980. godine.",
+    "Nova knjiga u prodaji. Glavni junak ove bajke je dečak Lumen. Lumen je heroj priče.",
 ])
 async def test_cultural_reference_goes_to_owner_only_after_independent_review(engine, text):
     key = _sensitive_public_story(engine, text)
@@ -857,6 +858,22 @@ async def test_cultural_reference_goes_to_owner_only_after_independent_review(en
         engine, ReviewBot(), owner_user_id=OWNER, owner_chat_id=OWNER_CHAT, enabled=True,
     )
     assert result["queued"] == 1
+
+
+@pytest.mark.parametrize("suffix", [
+    " Dečak Marko je nestao.", " U pitanju je istinita priča.", " Ima 11 godina.",
+    " Autor govori o nasilju.", " Dečak Lumen je nestao.",
+])
+def test_fictional_character_never_clears_other_risk(suffix):
+    from relocant_media.services.owner_evidence import cultural_reference
+
+    story = "Nova knjiga. Glavni junak ove bajke je dečak Lumen. Lumen je heroj priče."
+    assert not cultural_reference("culture", [story + suffix], "Новая книга.")
+    assert not cultural_reference("culture", [story], "Пропал мальчик.")
+    assert not cultural_reference("culture", [story.replace("Lumen je", "Petar je")],
+                                  "Вышла книга.")
+    assert not cultural_reference("culture", story.split(" je dečak ")[:1] + ["dečak Lumen"],
+                                  "Вышла книга.")
 
 
 @pytest.mark.parametrize("suffix", [
@@ -1131,7 +1148,9 @@ def test_last_owner_slot_after_repeated_outage_is_only_for_matching_reserve(engi
         assert not session.scalar(select(func.count()).select_from(Submission))
 
 
-@pytest.mark.parametrize("stop", ["repair", "facts", "utility", "coverage", "after_reject"])
+@pytest.mark.parametrize("stop", [
+    "repair", "facts", "utility", "coverage", "after_reject", "second_repair", "after_two",
+])
 def test_initial_translation_and_coverage_retry_survive_worker_interruption(engine, stop):
     raw_id = _reserve_draft(engine)
     with Session(engine) as session, session.begin():
@@ -1149,7 +1168,9 @@ def test_initial_translation_and_coverage_retry_survive_worker_interruption(engi
             if task == "repair_draft":
                 self.calls.append(task)
                 assert payload["review_comments"][0]["role"] == "language_guard"
-                if stop != "repair":
+                if stop in ("second_repair", "after_two") and len(self.calls) == 1:
+                    return json.dumps(payload["package"]["outcome"]["draft"])
+                if stop not in ("repair", "second_repair"):
                     return json.dumps(original)
             else:
                 response = json.loads(super().generate_json(**kwargs))
@@ -1362,6 +1383,7 @@ def test_quota_retry_uses_only_idle_capacity_in_a_full_cycle(engine, tmp_path, m
 @pytest.mark.parametrize("case", [
     "facts", "utility", "changed", "unconfirmed", "no_delay", "first_rejected",
     "second_rejected", "no_time", "tamper", "resumed", "last_error",
+    "new_pause", "late_pause", "changed_in_pause",
 ])
 def test_only_two_matching_server_delays_can_move_the_last_review_to_gpt(engine, case):
     from relocant_media.services.material_lifecycle import _read_record
@@ -1391,7 +1413,7 @@ def test_only_two_matching_server_delays_can_move_the_last_review_to_gpt(engine,
                 with Session(engine) as session, session.begin():
                     run = session.get(EditorialRun, raw_id)
                     run.outcome = {**run.outcome, "_extra": "new"}
-    if case == "tamper":
+    if case in ("tamper", "changed_in_pause"):
         with Session(engine) as session, session.begin():
             record = _read_record(session, raw_id)
             record.details = {**record.details, "owner_first_5xx_version": "changed"}
@@ -1400,12 +1422,17 @@ def test_only_two_matching_server_delays_can_move_the_last_review_to_gpt(engine,
     if case == "resumed":
         now = second + timedelta(minutes=30)
         assert pending_owner_decision_holds(engine, now=now) == [raw_id]
-    allowed = case in ("facts", "utility", "last_error")
-    assert paused_owner_draft(engine, now) == (raw_id if allowed else None)
+    paused = case in ("new_pause", "late_pause", "changed_in_pause")
+    if paused:
+        now = second + timedelta(minutes=60 if case == "late_pause" else 38)
+        assert paused_owner_draft(engine, now) is None
+    allowed = case in ("facts", "utility", "last_error", "new_pause")
+    assert paused_owner_draft(engine, now, primary_paused=paused) == (raw_id if allowed else None)
     provider = (InterruptedReview("independent_facts", ValueError("PRIVATE"))
                 if case == "last_error" else ReviewProvider())
     result = prepare_owner_decision_holds(
         engine, provider, _live, now=now, reserve_raw_id=raw_id, quota_reserve=True,
+        primary_paused=paused,
     )
     assert result == {"prepared": int(allowed and case != "last_error"),
                       "blocked": int(case == "last_error")}
@@ -2421,7 +2448,9 @@ async def test_card_opens_with_the_reason_and_keeps_it_out_of_the_published_text
     assert "Почему" not in _publication_text(package)
 
 
-def _store_reviewed_story(engine, *, category="events", ownership="media", news_media=False):
+def _store_reviewed_story(
+    engine, *, category="events", ownership="media", news_media=False, title=None,
+):
     """A fully reviewed story from a verified media source on the normal (auto) path."""
     with Session(engine) as session:
         _, _, raw_id = prepare_service(session, category=category)
@@ -2432,6 +2461,8 @@ def _store_reviewed_story(engine, *, category="events", ownership="media", news_
         source.auto_publish = True
         session.commit()
         payload = package_payload()
+        if title:
+            item.title = payload["evidence"]["title"] = title
         if news_media:
             source.source_type = "news_media"
             session.commit()
@@ -2450,6 +2481,65 @@ def _store_reviewed_story(engine, *, category="events", ownership="media", news_
         bind_context(payload)
         run = import_package(session, parse(payload), now=NOW)
         return raw_id, run.outcome["status"], run.outcome.get("reason")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "valid", "no_receipt", "changed", "expired", "different", "wrong_draft", "duplicate",
+])
+async def test_only_received_durable_media_gets_one_owner_window(engine, case):
+    key, _, _ = _store_reviewed_story(
+        engine, category="economy", news_media=True, title="Novi minimalac u Srbiji")
+    with Session(engine) as session, session.begin():
+        state = lifecycle_state(session, key, now=NOW)
+        assert state["next_action"] == "owner_approval"
+    args = dict(owner_user_id=OWNER, owner_chat_id=OWNER_CHAT, enabled=True)
+    assert (await queue_owner_reviews(engine, ReviewBot(), **args))["queued"] == 1
+    sent = NOW + timedelta(minutes=10)
+    with Session(engine) as session, session.begin():
+        card = session.scalar(select(Submission).where(Submission.kind == OWNER_REVIEW_KIND))
+        card.created_at = sent
+        if case == "no_receipt":
+            card.telegram_message_id = None
+        elif case == "changed":
+            session.get(RawItem, key).title += "!"
+        elif case == "different":
+            card.payload = {**card.payload, "package_sha256": "1" * 64}
+        elif case == "wrong_draft":
+            card.payload = {**card.payload, "draft_sha256": "1" * 64}
+        elif case == "duplicate":
+            card.payload = {**card.payload, "version": 2}
+    now = datetime.fromisoformat(state["deadline_at"]) if case == "expired" else sent
+    with Session(engine) as session, session.begin():
+        final = lifecycle_state(session, key, now=now)
+        if case != "valid":
+            assert final["deadline_at"] == state["deadline_at"]
+            assert "owner_original_deadline_at" not in final
+            return
+        assert final["owner_original_deadline_at"] == state["deadline_at"]
+        assert final["deadline_at"] == (sent+timedelta(hours=16)).isoformat()
+        later = sent + timedelta(hours=13)
+        assert lifecycle_state(session, key, now=later)["deadline_at"] == final["deadline_at"]
+        assert not before_delivery_attempt(session, key, now=later, channel="owner")
+        assert not before_delivery_attempt(session, key, now=later)
+        assert lifecycle_state(session, key, now=sent+timedelta(hours=16))["reason"] == (
+            "material_deadline_exceeded")
+
+
+def test_response_window_is_capped_and_excludes_warnings():
+    from relocant_media.services.material_lifecycle import _owner_response_end
+
+    kwargs = dict(first=NOW, sent=NOW+timedelta(hours=5), published=NOW,
+                  event_end=NOW+timedelta(hours=15))
+    assert _owner_response_end(
+        "utilities", "Prijava stanja brojila", **kwargs) == kwargs["event_end"]
+    assert _owner_response_end("events", "Filmski festival", **kwargs) == kwargs["event_end"]
+    assert _owner_response_end("utilities", "Upozorenje: stanje brojila", **kwargs) is None
+    assert _owner_response_end("utilities", "RHMZ najavljuje sneg", **kwargs) is None
+    assert _owner_response_end("transport", "Autobus", **kwargs) is None
+    kwargs["event_end"] = None
+    assert _owner_response_end("culture", "Festival", **kwargs) is None
+    assert _owner_response_end("economy", "Minimalac", **kwargs) == NOW+timedelta(hours=20)
 
 
 def _service_draft(engine, category):

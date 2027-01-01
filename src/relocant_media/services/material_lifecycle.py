@@ -420,6 +420,85 @@ def _wait_for_owner(record: SchedulerRun, *, now: datetime) -> None:
              reason="waiting_for_owner_approval", next_at=_stamp(record.details["deadline_at"]))
 
 
+def _owner_response_end(
+    category: str, title: str, *, sent: datetime, first: datetime,
+    published: datetime, event_end: datetime | None,
+) -> datetime | None:
+    """Запас для решения по длительным темам. Срочные предупреждения не переносим."""
+    if re.search(r"\b(?:hitn|upozor|obustav|prekid|nestan|kvar|otkaz|odlož|evaku|"
+                 r"хитн|упозор|обустав|прекид|нестан|квар|отказ|одлож|еваку)", title, re.I):
+        return None
+    if category == "economy":
+        if not re.search(r"\b(?:minimalac|minimaln\w* (?:cen|zarad|plat)|"
+                         r"минималац|минималн\w* (?:цен|зарад|плат))", title, re.I):
+            return None
+    elif category == "utilities":
+        if not event_end or not re.search(
+                r"\b(?:stanj[ae] brojila|стањ[ае] бројила)", title, re.I):
+            return None
+    elif not (category in {"culture", "events"} and event_end):
+        return None
+    end = min(sent + timedelta(hours=16), first + timedelta(hours=20),
+              published + timedelta(hours=24))
+    return min(end, event_end) if event_end else end
+
+
+def _allow_owner_response(
+    session: Session, record: SchedulerRun, raw: RawItem, source: Source, run: EditorialRun,
+    *, category: str, now: datetime, fresh: FreshnessDecision,
+) -> None:
+    """Однократно после квитанции Telegram на ту же проверенную версию."""
+    data = record.details
+    if (data.get("next_action") != "owner_approval" or record.status != "waiting"
+            or data.get("state") != "waiting" or data.get("delivery_attempts") != 0
+            or any(k in data for k in ("owner_original_deadline_at", "replacement_raw_item_id",
+                                       "lifecycle_root_raw_id"))
+            or source.city != "belgrade" or source.source_type != "news_media"
+            or source.ownership != "media" or source.high_risk or not source.auto_publish
+            or fresh.action != "keep" or raw.published_at is None
+            or run.outcome.get("reason") != "package_requires_review"
+            or "_reader_submission_id" in run.outcome):
+        return
+    cards = [r for r in _owner_reviews(session) if r.payload.get("raw_item_id") == raw.id]
+    if len(cards) != 1:
+        return
+    card = cards[0]
+    if (card.status != "pending" or type(card.telegram_message_id) is not int
+            or card.telegram_message_id <= 0 or card.payload.get("version") != 1
+            or card.payload.get("post_id") != run.post_id or "owner_decision" in card.payload
+            or card.payload.get("package_sha256") != run.outcome.get("_package_sha256")):
+        return
+    from relocant_media.ai.package import draft_sha256, package_facts_scope
+    from relocant_media.services.owner_review import _validated_pending_package
+
+    try:
+        first, sent = _stamp(data["first_seen_at"]), _now(card.created_at)
+        old = _stamp(data["deadline_at"])
+        if not first <= sent <= now < old:
+            return
+        end = _owner_response_end(
+            category, raw.title, sent=sent, first=first, published=_now(raw.published_at),
+            event_end=fresh.event_expires_at)
+        if end is None or end <= old:
+            return
+        *_, package = _validated_pending_package(session, raw.id, now=now)
+        if (package.urgent or package.linked_update or package.event is None
+                or len(package.event.documents) != 1
+                or package_facts_scope(package) != "ordinary_local"
+                or package.outcome.ranking.category != category
+                or draft_sha256(package.outcome.draft) != card.payload.get("draft_sha256")
+                or sensitive_topic_reason([raw.title, raw.body, package.outcome.draft.title,
+                                           package.outcome.draft.body])):
+            return
+        end = min(end, *(r.reviewed_at + timedelta(hours=24) for r in package.reviews))
+        if end <= old or _fresh(raw, source, end - timedelta(seconds=1)).action != "keep":
+            return
+    except (ValueError, TypeError, KeyError):
+        return
+    record.details = {**data, "owner_original_deadline_at": old.isoformat(),
+                      "deadline_at": end.isoformat(), "next_attempt_at": end.isoformat()}
+
+
 def _media_owner_route(
     session: Session, record: SchedulerRun, raw: RawItem, source: Source,
     run: EditorialRun, post: Post, *, category: str, now: datetime, fresh: FreshnessDecision,
@@ -534,7 +613,7 @@ def defer_interrupted_owner_review(
 
 def owner_preparation_due(
     session: Session, raw_id: int, *, now: datetime, claim: bool = False,
-    quota_reserve: bool = False,
+    quota_reserve: bool = False, primary_paused: bool = False,
 ) -> bool:
     """Limit independent review attempts without consuming primary or fallback slots."""
     if is_terminal_blocked(session, raw_id, now=now):
@@ -575,11 +654,15 @@ def owner_preparation_due(
             and data["owner_quota_version"] in (
                 data.get("owner_first_quota_version"), data.get("owner_first_5xx_version"))
         )
+        # Новый сбор после двух задержек может начаться позже получаса.
+        # Только при новой паузе Gemini делим оставшуюся третью попытку с GPT.
+        interrupted_again = (delayed and quota_reserve and primary_paused
+                             and until <= now < until + _OWNER_PREPARE_DELAY)
         if (not (quota or delayed or repeated_quota or urgent)
                 or data.get("state") != "waiting" or data.get("raw_item_id") != raw_id
                 or not _validate(data) or (delayed and after >= _stamp(data["deadline_at"]))
                 or now < after - _OWNER_PREPARE_DELAY
-                or (now < until) != quota_reserve):
+                or ((now < until) != quota_reserve and not interrupted_again)):
             return False
     if attempts and not quota_reserve:
         try:
@@ -1110,6 +1193,9 @@ def _refresh(session: Session, raw_id: int, now: datetime) -> SchedulerRun:
     owner_approved = _owner_approved(session, raw_id, run)
     ranking = (run.outcome if run else {}).get("ranking")
     category = str(ranking.get("category", "")).strip().lower() if isinstance(ranking, dict) else ""
+    if not owner_approved and run is not None and post is not None:
+        _allow_owner_response(session, record, raw, source, run, category=category,
+                              now=now, fresh=fresh)
     if (not owner_approved and run is not None and post is not None
             and _media_owner_route(session, record, raw, source, run, post,
                                    category=category, now=now, fresh=fresh)):

@@ -57,6 +57,24 @@ def test_committed_receipt_reads_only_the_matching_local_snapshot(
         }
 
 
+def test_media_approval_stops_do_not_label_every_failed_draft_sensitive():
+    from relocant_media.ops.editorial_cycle_observation import _approval_stop
+
+    facts = {"role": "facts", "verdict": "approve",
+             "facts_check": {"publication_scope": "ordinary_local"}}
+    utility = {"role": "utility", "verdict": "reject", "flags": ["PRIVATE"]}
+    outcome = {"_package": {"reviews": [utility, facts]}}
+    assert _approval_stop({}) == "category_or_source"
+    assert _approval_stop(outcome) == "review_blocked"
+    assert _approval_stop({**outcome, "ranking": {"category": "health"}}) == "category_or_source"
+    facts["facts_check"]["publication_scope"] = "uncertain"
+    assert _approval_stop(outcome) == "uncertain"
+    facts["facts_check"]["publication_scope"] = "sensitive_substance"
+    assert _approval_stop(outcome) == "sensitive"
+    assert _approval_stop({**outcome, "_lifecycle_block": {
+        "previous_reason": "draft_coverage_unsupported"}}) == "coverage"
+
+
 def test_media_first_attempts_keep_only_known_reasons_and_recent_windows():
     with sqlite3.connect(":memory:") as db:
         db.executescript("""
