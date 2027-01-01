@@ -880,7 +880,8 @@ def _report_hosted_gpt(run_dir: Path) -> None:
         rows.append(entry)
     counts = {status: sum(row["status"] == status for row in rows) for status in statuses}
     summary = {"status": result["status"],
-               **_counters(result, ("model_calls", "call_limit", "owner_review_calls",
+               **_counters(result, ("model_calls", "call_limit", "prior_quota_count",
+                                    "owner_review_calls",
                                     "owner_retry_calls", "owner_retry_prepared",
                                     "owner_retry_blocked", "owner_retry_error",
                                     "reserve_audit_calls", "reserve_audit_confirmed",

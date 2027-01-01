@@ -2170,6 +2170,8 @@ def _process_hosted_gpt(
             result["call_limit"] = reserve.call_limit
         if selection.sizes:
             result["packet_sizes"] = selection.sizes
+        if selection.prior_quota_count:
+            result["prior_quota_count"] = selection.prior_quota_count
         omitted = {str(key): reason for key, reason in selection.decisions.items()
                    if reason != "selected"}
         if result["status"] in ("budget_or_provider_unavailable", "provider_quota_exceeded",
