@@ -2193,6 +2193,78 @@ def _seed_unstarted_quota(database, count=1):
         return run.id
 
 
+def _two_quota_cycles(database, *, count=3, previous=3, age=40, **flags):
+    origin = _seed_unstarted_quota(database, count=previous+count)
+    now = NOW + timedelta(minutes=age)
+    with Session(database) as session:
+        first = session.get(SchedulerRun, origin)
+        ids = first.details["quota_fallback_ids"]
+        first.details = {**first.details, "quota_fallback_ids": ids[:previous],
+                         "quota_fallback_count": previous}
+        current = SchedulerRun(
+            task_key=first.task_key, task_type=first.task_type, city="belgrade", status="partial",
+            scheduled_for=now, started_at=now-timedelta(seconds=35), finished_at=now,
+            details={**first.details, "queue_only": False, "quota_fallback_ids": ids[previous:],
+                     "quota_fallback_count": count, "remaining_eligible_count": 0, **flags},
+        )
+        session.add(current)
+        session.commit()
+        return origin, current.id, now
+
+
+def test_small_full_cycle_carries_previous_quota_in_its_own_packet(database):
+    from relocant_media.services.gpt_fallback import validate_fallback_candidate
+
+    first, second, now = _two_quota_cycles(database, previous=7)
+    with Session(database) as session:
+        selection = HostedSelection()
+        packets = build_hosted_requests(session, now=now, cycle_id=second, current_only=False,
+            selection=selection, minimum_response_time=timedelta(minutes=5))
+        assert [p["scheduler_run_id"] for p in packets] == [second, first]
+        assert selection.sizes == [3, 5] and selection.prior_quota_count == 5
+        groups = [{r["raw_item_id"] for r in p["candidates"]} for p in packets]
+        assert groups == [{9, 10, 11}, {4, 5, 6, 7, 8}]
+        for packet in packets:
+            for row in packet["candidates"]:
+                validate_fallback_candidate(session, packet, row["raw_item_id"], now=now)
+
+
+@pytest.mark.parametrize("flags", [
+    {"queue_only": True}, {"scope_limited": True}, {"submissions_only": True},
+    {"remaining_eligible_count": 1}, {"flight_review_ids": [5]}, {"age": 241},
+    {"count": 6}, {"current_only": True},
+])
+def test_no_mixed_reserve_for_restricted_or_busy_pass(database, flags):
+    current_only = flags.get("current_only", False)
+    _, second, now = _two_quota_cycles(database, **flags)
+    with Session(database) as session:
+        selection = HostedSelection()
+        packets = build_hosted_requests(
+            session, now=now, cycle_id=second, current_only=current_only,
+            selection=selection, minimum_response_time=timedelta(minutes=5))
+        assert packets and all(p["scheduler_run_id"] == second for p in packets)
+        assert selection.prior_quota_count == 0
+
+
+def test_supplement_does_not_claim_or_charge_on_provider_outage(database):
+    _, second, now = _two_quota_cycles(database)
+    selection = HostedSelection()
+
+    def unavailable():
+        raise OpenAIQuotaUnavailable()
+
+    result = run_hosted_fallback(database, second, check_access=unavailable, selection=selection,
+        prepare=lambda _: pytest.fail("Провайдер недоступен"), clock=lambda: now,
+        can_start=lambda: True)
+    assert result["status"] == "provider_quota_exceeded"
+    assert selection.sizes == [3, 3]
+    with Session(database) as session:
+        for key in range(2, 8):
+            state = lifecycle_state(session, key, now=now)
+            assert state["reason"] == "primary_quota_cooldown"
+            assert state["attempts"] == state["fallback_attempts"] == 0
+
+
 def test_hosted_gpt_refusal_schedules_audit_and_continues_next_article(database):
     from relocant_media.ops.material_errors import resolved_by_reserve
     from relocant_media.ops.queue_cadence import _assigned_decision

@@ -425,6 +425,7 @@ class HostedSelection:
     decisions: dict[int, str] = field(default_factory=dict)
     sizes: list[int] = field(default_factory=list)
     resume_ids: frozenset[int] | None = None
+    prior_quota_count: int = 0
 
 
 def _unstarted_media(session: Session, run: SchedulerRun, raw_id: int) -> bool:
@@ -553,6 +554,14 @@ def build_hosted_requests(
     requests = _build_requests(session, now=now, scheduler_run_id=cycle_id,
                                minimum_response_time=minimum_response_time,
                                include_linked_flights=False, hosted=selection)
+    if (len(requests) == 1 and not current_only and selection.resume_ids is None
+            and selection.skip_raw_id is None and requests[0]["scheduler_run_id"] == cycle_id):
+        # №29989 и №29990. Один пакет занят новыми темами, второй свободен.
+        # Старое задание проверяем по его собственному журналу и срокам.
+        extra = _spare_quota_packet(session, cycle_id, now, minimum_response_time, selection)
+        if extra:
+            requests.append(extra)
+            selection.prior_quota_count = len(extra["candidates"])
     if (not requests and not current_only and selection.resume_ids is None
             and selection.skip_raw_id not in selection.decisions):
         requests = _build_requests(session, now=now, scheduler_run_id=None,
@@ -560,6 +569,59 @@ def build_hosted_requests(
                                    include_linked_flights=False, hosted=selection)
     selection.sizes = [len(request["candidates"]) for request in requests]
     return requests
+
+
+def _spare_quota_packet(
+    session: Session, cycle_id: int, now: datetime, minimum_response_time: timedelta,
+    selection: HostedSelection,
+) -> dict[str, Any] | None:
+    current = session.get(SchedulerRun, cycle_id)
+    if current is None or current.status != "partial":
+        return None
+    details = current.details
+    if (type(details.get("remaining_eligible_count")) is not int
+            or details["remaining_eligible_count"] != 0 or details.get("queue_only")
+            or details.get("scope_limited") or details.get("submissions_only")
+            or details.get("flight_review_ids")):
+        return None
+    prior = prior_quota_media(session, now=now, before=cycle_id)
+    if not prior:
+        return None
+    origin, ids = prior
+    previous = session.get(SchedulerRun, origin)
+    if (previous is None or previous.details.get("submissions_only")
+            or type(previous.details.get("quota_fallback_count")) is not int
+            or previous.details["quota_fallback_count"]
+            != len(previous.details["quota_fallback_ids"])):
+        return None
+    # Только открытые СМИ без решения и без попытки. Повторно проверяем
+    # принадлежность источника и запрос при сборке, затем при захвате.
+    keys = []
+    for raw_id in ids:
+        if raw_id in selection.decisions:
+            continue
+        record = _read_record(session, raw_id)
+        item = session.get(RawItem, raw_id)
+        source = session.get(Source, item.source_id) if item else None
+        if (record and record.status == "waiting" and source and source.auto_publish
+                and not source.high_risk
+                and record.details.get("reason") == "primary_quota_cooldown"
+                and not any(record.details.get(k) for k in (
+                    "delivery_attempts", "fallback_reply_lease", "lifecycle_root_raw_id",
+                    "attempt_kind", "media_resumed_at"))):
+            keys.append(raw_id)
+            if len(keys) == MAX_CANDIDATES:
+                break
+    if not keys:
+        return None
+    extra = HostedSelection(resume_ids=frozenset(keys))
+    packets = _build_requests(session, now=now, scheduler_run_id=origin,
+                              minimum_response_time=minimum_response_time,
+                              include_linked_flights=False, hosted=extra)
+    if len(packets) != 1:
+        return None
+    selection.decisions.update(extra.decisions)
+    return packets[0]
 
 
 def _build_requests(
