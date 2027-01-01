@@ -37,7 +37,7 @@ from relocant_media.ai.road_work_context import (
     road_work_context,
 )
 from relocant_media.domain.city_profile import load_city_profile
-from relocant_media.domain.draft_language import draft_language_reason
+from relocant_media.domain.draft_language import draft_language_reason, serbian_cyrillic_words
 from relocant_media.domain.freshness import draft_date_reason, publication_date_context
 from relocant_media.domain.policy import AUTO_PUBLISH_CATEGORIES
 from relocant_media.domain.presentation import (
@@ -69,6 +69,11 @@ def _disputed_parts(package: EditorialPackage, focus: set[str]) -> list[dict[str
             for s in check.segments if s.assessment != "supported" and s.text.strip()]
 
 
+def _untranslated_words(draft: PackageDraft) -> list[str]:
+    words = serbian_cyrillic_words(draft.title + "\n" + draft.body)
+    return list(dict.fromkeys(word for word in words if len(word) <= 40))[:8]
+
+
 def review_with_repairs(
     package: EditorialPackage,
     provider: StructuredAIProvider,
@@ -87,10 +92,12 @@ def review_with_repairs(
     focus_ids = set[str]()
     route_source = None
     public_owner_draft = False
+    public_media = False
     if (package.city == "belgrade" and package.event and not package.linked_update
             and all(doc.ownership == "media" for doc in package.event.documents)
             and (article := public_article(package.event.documents))
             and not sensitive_topic_reason([article.title, article.body])):
+        public_media = True
         public_owner_draft = package.outcome.reason == "owner_review_candidate"
         if package.outcome.ranking.category == "transport":
             route_source = article
@@ -195,6 +202,11 @@ def review_with_repairs(
             "claims и evidence. Не пытайся исправить отсутствие подтверждений выдумкой. "
             + title_instruction()
             + CHANNEL_DRAFT_STYLE
+            + (" Все фразы должны быть на русском, включая пояснения к именам и цитаты. "
+               "Если есть untranslated_words, это примеры из неудачного перевода. "
+               "Перепиши такие предложения целиком по подтверждённым фактам. "
+               "Сохрани смысл, оговорки и имена. Простая замена букв не переводит текст. "
+               if public_media else "")
             + (keep_topic(current.outcome.ranking.category) if focus_ids else "")
             + (" В disputed_parts указаны спорные места. Сохрани основное событие. "
                "Если спорна второстепенная деталь, убери её и неиспользованные claim_ids. "
@@ -212,6 +224,8 @@ def review_with_repairs(
         payload = {
             "package": current.model_dump(mode="json", exclude={"reviews"}),
             "review_comments": comments,
+            **({"untranslated_words": _untranslated_words(current.outcome.draft)}
+               if public_media and language_reason else {}),
             **({"disputed_parts": disputed} if disputed else {}),
             "allowed_claim_ids": sorted(supported),
             **({"central_claim_ids": sorted(focus_ids)} if focus_ids else {}),
@@ -247,6 +261,18 @@ def review_with_repairs(
                 )
             draft = route_draft(draft, current.outcome.claims, supported,
                                 current.outcome.ranking.category)
+            # №30253. Сохранённый проверенный пакет нельзя переписать через резерв.
+            # Не повторяем обе проверки на заведомо непригодном промежуточном тексте.
+            if public_media and draft_language_reason(draft.title, draft.body):
+                if attempt < max_repairs:
+                    record({"role": "language_guard", "reason": "repair_translation_failed",
+                            "instruction": "Исправление осталось на сербском. Переведи текст "
+                                           "целиком и учти исходные замечания проверок."})
+                    payload["untranslated_words"] = _untranslated_words(draft)
+                    continue
+                if not (early_repair or language_reason or date_reason or tanker_reason):
+                    # Исходный текст уже проверен и отклонён. Его замечания сохраняются.
+                    return current
             if disputed:
                 same = any(
                     " ".join(part["text"].split()) in " ".join(

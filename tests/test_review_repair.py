@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 import pytest
 from test_bgsaobracaj_notices import PUBLISHED, SCHEDULE, ZONE
-from test_independent_reviews import Provider, documents, package
+from test_independent_reviews import Provider, documents, media_package, package
 
 from relocant_media.ai.channel_style import CHANNEL_STYLE_VERSION
 from relocant_media.ai.package import context_sha256, draft_sha256, evaluate_package
@@ -246,6 +246,65 @@ def test_unchanged_repair_cannot_reroll_failed_reviews():
     result=review_with_repairs(value,provider,lambda: documents(value))
     assert len(provider.calls)==3
     assert result.reviews[0].verdict=="hold"
+
+
+def test_untranslated_public_repair_uses_next_slot_before_review():
+    value, provider, audit = media_package(), Provider(), []
+    broken = {**repaired(value), "body": "У Србији објашњавају значај њиховог очувања."}
+    provider.responses = [*reviews(True), broken, repaired(value), *reviews()]
+    result = review_with_repairs(value, provider, lambda: documents(value), audit=audit.append)
+    assert [c["task"] for c in provider.calls] == [
+        "independent_facts", "independent_utility", "repair_draft", "repair_draft",
+        "independent_facts", "independent_utility",
+    ]
+    retry = json.loads(provider.calls[3]["prompt"])
+    assert retry["untranslated_words"] == [
+        "Србији", "објашњавају", "значај", "њиховог", "очувања",
+    ]
+    assert retry["review_comments"][-1]["reason"] == "repair_translation_failed"
+    assert retry["package"]["outcome"]["draft"]["body"] == value.outcome.draft.body
+    assert all(r.verdict == "approve" for r in result.reviews)
+    assert all(r.draft_sha256 == draft_sha256(result.outcome.draft) for r in result.reviews)
+    assert all("untranslated_words" not in row for row in audit)
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_failed_translation_cannot_replace_reviewed_hold_or_add_calls(budget):
+    value, provider = media_package(), Provider()
+    broken = {**repaired(value), "body": "Саопштено је да почињу радови."}
+    provider.responses = [*reviews(True), *([broken] * budget)]
+    result = review_with_repairs(value, provider, lambda: documents(value), max_repairs=budget)
+    assert len(provider.calls) == 2 + budget
+    assert result.outcome.draft == value.outcome.draft
+    assert result.reviews[0].verdict == "hold"
+    assert result.reviews[0].flags == ("Неточность",)
+
+
+def test_translation_uses_remaining_slot_even_when_first_repair_repeats_input():
+    value, provider = media_package(), Provider()
+    broken = value.outcome.draft.model_copy(update={
+        "body": "У Србији објашњавају значај њиховог очувања.",
+    })
+    original = value.model_copy(update={"outcome": value.outcome.model_copy(
+        update={"draft": broken})})
+
+    def generate(**kwargs):
+        if kwargs["task"] == "repair_draft":
+            data = json.loads(kwargs["prompt"])
+            assert "значај" in data["untranslated_words"]
+            again = any(c["task"] == "repair_draft" for c in provider.calls)
+            provider.calls.append(kwargs)
+            return json.dumps(repaired(value) if again else broken.model_dump(mode="json"))
+        if kwargs["task"] == "independent_facts":
+            provider.responses = reviews()
+        return Provider.generate_json(provider, **kwargs)
+
+    provider.generate_json = generate
+    result = review_with_repairs(original, provider, lambda: documents(original))
+    assert result.outcome.draft.body == value.outcome.draft.body
+    assert [c["task"] for c in provider.calls][-4:] == [
+        "repair_draft", "repair_draft", "independent_facts", "independent_utility",
+    ]
 
 
 @pytest.mark.parametrize(
